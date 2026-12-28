@@ -1,6 +1,6 @@
 /*
  * Xenia Edge - Xbox 360 Emulator Libretro Core
- * The console's own notification sound and achievement icon. See the header.
+ * The console's own notification sound, logo and achievement icon. See the header.
  */
 
 #include "libretro_x360_popup.h"
@@ -43,7 +43,7 @@ constexpr uint64_t kMaxPackageSize = 64 << 20;
 constexpr uint32_t kMaxImageSize = 32 << 20;
 constexpr size_t kMaxFileSize = 4 << 20;
 
-Icon icon;
+Icon icon, logo;
 std::vector<int16_t> sound;  // interleaved stereo, 48 kHz
 // Frame the sound is at, or -1.
 std::atomic<int64_t> position{-1};
@@ -391,7 +391,7 @@ bool LoadSound(const Bytes& riff) {
   return !sound.empty();
 }
 
-bool LoadIcon(const Bytes& png) {
+bool LoadIcon(const Bytes& png, Icon* out) {
   int w = 0, h = 0, n = 0;
   if (!stbi_info_from_memory(png.data(), int(png.size()), &w, &h, &n) ||
       w > 1024 || h > 1024) {
@@ -400,11 +400,32 @@ bool LoadIcon(const Bytes& png) {
   uint8_t* pixels =
       stbi_load_from_memory(png.data(), int(png.size()), &w, &h, &n, 4);
   if (!pixels) return false;
-  icon.width = w;
-  icon.height = h;
-  icon.rgba.assign(pixels, pixels + size_t(w) * h * 4);
+  out->width = w;
+  out->height = h;
+  out->rgba.assign(pixels, pixels + size_t(w) * h * 4);
   stbi_image_free(pixels);
   return true;
+}
+
+// Cuts the transparent margins off, down to a centred square.
+void Trim(Icon* image) {
+  const int w = image->width, h = image->height;
+  int margin = std::min(w, h) / 2;
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      if (image->rgba[(size_t(y) * w + x) * 4 + 3] > 64) {
+        margin = std::min({margin, x, y, w - 1 - x, h - 1 - y});
+      }
+    }
+  }
+  const int cw = w - 2 * margin, ch = h - 2 * margin;
+  if (!margin || cw < 1 || ch < 1) return;
+  Icon cut{cw, ch, std::vector<uint8_t>(size_t(cw) * ch * 4)};
+  for (int y = 0; y < ch; ++y) {
+    memcpy(&cut.rgba[size_t(y) * cw * 4],
+           &image->rgba[(size_t(y + margin) * w + margin) * 4], size_t(cw) * 4);
+  }
+  *image = std::move(cut);
 }
 
 // Takes the console's files out of the update into |to|.
@@ -419,17 +440,19 @@ bool Extract(const fs::path& from, const fs::path& to) {
     package = to / "update.tmp";
     if (!Write(package, data)) return false;
   }
-  Bytes xex, sound_file, icon_file;
+  Bytes xex, sound_file, icon_file, logo_file;
   XexImage xam;
   const bool ok = ReadPackageFile(package, "$flash_xam.xex", &xex) &&
                   xam.Load(xex) &&
                   xam.GetFile("skin", "NotifyPopup.xma", &sound_file) &&
-                  xam.GetFile("xam", "Achievement.png", &icon_file);
+                  xam.GetFile("xam", "Achievement.png", &icon_file) &&
+                  xam.GetFile("xam", "xenonLogo.png", &logo_file);
   if (unzip) fs::remove(package, ec);
   if (!ok) return false;
   fs::create_directories(to, ec);
   return Write(to / "NotifyPopup.xma", sound_file) &&
-         Write(to / "icon.png", icon_file);
+         Write(to / "icon.png", icon_file) &&
+         Write(to / "logo.png", logo_file);
 }
 
 }  // namespace
@@ -462,12 +485,17 @@ void Load(const fs::path& xenia_system_dir,
       (ReadAll(folder / "NotifyPopup.xma", kMaxFileSize, &data) &&
        LoadSound(data));
   const bool got_icon =
-      ReadAll(folder / "icon.png", kMaxFileSize, &data) && LoadIcon(data);
+      ReadAll(folder / "icon.png", kMaxFileSize, &data) && LoadIcon(data, &icon);
+  if (ReadAll(folder / "logo.png", kMaxFileSize, &data)) {
+    if (LoadIcon(data, &logo)) Trim(&logo);
+  }
   log(RETRO_LOG_INFO, "Achievement popups: sound %s, icon %s\n",
       got_sound ? "loaded" : "none", got_icon ? "loaded" : "built in");
 }
 
 const Icon& AchievementIcon() { return icon; }
+
+const Icon& Logo() { return logo; }
 
 void PlaySound() {
   if (!sound.empty()) position = 0;

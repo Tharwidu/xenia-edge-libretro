@@ -31,6 +31,9 @@ using Clock = std::chrono::steady_clock;
 constexpr double kCircleSeconds = 0.2;
 constexpr double kGrowSeconds = 0.35;
 constexpr double kShownSeconds = 5.5;
+// The logo in the ring of light, then the achievement icon in its place.
+constexpr double kLogoSeconds = 2.0;
+constexpr double kSwapSeconds = 0.3;
 constexpr size_t kMaxQueued = 16;
 constexpr size_t kMaxChars = 48;
 
@@ -50,6 +53,7 @@ struct Color {
 constexpr Color kPanel{38, 40, 44};
 constexpr Color kDark{14, 15, 17};
 constexpr Color kRing{142, 200, 40};
+constexpr Color kRingOff{70, 76, 70};
 constexpr Color kWhite{255, 255, 255};
 constexpr Color kGrey{200, 200, 206};
 
@@ -79,6 +83,37 @@ struct Canvas {
         const double cx = std::clamp(px, r, std::max(r, bw - r));
         const double d = std::sqrt((px - cx) * (px - cx) + dy * dy);
         Blend(x + xx, y + yy, c, alpha * std::clamp(r - d + 0.5, 0.0, 1.0));
+      }
+    }
+  }
+
+  // The ring of light: four quarters with gaps between them, clockwise from
+  // the top left one, which is player 1's. |lit| is how bright each is.
+  void Ring(int x, int y, int size, double thickness, const double (&lit)[4],
+            double alpha) const {
+    const double r = size / 2.0, glow = thickness * 1.6;
+    for (int yy = -int(glow); yy < size + int(glow); ++yy) {
+      for (int xx = -int(glow); xx < size + int(glow); ++xx) {
+        const double dx = xx + 0.5 - r, dy = yy + 0.5 - r;
+        const double d = std::sqrt(dx * dx + dy * dy);
+        if (d > r + glow || d < r - thickness - glow) continue;
+        const int quarter = dy < 0 ? (dx < 0 ? 0 : 1) : (dx < 0 ? 3 : 2);
+        const double light = lit[quarter];
+        const double gap = std::clamp(
+            std::min(std::abs(dx), std::abs(dy)) - thickness * 0.45 + 0.5, 0.0,
+            1.0);
+        const double band =
+            std::clamp(r - d + 0.5, 0.0, 1.0) *
+            std::clamp(d - (r - thickness) + 0.5, 0.0, 1.0) * gap;
+        const double away =
+            d > r ? d - r : std::max(0.0, r - thickness - d);
+        const double halo = std::max(0.0, 1.0 - away / glow);
+        Blend(x + xx, y + yy, kRing, alpha * light * 0.35 * halo * halo * gap);
+        const Color c{
+            uint8_t(kRingOff.r + (kRing.r - kRingOff.r) * light),
+            uint8_t(kRingOff.g + (kRing.g - kRingOff.g) * light),
+            uint8_t(kRingOff.b + (kRing.b - kRingOff.b) * light)};
+        Blend(x + xx, y + yy, c, alpha * band);
       }
     }
   }
@@ -289,15 +324,34 @@ void DrawOverlay(uint8_t* pixels, uint32_t width, uint32_t height,
   // The circle: a dark well in a ring, and the achievement icon in it.
   const int inset = panel_h / 12, ring = std::max(2, panel_h / 20);
   const int well = panel_h - 2 * inset;
-  c.Pill(x + inset, y + inset, well, well, kRing, circle);
-  c.Pill(x + inset + ring, y + inset + ring, well - 2 * ring, well - 2 * ring,
-         kDark, circle);
+  c.Pill(x + inset, y + inset, well, well, kDark, circle);
+  // The light runs around the ring twice, then stays on player 1's quarter.
+  double lit[4];
+  const double turn = t / kLogoSeconds * 8.0;
+  for (int q = 0; q < 4; ++q) {
+    if (turn >= 8.0) {
+      lit[q] = q == 0 ? 1.0 : 0.0;
+    } else {
+      const double behind = std::fmod(turn - q + 8.0, 4.0);
+      lit[q] = std::max(0.0, 1.0 - behind / 2.0);
+    }
+  }
+  c.Ring(x + inset, y + inset, well, ring, lit, circle);
+
   const auto& icon = libretro_x360_popup::AchievementIcon();
+  const auto& logo = libretro_x360_popup::Logo();
+  const double swapped =
+      logo.rgba.empty() ? 1.0 : Ease((t - kLogoSeconds) / kSwapSeconds);
+  if (swapped < 1.0) {
+    const int size = well - 2 * ring - std::max(2, panel_h / 24);
+    c.Image(x + (panel_h - size) / 2, y + (panel_h - size) / 2, size, logo,
+            circle * (1.0 - swapped));
+  }
   if (!icon.rgba.empty()) {
     const int size = well * 62 / 100;
     c.Image(x + (panel_h - size) / 2, y + (panel_h - size) / 2, size, icon,
-            circle);
-  } else {
+            circle * swapped);
+  } else if (logo.rgba.empty()) {
     c.Mask(x + (panel_h - letter_line.width) / 2 + 1,
            y + (panel_h - int(panel_h * 0.55f)) / 2, letter_line.mask,
            letter_line.width, letter_line.height, x + panel_h, kWhite, circle);

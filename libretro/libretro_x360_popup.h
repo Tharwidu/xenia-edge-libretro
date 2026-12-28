@@ -1,6 +1,6 @@
 /*
  * Xenia Edge - Xbox 360 Emulator Libretro Core
- * The console's own notification sound and achievement icon.
+ * The console's own notification sound, logo and achievement icon.
  *
  * They are Microsoft's, so the core does not ship them. A user who adds one of
  * these to system/xenia/ gets them:
@@ -8,7 +8,7 @@
  *   su20076000_00000000          the one file needed from its $SystemUpdate
  * They are taken out once, into system/xenia/achievement/, where the user can
  * also put files of their own:
- *   popup.wav (16-bit PCM) or NotifyPopup.xma, and icon.png
+ *   popup.wav (16-bit PCM) or NotifyPopup.xma, icon.png and logo.png
  */
 
 #ifndef LIBRETRO_X360_POPUP_H
@@ -35,6 +35,9 @@ void Load(const std::filesystem::path& xenia_system_dir,
 
 // The icon, empty when there is none.
 const Icon& AchievementIcon();
+
+// The sphere the popup opens with, empty when there is none.
+const Icon& Logo();
 
 // Starts the sound. Any thread.
 void PlaySound();
