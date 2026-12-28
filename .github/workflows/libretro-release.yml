@@ -26,9 +26,15 @@ jobs:
 
       - name: Install dependencies
         run: |
+          # The compiler upstream builds with: Ubuntu's own Clang 18 rejects
+          # code it takes. The signing key is upstream's, kept in the repo.
+          sudo cp .github/apt-keys/apt.llvm.org.asc /etc/apt/trusted.gpg.d/
+          B=$(lsb_release -cs)
+          echo "deb http://apt.llvm.org/$B/ llvm-toolchain-$B-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list > /dev/null
           sudo apt-get update
           sudo apt-get install -y \
-            ninja-build clang lld libvulkan-dev liblz4-dev \
+            ninja-build clang-21 lld-21 llvm-21 libvulkan-dev liblz4-dev \
             libasound2-dev libpulse-dev libudev-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxrender-dev libx11-xcb-dev \
@@ -47,8 +53,8 @@ jobs:
         run: >
           cmake -S . -B build-ci -G Ninja
           -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_C_COMPILER=clang
-          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_C_COMPILER=clang-21
+          -DCMAKE_CXX_COMPILER=clang++-21
           -DCMAKE_C_COMPILER_LAUNCHER=sccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           -DXENIA_BUILD_LIBRETRO=ON
