@@ -128,6 +128,7 @@ DECLARE_bool(disable_context_promotion);
 #include "libretro_hid.h"
 #include "libretro_keyboard.h"
 #include "libretro_toast.h"
+#include "libretro_x360_popup.h"
 
 // CVars from xenia_main.cc - libretro core replaces main entry point.
 // apu/gpu and the mount switches moved into emulator.cc upstream, so defining
@@ -968,7 +969,17 @@ static void update_audio(void) {
     while (total < quota) {
         const size_t want = std::min(quota - total, kChunkSamples);
         size_t got = audio_mixer->Pop(core_state.audio_buffer, want);
-        if (got == 0) break;
+        if (got == 0) {
+            // Nothing from the title: the popup's sound plays on its own.
+            memset(core_state.audio_buffer, 0, want * sizeof(int16_t));
+            if (total != 0 || !xe::libretro_x360_popup::Mix(
+                                  core_state.audio_buffer, want / 2)) {
+                break;
+            }
+            got = want;
+        } else {
+            xe::libretro_x360_popup::Mix(core_state.audio_buffer, got / 2);
+        }
         if (deliver) {
             const auto before = clock::now();
             core_state.audio_batch_cb(core_state.audio_buffer, got / 2);
@@ -1733,9 +1744,15 @@ static bool xenia_setup_and_launch(const char *path) {
         xe::kernel::xam::SetHeadlessAchievementHandler(
             [](uint32_t gamerscore, const std::string& name) {
                 xe::libretro_toast::Show(
-                    "Achievement unlocked",
+                    "Achievement Unlocked",
                     std::to_string(gamerscore) + "G - " + name);
             });
+
+        if (cvars::show_achievement_notification) {
+            xe::libretro_x360_popup::Load(
+                std::filesystem::path(core_state.system_dir) / "xenia",
+                xenia_log);
+        }
 
         // No window means no disc dialog: the core answers disc requests.
         xenia_emulator->set_headless_disc_resolver(

@@ -11,8 +11,14 @@
 #include <deque>
 #include <mutex>
 #include <utility>
+#include <vector>
 
-#include "libretro_font.h"
+#include "embedded_font.h"
+#include "libretro_x360_popup.h"
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#include "third_party/imgui/imstb_truetype.h"
 
 namespace xe {
 namespace libretro_toast {
@@ -20,8 +26,11 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr double kFadeSeconds = 0.35;
-constexpr double kShownSeconds = 5.0;
+// As on the console: the circle appears, the bar grows out of it, and both go
+// the same way back.
+constexpr double kCircleSeconds = 0.2;
+constexpr double kGrowSeconds = 0.35;
+constexpr double kShownSeconds = 5.5;
 constexpr size_t kMaxQueued = 16;
 constexpr size_t kMaxChars = 48;
 
@@ -38,8 +47,9 @@ Clock::time_point start;
 struct Color {
   uint8_t r, g, b;
 };
-constexpr Color kPanel{24, 24, 28};
-constexpr Color kGreen{16, 124, 16};
+constexpr Color kPanel{38, 40, 44};
+constexpr Color kDark{14, 15, 17};
+constexpr Color kRing{142, 200, 40};
 constexpr Color kWhite{255, 255, 255};
 constexpr Color kGrey{200, 200, 206};
 
@@ -73,38 +83,149 @@ struct Canvas {
     }
   }
 
-  void Text(int x, int y, const std::string& s, int scale, Color c,
-            double alpha) const {
-    for (char ch : s) {
-      const uint8_t* glyph =
-          kFontGlyphs[static_cast<unsigned char>(ch) - kFontFirst];
-      for (int gy = 0; gy < kFontHeight * scale; ++gy) {
-        for (int gx = 0; gx < kFontWidth * scale; ++gx) {
-          if (glyph[gy / scale] & (0x80 >> (gx / scale))) {
-            Blend(x + gx, y + gy, c, alpha);
+  // Coverage drawn in one colour, cut off at |right|.
+  void Mask(int x, int y, const std::vector<uint8_t>& mask, int mw, int mh,
+            int right, Color c, double alpha) const {
+    for (int yy = 0; yy < mh; ++yy) {
+      for (int xx = 0; xx < mw && x + xx < right; ++xx) {
+        const uint8_t v = mask[size_t(yy) * mw + xx];
+        if (v) Blend(x + xx, y + yy, c, alpha * v / 255.0);
+      }
+    }
+  }
+
+  // An RGBA image scaled into a box, averaging what falls on each pixel.
+  void Image(int x, int y, int size, const libretro_x360_popup::Icon& icon,
+             double alpha) const {
+    for (int yy = 0; yy < size; ++yy) {
+      for (int xx = 0; xx < size; ++xx) {
+        const double sx = (xx + 0.5) * icon.width / size - 0.5;
+        const double sy = (yy + 0.5) * icon.height / size - 0.5;
+        const int x0 = int(std::floor(sx)), y0 = int(std::floor(sy));
+        double sum[4] = {};
+        for (int j = 0; j < 2; ++j) {
+          for (int i = 0; i < 2; ++i) {
+            const double weight = (i ? sx - x0 : 1.0 - (sx - x0)) *
+                                  (j ? sy - y0 : 1.0 - (sy - y0));
+            const int px = std::clamp(x0 + i, 0, icon.width - 1);
+            const int py = std::clamp(y0 + j, 0, icon.height - 1);
+            const uint8_t* p =
+                &icon.rgba[(size_t(py) * icon.width + size_t(px)) * 4];
+            const double a = weight * p[3] / 255.0;
+            for (int k = 0; k < 3; ++k) sum[k] += p[k] * a;
+            sum[3] += a;
           }
         }
+        if (sum[3] <= 0.0) continue;
+        Blend(x + xx, y + yy,
+              {uint8_t(sum[0] / sum[3]), uint8_t(sum[1] / sum[3]),
+               uint8_t(sum[2] / sum[3])},
+              alpha * sum[3]);
       }
-      x += kFontWidth * scale;
     }
   }
 };
 
-// The glyphs cover printable ASCII: one '?' for any other character.
-std::string Printable(const std::string& s) {
-  std::string out;
-  for (unsigned char c : s) {
-    if (c >= kFontFirst && c <= kFontLast) {
-      out.push_back(char(c));
-    } else if (c >= 0x80 && (c & 0xC0) != 0x80) {
-      out.push_back('?');
+// ---- text ------------------------------------------------------------------
+
+std::u32string FromUtf8(const std::string& s) {
+  std::u32string out;
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    const int more = c < 0x80 ? 0 : c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+    char32_t code = more ? c & (0x3F >> more) : c;
+    ++i;
+    for (int k = 0; k < more && i < s.size(); ++k, ++i) {
+      code = (code << 6) | (static_cast<unsigned char>(s[i]) & 0x3F);
     }
+    if (code >= 0x20) out.push_back(code);
   }
   if (out.size() > kMaxChars) {
-    out.resize(kMaxChars - 3);
-    out += "...";
+    out.resize(kMaxChars - 1);
+    out.push_back(U'\u2026');
   }
   return out;
+}
+
+struct Line {
+  std::vector<uint8_t> mask;
+  int width = 0, height = 0;
+};
+
+// One line of text in the UI font, with the Japanese one for what it lacks.
+Line Render(const std::string& text, float pixels) {
+  static stbtt_fontinfo fonts[2];
+  static const bool ready = [] {
+    const unsigned char* data[] = {
+        ui::embedded_font::Inter_VariableFont_opsz_wght_ttf_data,
+        ui::embedded_font::MPLUS1p_Regular_ttf_data};
+    for (int i = 0; i < 2; ++i) {
+      if (!stbtt_InitFont(&fonts[i], data[i], 0)) return false;
+    }
+    return true;
+  }();
+  Line line;
+  if (!ready) return line;
+  int ascent[2], descent, gap;
+  float scale[2];
+  for (int i = 0; i < 2; ++i) {
+    scale[i] = stbtt_ScaleForPixelHeight(&fonts[i], pixels);
+    stbtt_GetFontVMetrics(&fonts[i], &ascent[i], &descent, &gap);
+  }
+  struct Glyph {
+    int font, index;
+    float x;
+  };
+  std::vector<Glyph> glyphs;
+  float x = 0;
+  for (const char32_t code : FromUtf8(text)) {
+    int font = 0, index = stbtt_FindGlyphIndex(&fonts[0], int(code));
+    if (!index) {
+      font = 1;
+      index = stbtt_FindGlyphIndex(&fonts[1], int(code));
+    }
+    int advance, bearing;
+    stbtt_GetGlyphHMetrics(&fonts[font], index, &advance, &bearing);
+    if (!glyphs.empty() && glyphs.back().font == font) {
+      x += scale[font] *
+           stbtt_GetGlyphKernAdvance(&fonts[font], glyphs.back().index, index);
+    }
+    glyphs.push_back({font, index, x});
+    x += advance * scale[font];
+  }
+  line.width = int(x) + 2;
+  line.height = int(pixels * 1.25f) + 1;
+  line.mask.resize(size_t(line.width) * line.height);
+  const float baseline = ascent[0] * scale[0];
+  for (const Glyph& glyph : glyphs) {
+    int w, h, ox, oy;
+    const float shift = glyph.x - std::floor(glyph.x);
+    unsigned char* bitmap = stbtt_GetGlyphBitmapSubpixel(
+        &fonts[glyph.font], scale[glyph.font], scale[glyph.font], shift, 0,
+        glyph.index, &w, &h, &ox, &oy);
+    if (!bitmap) continue;
+    for (int yy = 0; yy < h; ++yy) {
+      const int ty = int(baseline) + oy + yy;
+      if (ty < 0 || ty >= line.height) continue;
+      for (int xx = 0; xx < w; ++xx) {
+        const int tx = int(glyph.x) + ox + xx;
+        if (tx < 0 || tx >= line.width) continue;
+        uint8_t& to = line.mask[size_t(ty) * line.width + tx];
+        to = std::max(to, bitmap[yy * w + xx]);
+      }
+    }
+    stbtt_FreeBitmap(bitmap, nullptr);
+  }
+  return line;
+}
+
+// The current popup's lines, rendered once for the size they are drawn at.
+int rendered_height = 0;
+Line title_line, text_line, letter_line;
+
+double Ease(double t) {
+  t = std::clamp(t, 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
 }
 
 }  // namespace
@@ -112,7 +233,7 @@ std::string Printable(const std::string& s) {
 void Show(std::string title, std::string text) {
   std::lock_guard<std::mutex> lock(mutex);
   if (queue.size() < kMaxQueued) {
-    queue.push_back({Printable(title), Printable(text)});
+    queue.push_back({std::move(title), std::move(text)});
   }
 }
 
@@ -129,6 +250,8 @@ void DrawOverlay(uint8_t* pixels, uint32_t width, uint32_t height,
   if (!started) {
     started = true;
     start = now;
+    rendered_height = 0;
+    libretro_x360_popup::PlaySound();
   }
   const double t = std::chrono::duration<double>(now - start).count();
   if (t >= kShownSeconds) {
@@ -136,34 +259,58 @@ void DrawOverlay(uint8_t* pixels, uint32_t width, uint32_t height,
     started = false;
     return;
   }
-  const double alpha = std::clamp(
-      std::min(t, kShownSeconds - t) / kFadeSeconds, 0.0, 1.0);
+  const double edge = std::min(t, kShownSeconds - t);
+  const double circle = Ease(edge / kCircleSeconds);
+  const double grown = Ease((edge - kCircleSeconds) / kGrowSeconds);
 
   const Canvas c{pixels, int(width), int(height), pitch, bgra};
   const Toast& toast = queue.front();
-  // Read from across a room, or off a TV in VR: twice the glyph size at 720p.
-  const int s = std::max(1, int(height) / 360);
-  const int panel_h = 48 * s;
-  const int icon = 36 * s;
-  const int pad = 6 * s;
-  const int text_w =
-      int(std::max(toast.title.size(), toast.text.size())) * kFontWidth * s;
-  const int panel_w = pad + icon + 2 * pad + text_w + 4 * pad;
+  // Read from across a room, or off a TV in VR: an eleventh of the height.
+  const int panel_h = std::max(24, int(height) / 11);
+  const int font = panel_h * 36 / 100;
+  if (rendered_height != panel_h) {
+    rendered_height = panel_h;
+    title_line = Render(toast.title, float(font));
+    text_line = Render(toast.text, float(font));
+    letter_line = Render("G", float(panel_h) * 0.55f);
+  }
+  const int text_w = std::max(title_line.width, text_line.width);
+  const int full_w = panel_h + panel_h / 8 + text_w + panel_h * 45 / 100;
+  const int panel_w = panel_h + int((full_w - panel_h) * grown);
   const int x = (c.w - panel_w) / 2;
-  // Inside the title safe area, rising a little as it fades in.
-  const int y = c.h - c.h / 10 - panel_h + int((1.0 - alpha) * 10 * s);
+  // Inside the title safe area.
+  const int y = c.h - c.h / 10 - panel_h;
+  const int rim = std::max(1, panel_h / 32);
 
-  c.Pill(x, y, panel_w, panel_h, kPanel, alpha * 0.9);
-  const int ix = x + pad, iy = y + (panel_h - icon) / 2;
-  c.Pill(ix, iy, icon, icon, kGreen, alpha);
-  c.Pill(ix + 3 * s, iy + 3 * s, icon - 6 * s, icon - 6 * s, kWhite, alpha);
-  c.Pill(ix + 5 * s, iy + 5 * s, icon - 10 * s, icon - 10 * s, kGreen, alpha);
-  c.Text(ix + (icon - kFontWidth * s) / 2, iy + (icon - kFontHeight * s) / 2,
-         "G", s, kWhite, alpha);
+  c.Pill(x - rim, y - rim, panel_w + 2 * rim, panel_h + 2 * rim, kDark,
+         circle * 0.55);
+  c.Pill(x, y, panel_w, panel_h, kPanel, circle * 0.93);
 
-  const int tx = ix + icon + 2 * pad;
-  c.Text(tx, y + 7 * s, toast.title, s, kWhite, alpha);
-  c.Text(tx, y + 25 * s, toast.text, s, kGrey, alpha);
+  // The circle: a dark well in a ring, and the achievement icon in it.
+  const int inset = panel_h / 12, ring = std::max(2, panel_h / 20);
+  const int well = panel_h - 2 * inset;
+  c.Pill(x + inset, y + inset, well, well, kRing, circle);
+  c.Pill(x + inset + ring, y + inset + ring, well - 2 * ring, well - 2 * ring,
+         kDark, circle);
+  const auto& icon = libretro_x360_popup::AchievementIcon();
+  if (!icon.rgba.empty()) {
+    const int size = well * 62 / 100;
+    c.Image(x + (panel_h - size) / 2, y + (panel_h - size) / 2, size, icon,
+            circle);
+  } else {
+    c.Mask(x + (panel_h - letter_line.width) / 2 + 1,
+           y + (panel_h - int(panel_h * 0.55f)) / 2, letter_line.mask,
+           letter_line.width, letter_line.height, x + panel_h, kWhite, circle);
+  }
+
+  const int tx = x + panel_h + panel_h / 8;
+  const int right = x + panel_w - panel_h / 4;
+  const int line_h = font * 112 / 100;
+  const int ty = y + (panel_h - 2 * line_h) / 2;
+  c.Mask(tx, ty, title_line.mask, title_line.width, title_line.height, right,
+         kWhite, grown);
+  c.Mask(tx, ty + line_h, text_line.mask, text_line.width, text_line.height,
+         right, kGrey, grown);
 }
 
 void Clear() {

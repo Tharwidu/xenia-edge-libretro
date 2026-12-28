@@ -11,6 +11,7 @@ add_library(xenia-libretro SHARED
   libretro_hid.cc
   libretro_keyboard.cc
   libretro_toast.cc
+  libretro_x360_popup.cc
   libretro_vk_presenter.cc
 )
 set_target_properties(xenia-libretro PROPERTIES
@@ -21,6 +22,10 @@ set_target_properties(xenia-libretro PROPERTIES
 target_include_directories(xenia-libretro PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${PROJECT_SOURCE_DIR}/third_party/Vulkan-Headers/include
+  ${PROJECT_SOURCE_DIR}/third_party/ffmpeg-xenia
+  ${PROJECT_SOURCE_DIR}/third_party/FFmpeg
+  # embedded_font.h
+  ${PROJECT_BINARY_DIR}/src/xenia/ui
 )
 
 target_link_libraries(xenia-libretro PRIVATE
@@ -50,6 +55,7 @@ target_link_libraries(xenia-libretro PRIVATE
   libavutil
   mspack
   snappy
+  zlib-ng
   xxhash
 )
 

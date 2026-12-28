@@ -56,6 +56,19 @@ that backend in December 2026 and the folder can be deleted.
 On Linux, keep `libSDL3.so.0` beside the `.so` — the core resolves it through an
 `$ORIGIN` rpath.
 
+## The console's achievement sound and icon
+
+Achievement popups work out of the box, silently and with a plain icon. For the
+Xbox 360's own sound and trophy, add Microsoft's last system update, which they
+still offer: download
+[SystemUpdate_17559_USB.zip](https://download.microsoft.com/download/8/f/4/8f456817-e264-4207-9b95-6efc990fee98/SystemUpdate_17559_USB.zip)
+(111 MB, from microsoft.com) and put the zip, unopened, in `system/xenia/`. The
+next game you start takes the two files it needs into
+`system/xenia/achievement/`; the zip can be deleted after that. The files are
+Microsoft's, so this core does not include them.
+
+To use your own instead, put `popup.wav` (16-bit) and `icon.png` in that folder.
+
 ## Content formats
 
 | Format | How to launch it |

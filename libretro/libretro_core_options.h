@@ -610,7 +610,8 @@ static struct retro_core_option_v2_definition xenia_core_options_v2_defs[] = {
         "Achievement Popups",
         "Achievement Popups",
         "Show a popup at the bottom of the screen when a game unlocks an "
-        "achievement. Unlocks are saved to the profile either way.",
+        "achievement. Unlocks are saved to the profile either way. For the "
+        "console's own sound and icon, see docs/libretro-configuration.md.",
         NULL,
         "Emulation",
         {
