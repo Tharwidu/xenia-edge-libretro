@@ -42,7 +42,6 @@ them:
 xenia_edge_libretro.dll  ->  RetroArch\cores\
 xenia_edge_libretro.info ->  RetroArch\info\
 config\ (folder)         ->  merge into RetroArch\config\
-D3D12\ (folder)          ->  next to retroarch.exe
 ```
 
 The `config` folder holds a per-core override that stops the left analog stick
@@ -50,9 +49,9 @@ doubling as the d-pad — otherwise the stick scrolls menus while you walk. A co
 cannot set that itself; there is no libretro call for it. Merge the folder in
 rather than replacing your own.
 
-The `D3D12` folder is the DirectX Agility runtime. With it, the Direct3D 12
-backend is available and preferred on Windows; without it the core falls back to
-its self-contained Vulkan backend on its own.
+Rendering is Vulkan on every platform, so the GPU and its driver need Vulkan
+support. Releases up to v0.4.3 also shipped a `D3D12` folder; upstream removed
+that backend in December 2026 and the folder can be deleted.
 
 On Linux, keep `libSDL3.so.0` beside the `.so` — the core resolves it through an
 `$ORIGIN` rpath.
@@ -91,7 +90,7 @@ Two worth knowing before you start:
 - An option absent from `retroarch-core-options.cfg` likewise takes the core
   default, not whatever you set globally.
 
-## Status
+## Compatibility
 
 Verified on Windows: Zuma, Viva Piñata, Sonic Unleashed, Halo: Reach, Fable II
 (including DLC) and Skate 2 — covering ISO, GOD/SVOD and XBLA/STFS containers,

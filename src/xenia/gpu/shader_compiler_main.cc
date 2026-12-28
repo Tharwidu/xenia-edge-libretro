@@ -24,7 +24,6 @@
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/xenos.h"
 
-DECLARE_bool(precise_interpolation);
 DEFINE_path(shader_input, "", "Input shader binary file path.", "GPU");
 DEFINE_string(shader_input_type, "",
               "'vs', 'ps', or unspecified to infer from the given filename.",
@@ -45,11 +44,6 @@ DEFINE_string(
     "GPU");
 DEFINE_bool(shader_output_bindless_resources, false,
             "Output host shader with bindless resources used.", "GPU");
-DEFINE_bool(
-    shader_output_pixel_shader_interlock, false,
-    "Output host shader with a render backend implementation based on pixel "
-    "shader interlock.",
-    "GPU");
 
 namespace xe {
 namespace gpu {
@@ -87,7 +81,8 @@ int shader_compiler_main(const std::vector<std::string>& args) {
 
   auto input_file = filesystem::OpenFile(cvars::shader_input, "rb");
   if (!input_file) {
-    XELOGE("Unable to open input file: {}", cvars::shader_input);
+    XELOGE("Unable to open input file: {}",
+           xe::strip_pii(xe::path_to_utf8(cvars::shader_input)));
     return 1;
   }
   size_t input_file_size = std::filesystem::file_size(cvars::shader_input);
@@ -95,7 +90,8 @@ int shader_compiler_main(const std::vector<std::string>& args) {
   fread(ucode_dwords.data(), 4, ucode_dwords.size(), input_file);
   fclose(input_file);
 
-  XELOGI("Opened {} as a {} shader, {} words ({} bytes).", cvars::shader_input,
+  XELOGI("Opened {} as a {} shader, {} words ({} bytes).",
+         xe::strip_pii(xe::path_to_utf8(cvars::shader_input)),
          shader_type == xenos::ShaderType::kVertex ? "vertex" : "pixel",
          ucode_dwords.size(), ucode_dwords.size() * 4);
 
@@ -114,8 +110,8 @@ int shader_compiler_main(const std::vector<std::string>& args) {
   if (cvars::shader_output_type == "spirv" ||
       cvars::shader_output_type == "spirvtext") {
     translator = std::make_unique<SpirvShaderTranslator>(
-        spirv_features, true, true, cvars::shader_output_pixel_shader_interlock,
-        cvars::precise_interpolation, /*draw_resolution_scale_x=*/1,
+        spirv_features, true, true, /*precise_interpolation=*/false,
+        /*draw_resolution_scale_x=*/1,
         /*draw_resolution_scale_y=*/1);
   } else {
     // Just output microcode disassembly generated during microcode information

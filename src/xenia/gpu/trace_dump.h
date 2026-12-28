@@ -48,6 +48,12 @@ class TraceDump {
   bool CaptureToPng(const std::filesystem::path& png_path);
   bool Load(const std::filesystem::path& trace_file_path);
   int Run();
+  // Makes the guest memory the replayed GPU work wrote in [base, base + size)
+  // visible to the host.
+  void AwaitGuestMemoryWrites(uint32_t base, uint32_t size);
+  // Replays the whole trace replay_count more times and writes the GPU and CPU
+  // time each replay takes to a CSV file.
+  bool Benchmark(uint32_t replay_count);
 
   std::filesystem::path trace_file_path_;
   std::filesystem::path base_output_path_;

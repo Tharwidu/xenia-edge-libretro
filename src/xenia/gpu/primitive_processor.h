@@ -56,8 +56,8 @@ DECLARE_bool(ignore_32bit_vertex_index_support);
 namespace xe {
 namespace gpu {
 
-// Normalizes primitive data in various ways for use with Direct3D 12 and Vulkan
-// (down to its minimum requirements plus the portability subset).
+// Normalizes primitive data in various ways for use with Vulkan (down to its
+// minimum requirements plus the portability subset) and Metal.
 //
 // This solves various issues:
 // - Triangle fans not supported on Direct3D 10+ and the Vulkan portability
@@ -156,6 +156,48 @@ class PrimitiveProcessor {
     bool IsTessellated() const {
       return Shader::IsHostVertexShaderTypeDomain(host_vertex_shader_type);
     }
+    // Whether the guest draw has the vertex count of a full-screen pass: one
+    // quad (4 of a triangle strip or fan or a quad list, or 6 of a triangle
+    // list) or one triangle larger than the screen (3 of a triangle list or
+    // strip).
+    bool IsScreenPassSized() const {
+      if (IsTessellated()) {
+        return false;
+      }
+      switch (guest_primitive_type) {
+        case xenos::PrimitiveType::kTriangleStrip:
+          return guest_draw_vertex_count == 3 || guest_draw_vertex_count == 4;
+        case xenos::PrimitiveType::kTriangleFan:
+        case xenos::PrimitiveType::kQuadList:
+          return guest_draw_vertex_count == 4;
+        case xenos::PrimitiveType::kTriangleList:
+          return guest_draw_vertex_count == 3 || guest_draw_vertex_count == 6;
+        default:
+          return false;
+      }
+    }
+    // Whether the triangles or quads of the guest draw may make up a
+    // screen-aligned pass. That can also be a mesh of any size, such as the
+    // grids all faces of a cube are drawn as at once in 545108B4, but only if
+    // the draw is opaque_color_only, as user interfaces are drawn in batches of
+    // quads.
+    bool MayBeScreenPass(bool opaque_color_only) const {
+      if (IsScreenPassSized()) {
+        return true;
+      }
+      if (!opaque_color_only || IsTessellated()) {
+        return false;
+      }
+      switch (guest_primitive_type) {
+        case xenos::PrimitiveType::kTriangleList:
+        case xenos::PrimitiveType::kTriangleFan:
+        case xenos::PrimitiveType::kTriangleStrip:
+        case xenos::PrimitiveType::kQuadList:
+          return true;
+        default:
+          return false;
+      }
+    }
   };
 
   virtual ~PrimitiveProcessor();
@@ -212,8 +254,8 @@ class PrimitiveProcessor {
   // Also include padding for co-alignment of the source and the destination for
   // SIMD.
   static constexpr uint32_t kMinRequiredConvertedIndexBufferSize =
-      sizeof(uint32_t) * (UINT16_MAX - 2) * 3 *
-      +XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE;
+      sizeof(uint32_t) * (UINT16_MAX - 2) * 3 +
+      XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE;
 
   PrimitiveProcessor(const RegisterFile& register_file, Memory& memory,
                      TraceWriter& trace_writer, SharedMemory& shared_memory)

@@ -9,12 +9,15 @@
 
 #include "xenia/gpu/graphics_system.h"
 
-#include "xenia/base/byte_stream.h"
+#include <charconv>
+#include <new>
+
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/threading.h"
+#include "xenia/base/utf8.h"
 #include "xenia/config.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/gpu_flags.h"
@@ -76,12 +79,24 @@ __declspec(dllexport) uint32_t AmdPowerXpressRequestHighPerformance = 1;
 #endif  // XE_PLATFORM_WIN32
 
 GraphicsSystem::GraphicsSystem() : frame_limiter_worker_running_(false) {
-  register_file_ = reinterpret_cast<RegisterFile*>(memory::AllocFixed(
+  // Constructed in place, so the registers start at their reset values.
+  register_file_ = new (memory::AllocFixed(
       nullptr, sizeof(RegisterFile), memory::AllocationType::kReserveCommit,
-      memory::PageAccess::kReadWrite));
+      memory::PageAccess::kReadWrite)) RegisterFile();
 }
 
 GraphicsSystem::~GraphicsSystem() = default;
+
+// The trace writer is compiled out of Release unless XENIA_ENABLE_GPU_TRACE is
+// enabled.
+constexpr bool kTraceCaptureAvailable =
+    XE_ENABLE_TRACE_WRITER_INSTRUMENTATION != 0;
+
+static void WarnTraceCaptureUnavailable() {
+  XELOGW(
+      "GPU trace capture isn't built into this configuration; use a Debug "
+      "build or enable the XENIA_ENABLE_GPU_TRACE CMake option");
+}
 
 X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                                kernel::KernelState* kernel_state,
@@ -127,11 +142,41 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
             OnHostGpuLossFromAnyThread(is_responsible);
           });
     }
+    if (presenter_) {
+      presenter_->SetFrameRateSource([this]() { return GetFramesPerSecond(); });
+    }
   }
 
   // Create command processor. This will spin up a thread to process all
   // incoming ringbuffer packets.
   command_processor_ = CreateCommandProcessor();
+
+  // Trace requests from the command line, made before Initialize starts the
+  // command processor thread, which reads the frame numbers on every swap.
+  if (cvars::trace_gpu_stream) {
+    BeginTracing();
+  }
+  std::vector<uint32_t> trace_frame_numbers;
+  for (std::string_view frame :
+       utf8::split(cvars::trace_gpu_frames, ", ", true)) {
+    uint32_t frame_number;
+    auto [end, error] = std::from_chars(
+        frame.data(), frame.data() + frame.size(), frame_number);
+    if (error != std::errc() || end != frame.data() + frame.size()) {
+      XELOGW("Ignoring invalid frame number \"{}\" in trace_gpu_frames", frame);
+      continue;
+    }
+    trace_frame_numbers.push_back(frame_number);
+  }
+  if (!trace_frame_numbers.empty()) {
+    if constexpr (kTraceCaptureAvailable) {
+      command_processor_->SetTraceFrameNumbers(cvars::trace_gpu_prefix,
+                                               std::move(trace_frame_numbers));
+    } else {
+      WarnTraceCaptureUnavailable();
+    }
+  }
+
   if (!command_processor_->Initialize()) {
     XELOGE("Unable to initialize command processor");
     return X_STATUS_UNSUCCESSFUL;
@@ -162,59 +207,59 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
               // Read guest_display_refresh_cap cvar each frame to allow
               // runtime changes
               // true: Fire vblanks at fixed rate (50Hz PAL, 60Hz NTSC)
-              // false: Fire vblanks limited by framerate_limit or 1ms
+              // false: Fire vblanks every millisecond
               // Note: framerate_limit is handled separately at IssueSwap for
               // host presentation throttling
-              bool refresh_cap_enabled = cvars::guest_display_refresh_cap;
-
-              if (refresh_cap_enabled) {
-                const uint32_t vblank_hz = GetGuestVblankRateHz();
-                const uint64_t tick_freq = Clock::guest_tick_frequency();
-                const uint64_t target_duration_ticks = tick_freq / vblank_hz;
-                const uint64_t current_time = Clock::QueryGuestTickCount();
-                const uint64_t time_delta = current_time - last_frame_time;
-
-                if (time_delta >= target_duration_ticks) {
-                  // If we've fallen behind by more than 2 frames, reset
-                  if (time_delta > target_duration_ticks * 2) {
-                    last_frame_time = current_time;
-                  } else {
-                    last_frame_time += target_duration_ticks;
-                  }
-                  MarkVblank();
-#if XE_PLATFORM_WIN32 || XE_PLATFORM_MAC
-                  // Sleep for 90% of the period, spin for the rest.
-                  const uint64_t sleep_ns = static_cast<uint64_t>(
-                      900000000.0 / (vblank_hz * Clock::guest_time_scalar()));
+              const bool refresh_cap_enabled = cvars::guest_display_refresh_cap;
+              const uint32_t vblank_hz =
+                  refresh_cap_enabled ? GetGuestVblankRateHz() : 1000;
+              const uint64_t tick_freq = Clock::guest_tick_frequency();
+              const uint64_t target_duration_ticks = tick_freq / vblank_hz;
+              const uint64_t current_time = Clock::QueryGuestTickCount();
+              const uint64_t time_delta = current_time - last_frame_time;
 #if XE_PLATFORM_MAC
-                  threading::NanoSleepPrecise(sleep_ns);
+              // A capped period sleeps 90% and spins the rest.
+              const bool spin_to_deadline = refresh_cap_enabled;
 #else
-                  threading::NanoSleep(sleep_ns);
+              const bool spin_to_deadline = false;
 #endif
+#if XE_PLATFORM_WIN32
+              // A capped period spins its last millisecond because a sleep can
+              // end most of a millisecond late. An uncapped period is too
+              // short for that.
+              const int64_t spin_tail_ns = refresh_cap_enabled ? 1000000 : 0;
+#else
+              const int64_t spin_tail_ns = 0;
 #endif
+
+              if (time_delta >= target_duration_ticks) {
+                // If we've fallen behind by more than 2 frames, reset
+                if (time_delta > target_duration_ticks * 2) {
+                  last_frame_time = current_time;
+                } else {
+                  last_frame_time += target_duration_ticks;
                 }
-#if XE_PLATFORM_LINUX
-                else {
-                  // Sleep to the deadline, so a late wake-up shortens the
-                  // next sleep instead of stretching the period.
-                  threading::NanoSleep(static_cast<int64_t>(
-                      (target_duration_ticks - time_delta) * 1000000000.0 /
-                      (tick_freq * Clock::guest_time_scalar())));
-                }
-#endif
-              } else {
-                // Unlimited mode (guest_display_refresh_cap=false) - fire
-                // vblanks as fast as possible Host presentation is separately
-                // throttled by framerate_limit
                 MarkVblank();
-                threading::Sleep(std::chrono::milliseconds(1));
+                if (spin_to_deadline) {
+                  threading::NanoSleepPrecise(static_cast<int64_t>(
+                      900000000.0 / (vblank_hz * Clock::guest_time_scalar())));
+                }
+              } else if (!spin_to_deadline) {
+                // Sleep toward the deadline, so a late wake-up shortens the
+                // next sleep instead of stretching the period.
+                const int64_t sleep_ns =
+                    static_cast<int64_t>(
+                        (target_duration_ticks - time_delta) * 1000000000.0 /
+                        (tick_freq * Clock::guest_time_scalar())) -
+                    spin_tail_ns;
+                if (sleep_ns > 0) {
+                  threading::NanoSleep(sleep_ns);
+                }
               }
             }
             return 0;
           },
           kernel_state->GetIdleProcess()));
-  // As we run vblank interrupts the debugger must be able to suspend us.
-  frame_limiter_worker_thread_->set_can_debugger_suspend(true);
   frame_limiter_worker_thread_->set_name("GPU Frame limiter");
   frame_limiter_worker_thread_->Create();
   // Linux only sleeps, so kLowest (nice 15) would just add wake-up latency.
@@ -225,16 +270,12 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
   frame_limiter_worker_thread_->thread()->set_priority(
       threading::ThreadPriority::kLowest);
 #endif
-  if (cvars::trace_gpu_stream) {
-    BeginTracing();
-  }
 
   return X_STATUS_SUCCESS;
 }
 
 void GraphicsSystem::Shutdown() {
   if (command_processor_) {
-    EndTracing();
     command_processor_->Shutdown();
     command_processor_.reset();
   }
@@ -303,6 +344,11 @@ uint32_t GraphicsSystem::ReadRegister(uint32_t addr) {
       return 0x0000200E;
     case XE_GPU_REG_RB_HSIO_INTERFACE_ALIGNER_VALUE:
       return 0x00BBBBBB;
+    case XE_GPU_REG_RBBM_PERFCOUNTER0_LOW:
+    case XE_GPU_REG_RBBM_PERFCOUNTER0_HI:
+    case XE_GPU_REG_RBBM_PERFCOUNTER1_LOW:
+    case XE_GPU_REG_RBBM_PERFCOUNTER1_HI:
+      return ReadPerfCounter(r);
     case XE_GPU_REG_D1MODE_V_COUNTER: {
       // Free-running scanline counter, like Xenos drives off the pixel clock.
       // Cycles 0..(total_lines-1) every frame, including the vertical-blank
@@ -364,6 +410,26 @@ void GraphicsSystem::WriteRegister(uint32_t addr, uint32_t value) {
       break;
     case 0x1844:  // AVIVO_D1GRPH_PRIMARY_SURFACE_ADDRESS
       break;
+    case XE_GPU_REG_D1CRTC_DOUBLE_BUFFER_CONTROL:
+      // Bit 0 takes the new surface registers and clears at once. Frames are
+      // shown from the guest's swaps, so there's nothing to take.
+      value &= ~UINT32_C(1);
+      break;
+    case XE_GPU_REG_DC_LUT_AUTOFILL:
+      // The fill finishes at once. Whether bit 0 stays set afterwards isn't
+      // known.
+      if (value & 0b1) {
+        const uint32_t write_enable_mask =
+            register_file()->values[XE_GPU_REG_DC_LUT_WRITE_EN_MASK];
+        command_processor_->CallInThread([this, write_enable_mask]() {
+          command_processor_->AutofillGammaRamp256EntryTable(write_enable_mask);
+        });
+      }
+      value |= 0b10;
+      break;
+    case XE_GPU_REG_CP_PERFMON_CNTL:
+      WritePerfmonControl(value);
+      break;
     default:
       XELOGW("Unknown GPU register {:04X} write: {:08X}", r, value);
       break;
@@ -371,6 +437,52 @@ void GraphicsSystem::WriteRegister(uint32_t addr, uint32_t value) {
 
   assert_true(r < RegisterFile::kRegisterCount);
   this->register_file()->values[r] = value;
+}
+
+// CP_PERFMON_CNTL: 0 resets the count, 1 starts it, anything else holds it.
+// While counting, RBBM_PERFCOUNTER0 and 1 with select 0 count GPU clocks, ten
+// per guest time base tick (498.75 MHz).
+void GraphicsSystem::WritePerfmonControl(uint32_t value) {
+  std::lock_guard<std::mutex> lock(perfmon_mutex_);
+  const uint64_t now = Clock::QueryGuestTickCount();
+  if (perfmon_counting_) {
+    perfmon_clocks_ += (now - perfmon_start_tick_) * 10;
+  }
+  switch (value) {
+    case 0:
+      perfmon_counting_ = false;
+      perfmon_clocks_ = 0;
+      break;
+    case 1:
+      perfmon_counting_ = true;
+      perfmon_start_tick_ = now;
+      break;
+    default:
+      perfmon_counting_ = false;
+      break;
+  }
+}
+
+uint32_t GraphicsSystem::ReadPerfCounter(uint32_t index) {
+  const uint32_t select =
+      register_file_->values[index <= XE_GPU_REG_RBBM_PERFCOUNTER0_HI
+                                 ? XE_GPU_REG_RBBM_PERFCOUNTER0_SELECT
+                                 : XE_GPU_REG_RBBM_PERFCOUNTER1_SELECT];
+  if (select) {
+    return register_file_->values[index];
+  }
+  uint64_t clocks;
+  {
+    std::lock_guard<std::mutex> lock(perfmon_mutex_);
+    clocks = perfmon_clocks_;
+    if (perfmon_counting_) {
+      clocks += (Clock::QueryGuestTickCount() - perfmon_start_tick_) * 10;
+    }
+  }
+  return (index == XE_GPU_REG_RBBM_PERFCOUNTER0_HI ||
+          index == XE_GPU_REG_RBBM_PERFCOUNTER1_HI)
+             ? uint32_t(clocks >> 32)
+             : uint32_t(clocks);
 }
 
 void GraphicsSystem::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
@@ -413,6 +525,45 @@ void GraphicsSystem::MarkVblank() {
   //     something wrong and the CP will block waiting for code that
   //     needs to be run in the interrupt.
   DispatchInterruptCallback(0, 2);
+  command_processor_->WakeWaitRegMem();
+}
+
+void GraphicsSystem::OnGuestSwap() {
+  const uint64_t now = Clock::QueryHostTickCount();
+  const uint64_t frequency = Clock::QueryHostTickFrequency();
+  const uint64_t previous =
+      frame_rate_last_swap_ticks_.exchange(now, std::memory_order_relaxed);
+
+  // The first swap, or the first after a stall, starts a period.
+  if (!previous || now - previous >= frequency * kFrameRateStallMs / 1000) {
+    frame_rate_frames_per_second_.store(0.0f, std::memory_order_relaxed);
+    frame_rate_period_start_ticks_ = now;
+    frame_rate_period_swaps_ = 0;
+    return;
+  }
+
+  ++frame_rate_period_swaps_;
+  const uint64_t elapsed = now - frame_rate_period_start_ticks_;
+  if (elapsed < frequency * kFrameRatePeriodMs / 1000) {
+    return;
+  }
+  frame_rate_frames_per_second_.store(
+      float(double(frame_rate_period_swaps_) * double(frequency) /
+            double(elapsed)),
+      std::memory_order_relaxed);
+  frame_rate_period_start_ticks_ = now;
+  frame_rate_period_swaps_ = 0;
+}
+
+float GraphicsSystem::GetFramesPerSecond() const {
+  const uint64_t last_swap =
+      frame_rate_last_swap_ticks_.load(std::memory_order_relaxed);
+  if (!last_swap ||
+      Clock::QueryHostTickCount() - last_swap >=
+          Clock::QueryHostTickFrequency() * kFrameRateStallMs / 1000) {
+    return 0.0f;
+  }
+  return frame_rate_frames_per_second_.load(std::memory_order_relaxed);
 }
 
 void GraphicsSystem::ClearCaches() {
@@ -436,29 +587,19 @@ void GraphicsSystem::InitializeShaderStorage(
     return;
   }
   if (blocking) {
-    if (command_processor_->is_paused()) {
-      // Safe to run on any thread while the command processor is paused, no
-      // race condition.
-      if (started_callback) {
-        started_callback();
-      }
-      command_processor_->InitializeShaderStorage(
-          cache_root, title_id, true, std::move(completion_callback));
-    } else {
-      xe::threading::Fence fence;
-      command_processor_->CallInThread(
-          [this, cache_root, title_id, &fence,
-           started_callback = std::move(started_callback),
-           completion_callback = std::move(completion_callback)]() mutable {
-            if (started_callback) {
-              started_callback();
-            }
-            command_processor_->InitializeShaderStorage(
-                cache_root, title_id, true, std::move(completion_callback));
-            fence.Signal();
-          });
-      fence.Wait();
-    }
+    xe::threading::Fence fence;
+    command_processor_->CallInThread(
+        [this, cache_root, title_id, &fence,
+         started_callback = std::move(started_callback),
+         completion_callback = std::move(completion_callback)]() mutable {
+          if (started_callback) {
+            started_callback();
+          }
+          command_processor_->InitializeShaderStorage(
+              cache_root, title_id, true, std::move(completion_callback));
+          fence.Signal();
+        });
+    fence.Wait();
   } else {
     command_processor_->CallInThread(
         [this, cache_root, title_id,
@@ -474,14 +615,20 @@ void GraphicsSystem::InitializeShaderStorage(
 }
 
 void GraphicsSystem::RequestFrameTrace() {
-  command_processor_->RequestFrameTrace(cvars::trace_gpu_prefix);
+  if constexpr (kTraceCaptureAvailable) {
+    command_processor_->RequestFrameTrace(cvars::trace_gpu_prefix);
+  } else {
+    WarnTraceCaptureUnavailable();
+  }
 }
 
 void GraphicsSystem::BeginTracing() {
-  command_processor_->BeginTracing(cvars::trace_gpu_prefix);
+  if constexpr (kTraceCaptureAvailable) {
+    command_processor_->BeginTracing(cvars::trace_gpu_prefix);
+  } else {
+    WarnTraceCaptureUnavailable();
+  }
 }
-
-void GraphicsSystem::EndTracing() { command_processor_->EndTracing(); }
 
 void GraphicsSystem::RequestEndTracing() {
   command_processor_->RequestEndTracing();
@@ -489,32 +636,6 @@ void GraphicsSystem::RequestEndTracing() {
 
 bool GraphicsSystem::is_tracing_stream() const {
   return command_processor_->is_tracing_stream();
-}
-
-void GraphicsSystem::Pause() {
-  paused_ = true;
-
-  command_processor_->Pause();
-}
-
-void GraphicsSystem::Resume() {
-  paused_ = false;
-
-  command_processor_->Resume();
-}
-
-bool GraphicsSystem::Save(ByteStream* stream) {
-  stream->Write<uint32_t>(interrupt_callback_);
-  stream->Write<uint32_t>(interrupt_callback_data_);
-
-  return command_processor_->Save(stream);
-}
-
-bool GraphicsSystem::Restore(ByteStream* stream) {
-  interrupt_callback_ = stream->Read<uint32_t>();
-  interrupt_callback_data_ = stream->Read<uint32_t>();
-
-  return command_processor_->Restore(stream);
 }
 
 std::pair<uint16_t, uint16_t> GraphicsSystem::GetInternalDisplayResolution() {

@@ -331,7 +331,7 @@ typedef struct alignas(64) PPCContext_s {
                             //                      01 = toward zero
                             //                      10 = toward +infinity
                             //                      11 = toward -infinity
-      uint32_t ni : 1;      // Floating-point non-IEEE mode
+      uint32_t ni : 1;      // Non-IEEE mode, not implemented: reads 0
       uint32_t xe : 1;      // IEEE floating-point inexact exception enable
       uint32_t ze : 1;      // IEEE floating-point zero divide exception enable
       uint32_t ue : 1;      // IEEE floating-point underflow exception enable
@@ -390,12 +390,14 @@ typedef struct alignas(64) PPCContext_s {
   uint8_t xer_ca;
   uint8_t xer_ov;
   uint8_t xer_so;
+  // XER[25:31], the byte count of lswx and stswx
+  uint8_t xer_count;
 
   // Condition registers:
   // These are split to make it easier to do DCE on unused stores.
   uint64_t cr() const;
   void set_cr(uint64_t value);
-  // Only CA, OV and SO are modelled, the rest read as zero.
+  // Only CA, OV, SO and the byte count are modelled, the rest read as zero.
   uint32_t xer() const;
   void set_xer(uint32_t value);
   // todo: remove, saturation should be represented by a vector
@@ -449,6 +451,11 @@ typedef struct alignas(64) PPCContext_s {
   // call it made, which is often nowhere near the loop it is actually stuck in;
   // this names a block it provably reached.
   uint32_t last_safepoint_pc;
+
+  // The tables Memory::kernel_tlb and user_tlb describe, for the address space
+  // virtual_membase shows. Null on hosts without them.
+  const uint64_t* tlb_read;
+  const uint64_t* tlb_write;
 
   template <typename T = uint8_t*>
   inline T TranslateVirtual(uint32_t guest_address) XE_RESTRICT const {

@@ -8,6 +8,7 @@
  */
 
 #include <map>
+#include "xenia/base/logging.h"
 #include "xenia/base/platform_win.h"
 #include "xenia/base/string.h"
 #include "xenia/base/system.h"
@@ -27,6 +28,9 @@ void LaunchFileExplorer(const std::filesystem::path& url) {
 
 void ShowSimpleMessageBox(SimpleMessageBoxType type,
                           const std::string_view message) {
+  if (SkipSimpleMessageBox(type, message)) {
+    return;
+  }
   const wchar_t* title;
   std::u16string wide_message = xe::to_utf16(message);
   DWORD type_flags = MB_OK | MB_APPLMODAL | MB_SETFOREGROUND;
@@ -62,6 +66,18 @@ bool SetProcessPriorityClass(const uint32_t priority_class) {
 
   return SetPriorityClass(GetCurrentProcess(),
                           xeniaToWindowsPriorityClassMapping[priority_class]);
+}
+
+std::string GetMachineId() {
+  // Set when Windows is installed.
+  wchar_t guid[64];
+  DWORD size = sizeof(guid);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography",
+                   L"MachineGuid", RRF_RT_REG_SZ, nullptr, guid,
+                   &size) != ERROR_SUCCESS) {
+    return {};
+  }
+  return xe::to_utf8(reinterpret_cast<const char16_t*>(guid));
 }
 
 }  // namespace xe

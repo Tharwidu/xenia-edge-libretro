@@ -13,10 +13,13 @@
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
+
+#include "xenia/xbox.h"
 
 namespace xe {
 namespace app {
@@ -31,16 +34,28 @@ struct GameFileInfo {
   uint32_t version = 0;
   uint8_t disc_number = 0;
   uint8_t disc_count = 0;
-  // Title art the file carries. Only STFS containers embed one, so this is
-  // empty for ISO, XEX and ZAR, which is also why the names below are.
+  // Title art the file carries. ISO, XEX and ZAR files embed none, which is
+  // also why the names below are empty for them.
   std::vector<uint8_t> icon;
   // What the package calls itself. `title_name` is the game it belongs to,
   // which an expansion shares with its base game. `display_name` is the
   // content's own, which is what tells the two apart.
   std::string title_name;
   std::string display_name;
+  // A disc image or bare XEX has no type of its own, so it counts as a title.
+  XContentType content_type = XContentType::kXbox360Title;
 };
-std::optional<GameFileInfo> ReadGameFileInfo(const std::filesystem::path& path);
+// Reads package titles in |language|.
+std::optional<GameFileInfo> ReadGameFileInfo(const std::filesystem::path& path,
+                                             XLanguage language);
+
+// The name a release takes when the library first records it, best first: a
+// 360 package's or indie game's own title, the title database's, |hint|, an
+// original Xbox executable's title, |sibling|, then the file's name, or its
+// folder's for a file named default.
+std::string NameNewRelease(uint32_t title_id, const GameFileInfo* info,
+                           std::string_view hint, std::string_view sibling,
+                           const std::filesystem::path& path);
 
 // "major.minor.build.qfe", the form used for release folder names and for
 // showing a version to the user.
@@ -92,6 +107,11 @@ struct LibraryEntry {
   // When this release was last launched. Per release because the profile
   // GPD only records a time per title, which cannot say which of them ran.
   time_t last_played = 0;
+  // The most players this install has seen at once in the title's sessions
+  // over the internet. Every release of a title keeps the same.
+  uint32_t peak_players = 0;
+  // Invalid until one of its files has been read.
+  XContentType content_type = XContentType::kInvalid;
 
   LibraryKey key() const { return {title_id, version}; }
 
@@ -112,11 +132,35 @@ class GameLibrary {
   // orphaned root game.toml is never parsed again.
   void Load();
 
+  // A release recorded without a field its files can supply.
+  struct MissingFields {
+    LibraryKey key;
+    std::vector<std::filesystem::path> paths;
+    XLanguage language = XLanguage::kEnglish;
+  };
+  // Filling these reads game files, which is slow enough to belong off the UI
+  // thread. Only ReadMissingFields() is safe to call from another thread.
+  std::vector<MissingFields> FindMissingFields() const;
+  // What the release's own files say. Empty while none of them can be read.
+  static std::optional<GameFileInfo> ReadMissingFields(
+      const MissingFields& missing);
+  // Fills in what the release still lacks from `info` and persists it. False
+  // when nothing changed.
+  bool FillMissingFields(const LibraryKey& key, const GameFileInfo& info);
+
   // Titles that Load() separated into several releases, for telling the user
   // once. Cleared by the next Load().
   const std::vector<std::string>& split_titles() const { return split_titles_; }
 
   const std::vector<LibraryEntry>& entries() const { return entries_; }
+
+  // The language package titles are read in.
+  void set_language(XLanguage language) { language_ = language; }
+
+  // Called after each change to entries(), on the thread that made it.
+  void set_changed_callback(std::function<void()> callback) {
+    changed_callback_ = std::move(callback);
+  }
 
   LibraryEntry* Find(const LibraryKey& key);
   const LibraryEntry* Find(const LibraryKey& key) const;
@@ -135,10 +179,11 @@ class GameLibrary {
   // Normalizes the default-path marker before writing.
   bool Upsert(LibraryEntry entry);
 
-  // Records `path` as a disc of the release it belongs to (creating it with
-  // `name` if absent), deduped, and persists. Which release that is comes
-  // from the file's own version. False on a dup, title_id 0, or empty path.
-  bool AddDisc(uint32_t title_id, const std::string& name,
+  // Records `path` as a disc of the release it belongs to (creating it, named
+  // by NameNewRelease from `hint`, if absent), deduped, and persists. Which
+  // release that is comes from the file's own version. False on a dup,
+  // title_id 0, or empty path.
+  bool AddDisc(uint32_t title_id, const std::string& hint,
                const std::filesystem::path& path);
 
   // Promotes `path` to the release's default (double-click launch) disc and
@@ -152,6 +197,10 @@ class GameLibrary {
   // Stamps `key` as launched at `when` and persists. False if it is unknown.
   bool MarkPlayed(const LibraryKey& key, time_t when);
 
+  // Raises the peak players of each release of `title_id` below `players` and
+  // persists them. False if none was below.
+  bool RecordPeakPlayers(uint32_t title_id, uint32_t players);
+
   // Drops any of the release's discs whose file no longer exists and persists.
   // False if the release is unknown or nothing was missing.
   bool PruneMissingPaths(const LibraryKey& key);
@@ -159,6 +208,8 @@ class GameLibrary {
   // Writes icon.png into the release's folder.
   bool SetIcon(const LibraryKey& key, std::span<const uint8_t> png);
   std::filesystem::path IconPath(const LibraryKey& key) const;
+  // boxart.jpg in the release's folder, its downloaded cover art.
+  std::filesystem::path BoxArtPath(const LibraryKey& key) const;
 
   // Removes a release's folder and drops it from the in-memory list.
   bool Remove(const LibraryKey& key);
@@ -212,6 +263,8 @@ class GameLibrary {
   std::filesystem::path root_;
   std::vector<LibraryEntry> entries_;
   std::vector<std::string> split_titles_;
+  std::function<void()> changed_callback_;
+  XLanguage language_ = XLanguage::kEnglish;
 };
 
 }  // namespace app

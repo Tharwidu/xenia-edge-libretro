@@ -9,10 +9,15 @@
 
 #include "xenia/kernel/xam/apps/xam_app.h"
 
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/utf8.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/nui.h"
 #include "xenia/kernel/xam/xam_content_device.h"
 #include "xenia/kernel/xenumerator.h"
+
+DECLARE_string(media_type);
 
 /* Notes:
    - Messages ids that start with 0x00021xxx are UI calls
@@ -64,33 +69,17 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
 
       assert_true(enum_struct->magic == kXObjSignature);
 
-      XCONTENT_CROSS_TITLE_DATA cross_title_data = {};
-      uint8_t* cross_title_data_ptr =
-          reinterpret_cast<uint8_t*>(&cross_title_data);
-
-      uint32_t item_count = 0;
-      X_RESULT result = e->WriteItems(cross_title_data_ptr,
-                                      data_ptr->buffer_size, &item_count);
-
-      XCONTENT_DATA_INTERNAL* content_data_ptr =
-          memory_->TranslateVirtual<XCONTENT_DATA_INTERNAL*>(
-              data_ptr->buffer_ptr);
+      // The enumerator writes the items as XCONTENT_DATA_INTERNAL.
+      uint8_t* content_data_ptr =
+          memory_->TranslateVirtual<uint8_t*>(data_ptr->buffer_ptr);
 
       assert_true(data_ptr->buffer_size == sizeof(XCONTENT_DATA_INTERNAL));
 
       std::memset(content_data_ptr, 0, data_ptr->buffer_size);
 
-      if (!result) {
-        content_data_ptr->device_id = cross_title_data.content_data.device_id;
-        content_data_ptr->content_type =
-            cross_title_data.content_data.content_type;
-        content_data_ptr->set_display_name(
-            cross_title_data.content_data.display_name());
-        content_data_ptr->set_file_name(
-            cross_title_data.content_data.file_name());
-        content_data_ptr->padding[0] = content_data_ptr->padding[1] = 0;
-        content_data_ptr->title_id = cross_title_data.title_id;
-      }
+      uint32_t item_count = 0;
+      X_RESULT result = e->WriteItems(content_data_ptr, data_ptr->buffer_size,
+                                      &item_count, data_ptr->flags);
 
       result = X_HRESULT_FROM_WIN32(result);
 
@@ -117,34 +106,27 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
         return X_E_INVALIDARG;
       }
 
-      // Content packages are mounted from the HDD content store.
-      const bool is_content_package = target.starts_with("\\Device\\Content\\");
+      // The answer is where the volume lives, not the deployment type. A disc
+      // rip installed to the HDD runs as a disc title from an HDD volume.
+      // media_type picks the drive the launch volume reports.
+      const bool on_package =
+          xe::utf8::starts_with_case(target, "\\Device\\Package_");
+      bool on_hdd = xe::utf8::starts_with_case(target, "\\Device\\Content\\");
+      if (on_package ||
+          xe::utf8::starts_with_case(target, "\\Device\\Cdrom0")) {
+        on_hdd = cvars::media_type == "hdd" ||
+                 (cvars::media_type != "odd" && on_package);
+      }
 
-      // Only apply this check to XContent packages
-      if (!is_content_package && !target.starts_with("\\Device\\Package_")) {
+      // A disc answers like any other root.
+      if (!on_hdd) {
         return X_E_INVALIDARG;
       }
 
       xe::be<DeviceType>* device_type_ptr =
           memory_->TranslateVirtual<xe::be<DeviceType>*>(
               static_cast<uint32_t>(data->device_type_ptr.get()));
-
-      if (is_content_package) {
-        *device_type_ptr = DeviceType::HDD;
-      } else {
-        switch (kernel_state_->deployment_type_) {
-          case XDeploymentType::kDownload:
-          case XDeploymentType::kInstalledToHDD: {
-            *device_type_ptr = DeviceType::HDD;
-          } break;
-          case XDeploymentType::kOpticalDisc: {
-            *device_type_ptr = DeviceType::ODD;
-          } break;
-          default: {
-            *device_type_ptr = DeviceType::Invalid;
-          } break;
-        }
-      }
+      *device_type_ptr = DeviceType::HDD;
 
       XELOGD("XContentQueryVolumeDeviceType('{}', {:08X}, {:08X}, {:08X})",
              data->root_name,
@@ -166,31 +148,60 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
       }* data = reinterpret_cast<XTITLE_GET_DEPLOYMENT_TYPE*>(buffer);
       assert_true(!buffer_length ||
                   buffer_length == sizeof(XTITLE_GET_DEPLOYMENT_TYPE));
-      auto deployment_type =
-          memory_->TranslateVirtual<uint32_t*>(data->deployment_type_ptr);
+      auto deployment_type = memory_->TranslateVirtual<xe::be<uint32_t>*>(
+          data->deployment_type_ptr);
       *deployment_type = static_cast<uint32_t>(kernel_state_->deployment_type_);
       XELOGD("XTitleGetDeploymentType({:08X}, {:08X}",
              data->deployment_type_ptr.get(), data->overlapped_ptr.get());
+      return X_E_SUCCESS;
+    }
+    case 0x0002B001: {
+      // Games used in:
+      // 42560819, 373307D9
+      uint32_t ms_delay = xe::load_and_swap<uint32_t>(buffer);
+
+      XELOGD("XNuiDelayUI unimplemented({:08X})", ms_delay);
       return X_E_SUCCESS;
     }
     case 0x0002B003: {
       // Games used in:
       // 4D5309C9
       // It only receives buffer
-      struct {
-        xe::be<uint64_t> unk1;
-        xe::be<uint64_t> unk2;
-        xe::be<uint64_t> unk3;
-      }* args = memory_->TranslateVirtual<decltype(args)>(buffer_ptr);
+      X_NUI_TITLE_INITIALIZE_DATA* args =
+          reinterpret_cast<X_NUI_TITLE_INITIALIZE_DATA*>(buffer);
+      XELOGD("XNuiTitleInitialize({:016X}, {:016X}, flags: 0x{:08X}), Stubbed",
+             args->xam_version.get(), args->xtl_version.get(),
+             args->flags.get());
+      X_HRESULT result = X_E_FAIL;
 
-      XELOGD("XamUnk2B003({:016X}, {:016X}, {:016X}), unimplemented",
-             args->unk1.get(), args->unk2.get(), args->unk3.get());
-      return X_E_SUCCESS;
+      if (args->xam_version == 5) {
+        kernel_state_->nui()->SetNUIVersion(uint64_t(args->xam_version), 0);
+        kernel_state_->nui()->SetNUIVersion(uint64_t(args->xtl_version), 1);
+        kernel_state_->nui()->SetInitFlags(uint32_t(args->flags));
+        if ((args->flags & 0x80000000) == 0) {
+          XELOGD("Todo: write data to two pointers");
+          result = X_E_SUCCESS;
+        }
+      }
+      if ((args->flags & 0x40000000) == 0) {
+        XELOGD(
+            "Todo: call XamNuiGetDeviceStatus and if status does not have flag "
+            "1 set but has flags 4 and 0x40 call XamShowNuiTroubleshooterUI");
+      }
+
+      return result;
     }
     case 0x0002B004: {
-      // Probably related to 0x0002B003, maybe camera/Kinect related.
-      // Seen in Forza Horizon 2.
-      XELOGD("XamUnk2B004, unimplemented");
+      // Games used in:
+      // Emerald Dashboard, Forza Horizon 2
+      // Called with no buffer
+
+      kernel_state_->nui()->SetNUIVersion(0, 0);
+      kernel_state_->nui()->SetNUIVersion(0, 1);
+      kernel_state_->nui()->SetInitFlags(0);
+      kernel_state_->nui()->SetTiltCallback(0);
+
+      XELOGD("XNuiTitleShutdown stubbed");
       return X_E_SUCCESS;
     }
     case 0x0002C009: {

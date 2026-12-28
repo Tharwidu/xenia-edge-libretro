@@ -65,7 +65,8 @@ struct X_FILE_BASIC_INFORMATION {
   be<uint64_t> last_access_time;
   be<uint64_t> last_write_time;
   be<uint64_t> change_time;
-  be<uint64_t> attributes;
+  be<uint32_t> attributes;
+  be<uint32_t> pad;
 };
 static_assert_size(X_FILE_BASIC_INFORMATION, 0x28);
 
@@ -109,7 +110,8 @@ struct X_FILE_ALLOCATION_INFORMATION {
 static_assert_size(X_FILE_ALLOCATION_INFORMATION, 8);
 
 struct X_FILE_XCTD_COMPRESSION_INFORMATION {
-  be<uint32_t> unknown;
+  // Bit 0: the file is XCTD compressed.
+  be<uint32_t> flags;
 };
 static_assert_size(X_FILE_XCTD_COMPRESSION_INFORMATION, 4);
 

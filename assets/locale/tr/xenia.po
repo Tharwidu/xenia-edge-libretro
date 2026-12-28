@@ -91,14 +91,6 @@ msgstr "&Ses Düzeyi"
 msgid "(unknown title)"
 msgstr "(bilinmeyen oyun)"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:209
-msgid "50Hz"
-msgstr "50 Hz"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:210
-msgid "60Hz"
-msgstr "60 Hz"
-
 #: src/xenia/ui/game_list_panel_wx.cc:304
 msgid "Achievements"
 msgstr "Başarımlar"
@@ -376,10 +368,6 @@ msgstr "Mısır"
 msgid "El Salvador"
 msgstr "El Salvador"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:227
-msgid "Emulated Display Refresh Rate:"
-msgstr "Öykünülen Ekran Yenileme Hızı:"
-
 #: src/xenia/ui/quick_settings_dialog_wx.cc:79
 msgid "Emulator Settings"
 msgstr "Öykünücü Ayarları"
@@ -436,10 +424,6 @@ msgstr "cvar'ları filtrele"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:97
 msgid "Finland"
 msgstr "Finlandiya"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:199
-msgid "Framerate Limit (0 = unlimited):"
-msgstr "Kare Hızı Sınırı (0 = sınırsız):"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:99
 msgid "France"
@@ -584,10 +568,6 @@ msgstr "%zu Yeni Öğeyi İçe Aktar"
 #: src/xenia/app/emulator_window.cc:1553
 msgid "Import failed"
 msgstr "İçe aktarma başarısız"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:305
-msgid "In-Process Title Relaunch:"
-msgstr "Süreç İçi Oyun Yeniden Başlatma:"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:111
 msgid "India"
@@ -817,10 +797,6 @@ msgstr "Sesi kapat"
 msgid "Name: %s"
 msgstr "Ad: %s"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:175
-msgid "Native"
-msgstr "Yerel"
-
 #: src/xenia/ui/profile_editor_dialog_wx.cc:139
 msgid "Netherlands"
 msgstr "Hollanda"
@@ -1036,10 +1012,6 @@ msgstr "Listeden kaldır"
 msgid "Remove this override"
 msgstr "Bu geçersiz kılmayı kaldır"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:169
-msgid "Rendering:"
-msgstr "İşleme:"
-
 #: src/xenia/ui/advanced_settings_dialog_wx.cc:481
 #: src/xenia/ui/quick_settings_dialog_wx.cc:584
 msgid "Reset all settings to their default values?"
@@ -1202,14 +1174,13 @@ msgstr "Abonelik Düzeyi:"
 msgid "Successfully installed %d package(s)."
 msgstr "%d paket başarıyla yüklendi."
 
-#: src/xenia/ui/game_list_panel_wx.cc:608
+#: src/xenia/ui/game_list_panel_wx.cc:522
 msgid ""
 "Supported Files|*;*.iso;*.xex;*.zar|Disc Image (*.iso)|*.iso|Disc Archive (*."
-"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files (*.*)|*.*"
+"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files|*"
 msgstr ""
 "Desteklenen Dosyalar|*;*.iso;*.xex;*.zar|Disk Görüntüsü (*.iso)|*.iso|Disk "
-"Arşivi (*.zar)|*.zar|Xbox Yürütülebilir Dosyası (*.xex)|*.xex|Tüm Dosyalar "
-"(*.*)|*.*"
+"Arşivi (*.zar)|*.zar|Xbox Yürütülebilir Dosyası (*.xex)|*.xex|Tüm Dosyalar|*"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:155
 msgid "Sweden"
@@ -1276,10 +1247,6 @@ msgstr "Tür: %s"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:167
 msgid "Ukraine"
 msgstr "Ukrayna"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:207
-msgid "Uncapped"
-msgstr "Sınırsız"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:185
 msgid "Underground"
@@ -1402,19 +1369,6 @@ msgstr "macOS"
 msgid "title %08X"
 msgstr "oyun %08X"
 
-
-#: src/xenia/ui/redist_installer_wx.cc:396
-msgid "dxil.dll not found, required for Direct3D 12 shaders. Download now (~26 MB)?"
-msgstr "dxil.dll bulunamadı, Direct3D 12 gölgelendiricileri için gerekli. Şimdi indirilsin mi (~26 MB)?"
-
-#: src/xenia/ui/redist_installer_wx.cc:438
-msgid "D3D12Core.dll not found, required for Shader Model 6.6. Download now (~35 MB) and restart?"
-msgstr "D3D12Core.dll bulunamadı, Shader Model 6.6 için gerekli. Şimdi indirilip yeniden başlatılsın mı (~35 MB)?"
-
-#: src/xenia/ui/redist_installer_wx.cc:485
-msgid "D3D12SDKLayers.dll not found, required for the Direct3D 12 debug layer. Download now (~35 MB) and restart?"
-msgstr "D3D12SDKLayers.dll bulunamadı, Direct3D 12 hata ayıklama katmanı için gerekli. Şimdi indirilip yeniden başlatılsın mı (~35 MB)?"
-
 #: src/xenia/ui/redist_installer_wx.cc:358
 msgid "Download failed. Check your internet connection and try again."
 msgstr "İndirme başarısız oldu. İnternet bağlantınızı kontrol edip tekrar deneyin."
@@ -1435,22 +1389,13 @@ msgstr "Yüklü Microsoft Visual C++ çalışma zamanı %u.%u.%u, bu Xenia yapı
 msgid "Failed to install the downloaded files."
 msgstr "İndirilen dosyalar yüklenemedi."
 
-#: src/xenia/ui/redist_installer_wx.cc:456
-msgid "Installed the DirectX 12 Agility SDK runtime, but couldn't restart automatically. Please restart Xenia."
-msgstr "DirectX 12 Agility SDK çalışma zamanı yüklendi, ancak otomatik yeniden başlatma başarısız oldu. Lütfen Xenia'yı yeniden başlatın."
-
 #: src/xenia/ui/redist_installer_wx.cc:781
 msgid "Installed the Microsoft Visual C++ runtime, but couldn't restart automatically. Please restart Xenia."
 msgstr "Microsoft Visual C++ çalışma zamanı yüklendi, ancak otomatik yeniden başlatma başarısız oldu. Lütfen Xenia'yı yeniden başlatın."
 
-#: src/xenia/ui/redist_installer_wx.cc:503
-msgid "Installed the Direct3D 12 debug layer, but couldn't restart automatically. Please restart Xenia."
-msgstr "Direct3D 12 hata ayıklama katmanı yüklendi, ancak otomatik yeniden başlatma başarısız oldu. Lütfen Xenia'yı yeniden başlatın."
-
 #: src/xenia/ui/redist_installer_wx.cc:746
 msgid "vulkan-1.dll not found, required for the Vulkan graphics backend. Download now (~20 MB)?"
 msgstr "vulkan-1.dll bulunamadı, Vulkan grafik arka ucu için gerekli. Şimdi indirilsin mi (~20 MB)?"
-
 
 #: src/xenia/ui/game_info_panel_wx.cc:681
 msgid "%s belongs to title %08X."
@@ -1475,10 +1420,6 @@ msgstr "%s bir içerik paketi değil."
 #: src/xenia/ui/game_list_panel_wx.cc:773
 msgid "(%zu discs)"
 msgstr "(%zu disk)"
-
-#: src/xenia/ui/game_info_panel_wx.cc:656
-msgid "All Files (*.*)|*.*"
-msgstr "Tüm Dosyalar (*.*)|*.*"
 
 #: src/xenia/app/emulator_window.cc:439
 msgid "BSD 3-Clause License"
@@ -1569,10 +1510,6 @@ msgstr "Bu oyunla birlikte gelen yama yok."
 #: src/xenia/ui/game_info_panel_wx.cc:361
 msgid "No profile is signed in."
 msgstr "Oturum açmış profil yok."
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:331
-msgid "Not supported on macOS"
-msgstr "macOS'ta desteklenmiyor"
 
 #: src/xenia/ui/game_info_panel_wx.cc:607
 msgid "Nothing installed."
@@ -1731,3 +1668,406 @@ msgstr ""
 "%s\n"
 "\n"
 "Dosyayı bulmak için göz atılsın mı?"
+
+#: src/xenia/app/emulator_window.cc:2325
+msgid "Failed to read the system update."
+msgstr "Sistem güncelleştirmesi okunamadı."
+
+#: src/xenia/app/emulator_window.cc:2329
+msgid "Failed to write the system files."
+msgstr "Sistem dosyaları yazılamadı."
+
+#: src/xenia/app/emulator_window.cc:2296
+#: src/xenia/app/emulator_window.cc:2319
+#: src/xenia/app/emulator_window.cc:2324
+#: src/xenia/app/emulator_window.cc:2328
+#: src/xenia/app/emulator_window.cc:2333
+msgid "Install System Files"
+msgstr "Sistem Dosyalarını Yükle"
+
+#: src/xenia/app/emulator_window.cc:2297
+msgid "Installing the system files..."
+msgstr "Sistem dosyaları yükleniyor…"
+
+#: src/xenia/app/emulator_window.cc:2282
+msgid "Select a USB System Update"
+msgstr "USB Sistem Güncelleştirmesi Seç"
+
+#: src/xenia/app/emulator_window.cc:2310
+msgid "System files installed"
+msgstr "Sistem dosyaları yüklendi"
+
+#: src/xenia/app/emulator_window.cc:2335
+msgid ""
+"The previous system files couldn't be put back in place. Move their folders back or delete them to install again. They are in:\n"
+"%s"
+msgstr ""
+"Önceki sistem dosyaları yerlerine geri konulamadı. Yeniden yüklemek için klasörlerini geri taşıyın veya silin. Bulundukları klasör:\n"
+"%s"
+
+#: src/xenia/app/emulator_window.cc:2311
+msgid ""
+"The system files are installed in:\n"
+"%s"
+msgstr ""
+"Sistem dosyaları şu klasörde yüklü:\n"
+"%s"
+
+#: src/xenia/app/emulator_window.cc:2320
+msgid "This file isn't a USB system update."
+msgstr "Bu dosya bir USB sistem güncelleştirmesi değil."
+
+#: src/xenia/app/emulator_window.cc:1035
+msgid "Start Dashboard"
+msgstr "Xbox Panosu'nu Başlat"
+
+#: src/xenia/app/emulator_window.cc:1171
+msgid "Download && Install..."
+msgstr "İndir ve Yükle…"
+
+#: src/xenia/app/emulator_window.cc:1174
+msgid "Select File..."
+msgstr "Dosya Seç…"
+
+#: src/xenia/app/emulator_window.cc:2455
+msgid "Downloading the system update..."
+msgstr "Sistem güncelleştirmesi indiriliyor…"
+
+#: src/xenia/app/emulator_window.cc:2441
+msgid "System files are already installed. Do you want to replace them?"
+msgstr "Sistem dosyaları zaten yüklü. Bunları değiştirmek istiyor musunuz?"
+
+#: src/xenia/app/emulator_window.cc:1178
+msgid "Download Cover Art..."
+msgstr "Kapak Resimlerini İndir…"
+
+#: src/xenia/app/emulator_window.cc:2393
+#: src/xenia/app/emulator_window.cc:2402
+#: src/xenia/app/emulator_window.cc:2430
+msgid "Download Cover Art"
+msgstr "Kapak Resimlerini İndir"
+
+#: src/xenia/app/emulator_window.cc:2394
+msgid "There's no cover art to download."
+msgstr "İndirilecek kapak resmi yok."
+
+#: src/xenia/app/emulator_window.cc:2403
+msgid "Downloading cover art..."
+msgstr "Kapak resimleri indiriliyor…"
+
+#: src/xenia/app/emulator_window.cc:2418
+msgid "Covers downloaded: %d"
+msgstr "İndirilen kapaklar: %d"
+
+#: src/xenia/app/emulator_window.cc:2422
+msgid "Games whose cover couldn't be downloaded: %d"
+msgstr "Kapağı indirilemeyen oyunlar: %d"
+
+#: src/xenia/app/emulator_window.cc:2427
+msgid "Covers that couldn't be saved: %d"
+msgstr "Kaydedilemeyen kapaklar: %d"
+
+#: src/xenia/app/emulator_window.cc:524
+msgid "M PLUS 1p by Coji Morishita"
+msgstr "M PLUS 1p, Coji Morishita tarafından"
+
+#: src/xenia/app/emulator_window.cc:530
+msgid "Noto Sans TC by Adobe"
+msgstr "Noto Sans TC, Adobe tarafından"
+
+#: src/xenia/app/emulator_window.cc:527
+msgid "Pretendard by Kil Hyung-jin"
+msgstr "Pretendard, Kil Hyung-jin tarafından"
+
+#: src/xenia/app/emulator_window.cc:526
+#: src/xenia/app/emulator_window.cc:529
+msgid "System font: %s (SIL Open Font License 1.1)"
+msgstr "Sistem yazı tipi: %s (SIL Open Font License 1.1)"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:110
+msgid "%s doesn't fit this release of the game."
+msgstr "%s, oyunun bu sürümüne uygun değil."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:65
+msgid "%s has no newer title update for this release of %s."
+msgstr "%s üzerinde, %s oyununun bu sürümü için daha yeni bir oyun güncellemesi yok."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:108
+msgid "%s is damaged."
+msgstr "%s bozuk."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:350
+msgid "%s is not a title update package."
+msgstr "%s bir oyun güncellemesi paketi değil."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:206
+msgid "&Close"
+msgstr "&Kapat"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:206
+msgid "&Not Now"
+msgstr "&Şimdi Değil"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:308
+#: src/xenia/ui/title_update_dialog_wx.cc:435
+msgid "Checking the title update..."
+msgstr "Oyun güncellemesi kontrol ediliyor…"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:218
+msgid "Checking xboxunity.net..."
+msgstr "xboxunity.net kontrol ediliyor…"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:364
+msgid "Copying the title update..."
+msgstr "Oyun güncellemesi kopyalanıyor…"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:201
+msgid "Don't ask again for this game"
+msgstr "Bu oyun için bir daha sorma"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:276
+msgid "Downloading the title update..."
+msgstr "Oyun güncellemesi indiriliyor…"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:193
+msgid "Install from File..."
+msgstr "Dosyadan Yükle…"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:338
+msgid "Offer Title Updates:"
+msgstr "Oyun Güncellemelerini Öner:"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:338
+msgid "Select a title update package"
+msgstr "Oyun güncellemesi paketi seç"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:311
+msgid "The downloaded title update is damaged."
+msgstr "İndirilen oyun güncellemesi bozuk."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:304
+msgid "The downloaded title update isn't the one this game needs."
+msgstr "İndirilen oyun güncellemesi bu oyunun ihtiyaç duyduğu güncelleme değil."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:320
+msgid "The title update couldn't be downloaded."
+msgstr "Oyun güncellemesi indirilemedi."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:323
+#: src/xenia/ui/title_update_dialog_wx.cc:403
+msgid "The title update couldn't be saved."
+msgstr "Oyun güncellemesi kaydedilemedi."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:94
+#: src/xenia/ui/title_update_dialog_wx.cc:156
+#: src/xenia/ui/title_update_dialog_wx.cc:218
+#: src/xenia/ui/title_update_dialog_wx.cc:275
+#: src/xenia/ui/title_update_dialog_wx.cc:410
+msgid "Title Update"
+msgstr "Oyun Güncellemesi"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:246
+msgid "xboxunity.net couldn't be reached."
+msgstr "xboxunity.net'e ulaşılamadı."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:240
+msgid "xboxunity.net's answer couldn't be read."
+msgstr "xboxunity.net'in yanıtı okunamadı."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:243
+msgid "xboxunity.net's answer couldn't be saved."
+msgstr "xboxunity.net'in yanıtı kaydedilemedi."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:54
+msgid "Title update %u for %s is available (%s)."
+msgstr "Oyun güncellemesi %u, %s için indirilebilir (%s)."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:56
+msgid "A title update for %s is available (%s)."
+msgstr "%s için bir oyun güncellemesi indirilebilir (%s)."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:170
+msgid "A title update may be available for %s."
+msgstr "%s için bir oyun güncellemesi mevcut olabilir."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:173
+msgid "No newer title update is known for this release of %s."
+msgstr "%s oyununun bu sürümü için bilinen daha yeni bir oyun güncellemesi yok."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:182
+msgid "Check for Updates"
+msgstr "Güncellemeleri Kontrol Et"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:253
+msgid "Download"
+msgstr "İndir"
+
+#: src/xenia/app/emulator_window.cc:1323
+msgid "&Live sessions..."
+msgstr "&Live oturumları…"
+
+#: src/xenia/ui/game_info_panel_wx.cc:500
+#: src/xenia/ui/game_list_panel_wx.cc:97
+msgid "Players Online"
+msgstr "Çevrimiçi Oyuncular"
+
+#: src/xenia/ui/game_info_panel_wx.cc:503
+msgid "Online Sessions"
+msgstr "Çevrimiçi Oturumlar"
+
+#: src/xenia/ui/game_info_panel_wx.cc:521
+msgid "Peak Players Seen"
+msgstr "Görülen En Yüksek Oyuncu Sayısı"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:235
+msgid "Network"
+msgstr "Ağ"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:242
+msgid "Network Mode:"
+msgstr "Ağ Modu:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:332
+msgid "Console Language:"
+msgstr "Konsol Dili:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:338
+msgid "Console Country:"
+msgstr "Konsol Ülkesi:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:186
+msgid "Native (720p)"
+msgstr "Yerel (720p)"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:353
+msgid "Shows frames in step with the display's refresh, so they don't tear. Turning VSync off can lower latency, and allows variable refresh rate."
+msgstr "Kareleri ekranın yenilenmesiyle uyumlu gösterir, böylece görüntü yırtılmaz. VSync'i kapatmak gecikmeyi azaltabilir ve değişken yenileme hızına izin verir."
+
+#: src/xenia/app/emulator_window.cc:3033
+msgid "Xbox Live: Connected"
+msgstr "Xbox Live: Bağlı"
+
+#: src/xenia/app/emulator_window.cc:3035
+msgid "Xbox Live: Not connected"
+msgstr "Xbox Live: Bağlı Değil"
+
+#: src/xenia/app/emulator_window.cc:3031
+msgid "Xbox Live: Not enabled"
+msgstr "Xbox Live: Etkin Değil"
+
+#: src/xenia/app/emulator_window.cc:3776
+msgid "%s (not connected)"
+msgstr "%s (bağlı değil)"
+
+#: src/xenia/app/emulator_window.cc:1468
+#: src/xenia/app/emulator_window.cc:1470
+msgid "Microphone"
+msgstr "Mikrofon"
+
+#: src/xenia/app/emulator_window.cc:3738
+msgid "Microphone: %s"
+msgstr "Mikrofon: %s"
+
+#: src/xenia/app/emulator_window.cc:3739
+msgid "Microphone: %s (not connected)"
+msgstr "Mikrofon: %s (bağlı değil)"
+
+#: src/xenia/app/emulator_window.cc:3732
+msgid "Microphone: None"
+msgstr "Mikrofon: Yok"
+
+#: src/xenia/ui/app_update_wx.cc:392
+msgid "&Download"
+msgstr "&İndir"
+
+#: src/xenia/app/emulator_window.cc:1368
+msgid "Check for Updates..."
+msgstr "Güncellemeleri Kontrol Et…"
+
+#: src/xenia/app/emulator_window.cc:3000
+msgid "Couldn't check for updates. Check your internet connection and try again."
+msgstr "Güncellemeler kontrol edilemedi. İnternet bağlantınızı kontrol edip tekrar deneyin."
+
+#: src/xenia/ui/app_update_wx.cc:307
+msgid "Downloading Xenia-edge %s..."
+msgstr "Xenia-edge %s indiriliyor…"
+
+#: src/xenia/ui/app_update_wx.cc:329
+#: src/xenia/ui/app_update_wx.cc:362
+msgid "The update couldn't be installed."
+msgstr "Güncelleme yüklenemedi."
+
+#: src/xenia/app/emulator_window.cc:3048
+msgid "The update is installed. Start Xenia-edge again to use it."
+msgstr "Güncelleme yüklendi. Kullanmak için Xenia-edge'i yeniden başlatın."
+
+#: src/xenia/ui/app_update_wx.cc:380
+msgid "Xenia-edge %s is available. You have %s."
+msgstr "Xenia-edge %s kullanılabilir. Sizdeki sürüm: %s."
+
+#: src/xenia/app/emulator_window.cc:3008
+msgid "Xenia-edge %s is the newest version."
+msgstr "Xenia-edge %s en yeni sürüm."
+
+#: src/xenia/app/emulator_window.cc:3047
+#: src/xenia/ui/app_update_wx.cc:297
+#: src/xenia/ui/app_update_wx.cc:306
+#: src/xenia/ui/app_update_wx.cc:373
+msgid "Xenia-edge Update"
+msgstr "Xenia-edge Güncellemesi"
+
+#: src/xenia/app/emulator_window.cc:2590
+msgid "Don't show this again"
+msgstr "Bunu bir daha gösterme"
+
+#: src/xenia/app/emulator_window.cc:2589
+msgid "Network Usage"
+msgstr "Ağ Kullanımı"
+
+#: src/xenia/app/emulator_window.cc:2577
+msgid ""
+"In order to support online multiplayer features, Xenia Edge connects to several public servers on the internet. These are called Nostr relays and are used to facilitate matchmaking to find other players online in each game. The app also uses these to identify games with players who are currently online.\n"
+"\n"
+"Like any server you connect to, the relays can see your IP address. As can the players with whom you establish an online session, as Live connections are P2P. Simply checking how many players are online does not connect to other players.\n"
+"\n"
+"To play only on your local network and not connect to the public servers, turn on network_live_local_only. To turn off networking entirely set network_transport = \"off\"."
+msgstr ""
+"Çevrimiçi çok oyunculu özellikleri desteklemek için Xenia Edge, internetteki birkaç genel sunucuya bağlanır. Bunlara Nostr aktarıcıları denir ve her oyunda çevrimiçi olan diğer oyuncuları bulmak üzere eşleştirme için kullanılır. Uygulama bunları, şu anda çevrimiçi oyuncusu olan oyunları belirlemek için de kullanır.\n"
+"\n"
+"Bağlandığınız her sunucu gibi aktarıcılar da IP adresinizi görebilir. Live bağlantıları P2P olduğundan, çevrimiçi oturum kurduğunuz oyuncular da görebilir. Yalnızca kaç oyuncunun çevrimiçi olduğuna bakmak sizi diğer oyunculara bağlamaz.\n"
+"\n"
+"Yalnızca yerel ağınızda oynamak ve genel sunuculara bağlanmamak için network_live_local_only ayarını açın. Ağ özelliklerini tamamen kapatmak için network_transport = \"off\" olarak ayarlayın."
+
+#: src/xenia/ui/title_update_dialog_wx.cc:179
+msgid ""
+"Xenia Edge does not include any title updates or links to them. It can check whether XboxUnity (xboxunity.net), a community website, has one for this game. If one is found, you can choose to download it, and it comes directly from XboxUnity.\n"
+"\n"
+"This functionality is offered as a convenience, it is recommended that you always use title updates you obtained from your own console. If you already have the title update, you can install it from a file."
+msgstr ""
+"Xenia Edge herhangi bir oyun güncellemesi veya bunlara bağlantı içermez. Bir topluluk web sitesi olan XboxUnity'de (xboxunity.net) bu oyun için güncelleme olup olmadığını denetleyebilir. Bulunursa indirmeyi seçebilirsiniz; dosya doğrudan XboxUnity'den gelir.\n"
+"\n"
+"Bu işlev kolaylık sağlamak için sunulur, her zaman kendi konsolunuzdan aldığınız oyun güncellemelerini kullanmanız önerilir. Oyun güncellemesi zaten sizde varsa dosyadan yükleyebilirsiniz."
+
+#: src/xenia/app/emulator_window.cc:4040
+msgid "Headset"
+msgstr "Mikrofonlu Kulaklık"
+
+#: src/xenia/app/emulator_window.cc:542
+msgid "Output: %s"
+msgstr "Çıkış: %s"
+
+#: src/xenia/app/emulator_window.cc:542
+msgid "Output: %s (not connected)"
+msgstr "Çıkış: %s (bağlı değil)"
+
+#: src/xenia/app/emulator_window.cc:539
+msgid "Output: None"
+msgstr "Çıkış: Yok"
+
+#: src/xenia/app/emulator_window.cc:1383
+msgid "Voic&e"
+msgstr "&Mikrofonlar"
+
+#: src/xenia/app/emulator_window.cc:4054
+msgid "Volume: %u%%"
+msgstr "Ses Düzeyi: %u%%"

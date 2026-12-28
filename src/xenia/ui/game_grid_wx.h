@@ -38,18 +38,21 @@ class GameGrid : public wxScrolledCanvas {
     // Second line, e.g. a disc count. Optional.
     wxString sublabel;
     wxString tooltip;
+    // Shown on the art's top right corner, none when empty.
+    wxString badge;
   };
 
-  GameGrid(wxWindow* parent, int card_size_px);
+  GameGrid(wxWindow* parent, const wxSize& card_size);
 
-  // Art edge in device pixels. Drives the whole cell pitch.
-  void SetCardSize(int card_size_px);
+  // Art size in device pixels, which drives the whole cell pitch.
+  void SetCardSize(const wxSize& card_size);
   void SetPlaceholder(const wxBitmap& placeholder);
 
   // Replaces the contents. Selection is dropped; the caller restores it.
   void SetItems(std::vector<Item> items);
   // Fills in art that finished decoding after SetItems().
   void SetItemCard(size_t index, const wxBitmap& card);
+  void SetItemBadge(size_t index, const wxString& badge);
   size_t GetItemCount() const { return items_.size(); }
 
   enum class Direction { kLeft, kRight, kUp, kDown };
@@ -67,7 +70,9 @@ class GameGrid : public wxScrolledCanvas {
   void MoveSelection(int delta);
   void EnsureVisible(int index);
 
-  void SetSelectionChangedCallback(std::function<void()> cb) {
+  // `clicked` is set for a left click, which may be the start of a double
+  // click.
+  void SetSelectionChangedCallback(std::function<void(bool clicked)> cb) {
     selection_changed_cb_ = std::move(cb);
   }
   void SetActivatedCallback(std::function<void(int)> cb) {
@@ -101,17 +106,19 @@ class GameGrid : public wxScrolledCanvas {
   // Ellipsized copies of the labels, parallel to items_.
   std::vector<wxString> label_text_;
 
-  int card_size_px_ = 0;
+  wxSize card_size_;
   int cell_w_ = 1;
   int cell_h_ = 1;
   int margin_ = 0;
   int text_h_ = 0;
   int columns_ = 1;
+  // Cell width plus an even share of the width the whole cells leave over.
+  int column_pitch_ = 1;
 
   int selection_ = -1;
   int hover_ = -1;
 
-  std::function<void()> selection_changed_cb_;
+  std::function<void(bool clicked)> selection_changed_cb_;
   std::function<void(int)> activated_cb_;
   std::function<void(int, const wxPoint&)> context_menu_cb_;
 };

@@ -75,10 +75,12 @@ class VulkanDevice {
     // Nanoseconds per timestamp query tick; 0 if the device has no timestamps.
     float timestampPeriod = 0.0f;
     uint32_t maxViewportDimensions[2] = {4096, 4096};
+    uint32_t viewportSubPixelBits = 0;
     VkDeviceSize minUniformBufferOffsetAlignment = 256;
     VkDeviceSize minStorageBufferOffsetAlignment = 256;
     uint32_t maxFramebufferWidth = 4096;
     uint32_t maxFramebufferHeight = 4096;
+    uint32_t maxColorAttachments = 4;
     VkSampleCountFlags framebufferColorSampleCounts =
         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
     VkSampleCountFlags framebufferDepthSampleCounts =
@@ -103,6 +105,7 @@ class VulkanDevice {
     bool fullDrawIndexUint32 = false;
     bool independentBlend = false;
     bool geometryShader = false;
+    bool dualSrcBlend = false;
     bool tessellationShader = false;
     bool sampleRateShading = false;
     bool depthClamp = false;
@@ -156,11 +159,7 @@ class VulkanDevice {
     bool shaderSignedZeroInfNanPreserveFloat32 = false;
     bool shaderDenormFlushToZeroFloat32 = false;
     bool shaderRoundingModeRTEFloat32 = false;
-
-    // VK_EXT_fragment_shader_interlock (#252)
-
-    bool fragmentShaderSampleInterlock = false;
-    bool fragmentShaderPixelInterlock = false;
+    bool shaderRoundingModeRTZFloat32 = false;
 
     // VK_EXT_sample_locations (#144)
 
@@ -206,6 +205,12 @@ class VulkanDevice {
     // VK_EXT_conditional_rendering (#82)
 
     bool conditionalRendering = false;
+
+    // VK_EXT_depth_bias_control (#284)
+
+    bool depthBiasControl = false;
+    bool leastRepresentableValueForceUnormRepresentation = false;
+    bool depthBiasExact = false;
   };
 
   // Properties of the core API and enabled extensions, and enabled features.
@@ -220,6 +225,7 @@ class VulkanDevice {
   // `ext_major_minor_` prefix rather than `ext_`).
   struct Extensions {
     bool ext_KHR_swapchain = false;                     // #2
+    bool ext_EXT_shader_subgroup_vote = false;          // #66
     bool ext_1_1_KHR_dedicated_allocation = false;      // #128
     bool ext_EXT_shader_stencil_export = false;         // #141
     bool ext_EXT_sample_locations = false;              // #144
@@ -241,6 +247,7 @@ class VulkanDevice {
     // VK_NV_fragment_shader_barycentric (#203)
     bool ext_KHR_fragment_shader_barycentric = false;
     bool ext_EXT_conditional_rendering = false;  // #82
+    bool ext_EXT_depth_bias_control = false;     // #284
 #if XE_PLATFORM_WIN32
     // VK_EXT_full_screen_exclusive (#256, Windows only)
     bool ext_EXT_full_screen_exclusive = false;
@@ -282,6 +289,8 @@ class VulkanDevice {
 #include "xenia/ui/vulkan/functions/device_1_3_khr_dynamic_rendering.inc"
     // VK_EXT_conditional_rendering (#82)
 #include "xenia/ui/vulkan/functions/device_ext_conditional_rendering.inc"
+    // VK_EXT_depth_bias_control (#284)
+#include "xenia/ui/vulkan/functions/device_ext_depth_bias_control.inc"
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 #undef XE_UI_VULKAN_FUNCTION
   };

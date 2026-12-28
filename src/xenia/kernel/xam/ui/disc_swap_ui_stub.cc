@@ -11,8 +11,6 @@
 
 #include "xenia/kernel/xam/ui/disc_swap_ui.h"
 
-#include <utility>
-
 #include "xenia/ui/imgui_dialog.h"
 
 namespace xe {
@@ -23,16 +21,11 @@ namespace ui {
 DiscSwapUI::DiscSwapUI(xe::ui::ImGuiDrawer* imgui_drawer,
                        xe::hid::InputSystem* input_system,
                        const std::string& message,
-                       const std::vector<DiscInfo>& discs, bool show_error,
-                       std::string title, std::string list_prompt,
-                       bool allow_browse)
+                       const std::vector<DiscInfo>& discs, bool show_error)
     : XamGamepadDialog(imgui_drawer, input_system),
-      title_(std::move(title)),
       message_(message),
       error_message_(show_error ? message : ""),
-      list_prompt_(std::move(list_prompt)),
       show_error_(show_error),
-      allow_browse_(allow_browse),
       discs_(discs) {
   // Stub implementation - never drawn, always cancelled.
 }

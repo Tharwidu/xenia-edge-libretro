@@ -106,8 +106,8 @@ void Run(std::vector<Job> jobs, libretro_disc::LogFn log) {
     std::error_code ec;
     std::filesystem::create_directories(staging, ec);
     if (!entry ||
-        vfs::VirtualFileSystem::ExtractContentFile(entry, staging, copied,
-                                                   true) != 0 ||
+        vfs::VirtualFileSystem::ExtractContentFile(entry, staging, copied) !=
+            0 ||
         std::filesystem::file_size(staged, ec) != job.size) {
       if (log) {
         log(RETRO_LOG_ERROR, "[Xenia] Could not install %s from %s\n",

@@ -23,6 +23,7 @@
 #include "xenia/base/string_buffer.h"
 #include "xenia/base/system.h"
 #include "xenia/emulator.h"
+#include "xenia/kernel/xam/indie_game.h"
 #include "xenia/ui/config_helpers.h"
 #include "xenia/vfs/iso_metadata.h"
 #include "xenia/vfs/stfs_metadata.h"
@@ -115,7 +116,7 @@ void PrintConfigToLog(const std::filesystem::path& file_path) {
     config_dump += (category_mark ? "\n" : "") + config_line + "\n";
   }
   config_dump += "----------- END OF CONFIG DUMP ----";
-  XELOGI("{}", config_dump);
+  XELOGI("{}", xe::strip_pii(config_dump));
 
   file.close();
 }
@@ -204,15 +205,16 @@ void MigrateLegacyCvars(const toml::table& config) {
           auto new_cvar = (*cvar::ConfigVars).find(alias.new_name);
           if (new_cvar != (*cvar::ConfigVars).end()) {
             auto config_var = static_cast<cvar::IConfigVar*>(new_cvar->second);
-            // If new_value is "*", copy the original value as-is
-            std::string final_value =
-                (alias.new_value == "*") ? var_value : alias.new_value;
-            // A bool doesn't load from a string node.
-            if (dynamic_cast<cvar::ConfigVar<bool>*>(config_var)) {
-              toml::value new_value(final_value == "true");
+            // A new value of "*" copies the old one as it is, whatever its
+            // type.
+            if (alias.new_value == "*") {
+              config_var->LoadConfigValue(&value);
+            } else if (dynamic_cast<cvar::ConfigVar<bool>*>(config_var)) {
+              // A bool doesn't load from a string node.
+              toml::value new_value(alias.new_value == "true");
               config_var->LoadConfigValue(&new_value);
             } else {
-              toml::value new_value(final_value);
+              toml::value new_value(alias.new_value);
               config_var->LoadConfigValue(&new_value);
             }
             // Loading the old value under the same name, now of another type,
@@ -266,7 +268,8 @@ void ReadConfig(const std::filesystem::path& file_path,
         XELOGI("Command line overrides:");
         has_overrides = true;
       }
-      XELOGI("  {} = {}", config_var->name(), config_var->commandline_value());
+      XELOGI("  {} = {}", config_var->name(),
+             xe::strip_pii(config_var->commandline_value()));
     }
   }
 
@@ -296,7 +299,7 @@ void ReadConfig(const std::filesystem::path& file_path,
     cvar::config_type_mismatch_warnings->clear();
   }
 
-  XELOGI("Loaded config: {}", file_path);
+  XELOGI("Loaded config: {}", xe::strip_pii(xe::path_to_utf8(file_path)));
 }
 
 uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
@@ -310,7 +313,10 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
 
   uint32_t title_id = 0;
 
-  if (ext == ".iso") {
+  // An installed indie game is configured as itself.
+  if (auto game = xe::kernel::xam::ReadIndieGame(game_path)) {
+    title_id = game->title_id;
+  } else if (ext == ".iso") {
     if (auto metadata = xe::vfs::ExtractIsoMetadata(game_path)) {
       title_id = metadata->title_id;
     } else if (auto xbe = xe::vfs::ExtractXbeMetadata(game_path)) {
@@ -362,12 +368,13 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
   }
 
   if (title_id == 0) {
-    XELOGI("Could not extract title_id from: {}", xe::path_to_utf8(game_path));
+    XELOGI("Could not extract title_id from: {}",
+           xe::strip_pii(xe::path_to_utf8(game_path)));
     return 0;
   }
 
   XELOGI("Extracted title_id {:08X} from: {}", title_id,
-         xe::path_to_utf8(game_path));
+         xe::strip_pii(xe::path_to_utf8(game_path)));
 
   // Load the game config directly into cvars.
   const auto game_config_path = GetGameConfigPath(title_id);
@@ -377,7 +384,8 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
 
   try {
     const auto config = ParseConfig(game_config_path);
-    XELOGI("Loading game config: {}", xe::path_to_utf8(game_config_path));
+    XELOGI("Loading game config: {}",
+           xe::strip_pii(xe::path_to_utf8(game_config_path)));
 
     size_t override_count = 0;
     for (auto& it : *cvar::ConfigVars) {
@@ -385,7 +393,18 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
       toml::path config_key =
           toml::path(config_var->category() + "." + config_var->name());
 
-      const auto config_key_node = config.at_path(config_key);
+      auto config_key_node = config.at_path(config_key);
+      // A renamed cvar also loads from its old name.
+      for (const auto& alias : xe::ui::GetCvarAliases()) {
+        if (config_key_node) {
+          break;
+        }
+        if (alias.new_name == config_var->name() &&
+            alias.old_name != alias.new_name && alias.old_value == "*") {
+          config_key_node = config.at_path(
+              toml::path(config_var->category() + "." + alias.old_name));
+        }
+      }
       if (config_key_node) {
         if (!LoadAliasedGameConfigValue(config_var, *config_key_node.node())) {
           config_var->LoadGameConfigValue(config_key_node.node());
@@ -401,7 +420,8 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
     XELOGI("Applied {} game config override(s)", override_count);
   } catch (const std::exception& e) {
     XELOGE("Failed to parse game config {}: {}",
-           xe::path_to_utf8(game_config_path), e.what());
+           xe::strip_pii(xe::path_to_utf8(game_config_path)),
+           xe::strip_pii(e.what()));
   }
 
   return title_id;
@@ -423,13 +443,18 @@ void SaveGameConfig(uint32_t title_id, const toml::table& config_table) {
 
     file << "# Game-specific config overrides\n";
     file << "# Title ID: " << fmt::format("{:08X}", title_id) << "\n\n";
-    file << config_table << "\n";
+    // Double quotes, like the main config.
+    file << toml::toml_formatter(config_table,
+                                 toml::toml_formatter::default_flags &
+                                     ~toml::format_flags::allow_literal_strings)
+         << "\n";
     file.close();
 
     XELOGI("Saved game config for title {:08X}", title_id);
   } catch (const std::exception& e) {
     XELOGE("Failed to save game config {}: {}",
-           xe::path_to_utf8(game_config_path), e.what());
+           xe::strip_pii(xe::path_to_utf8(game_config_path)),
+           xe::strip_pii(e.what()));
     throw;
   }
 }
@@ -552,7 +577,8 @@ toml::table LoadGameConfig(uint32_t title_id) {
       config_table = toml::parse_file(xe::path_to_utf8(game_config_path));
     } catch (const std::exception& e) {
       XELOGE("Failed to parse game config {}: {}",
-             xe::path_to_utf8(game_config_path), e.what());
+             xe::strip_pii(xe::path_to_utf8(game_config_path)),
+             xe::strip_pii(e.what()));
     }
   }
   return config_table;
@@ -565,7 +591,8 @@ void ReloadConfig() {
 
   if (std::filesystem::exists(config_path)) {
     ReadConfig(config_path, false);
-    XELOGI("Reloaded config from: {}", xe::path_to_utf8(config_path));
+    XELOGI("Reloaded config from: {}",
+           xe::strip_pii(xe::path_to_utf8(config_path)));
   }
 }
 
@@ -616,7 +643,9 @@ void SaveConfig() {
       }
       last_category = config_var->category();
       last_multiline_description = false;
-      sb.AppendFormat("[{}]\n", last_category);
+      // TOML needs quotes around names with spaces.
+      const bool quoted = last_category.find(' ') != std::string::npos;
+      sb.AppendFormat(quoted ? "[\"{}\"]\n" : "[{}]\n", last_category);
     } else if (last_multiline_description) {
       last_multiline_description = false;
       sb.Append('\n');
@@ -672,7 +701,8 @@ void SaveConfig() {
 
   auto handle = xe::filesystem::OpenFile(config_path, "wb");
   if (!handle) {
-    XELOGE("Failed to open '{}' for writing.", config_path);
+    XELOGE("Failed to open '{}' for writing.",
+           xe::strip_pii(xe::path_to_utf8(config_path)));
   } else {
     fwrite(sb.buffer(), 1, sb.length(), handle);
     fclose(handle);

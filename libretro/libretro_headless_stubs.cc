@@ -28,21 +28,6 @@ std::unique_ptr<FilePicker> FilePicker::Create() { return nullptr; }
 bool EnsureVulkanLoader(const std::filesystem::path& vulkan_dir) {
   return true;
 }
-
-// Agility runtime / debug layer installers relaunch the process on success —
-// unacceptable inside a libretro frontend. Report "not installed" and let the
-// D3D12 backend run against the inbox D3D12 (or vkd3d-proton under wine).
-bool EnsureAgilityRuntime(const std::filesystem::path& d3d12_dir) {
-  return false;
-}
-
-bool EnsureDebugLayer(const std::filesystem::path& d3d12_dir) {
-  return false;
-}
-
-bool EnsureShaderCompilerRuntime(const std::filesystem::path& d3d12_dir) {
-  return false;
-}
 #endif
 
 }  // namespace ui

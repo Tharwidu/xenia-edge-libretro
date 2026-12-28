@@ -11,6 +11,7 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/xbox.h"
 
@@ -18,13 +19,31 @@ namespace xe {
 namespace kernel {
 namespace xboxkrnl {
 
+// The speaker configuration starts out as the dashboard audio setting.
+// XAudioSetSpeakerConfig replaces it and XAudioGetSpeakerConfig returns it
+// until the title ends.
 dword_result_t XAudioGetSpeakerConfig_entry(lpdword_t config_ptr) {
+  if (!config_ptr) {
+    return X_E_INVALIDARG;
+  }
+  if (const auto config = GetXboxkrnlModule()->speaker_config()) {
+    *config_ptr = *config;
+    return X_ERROR_SUCCESS;
+  }
   kernel_state()->xconfig()->ReadSetting(
       XCONFIG_USER_CATEGORY,
       XCONFIG_USER_CATEGORY_ENTRIES::XCONFIG_USER_AUDIO_FLAGS, config_ptr);
   return X_ERROR_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(XAudioGetSpeakerConfig, kAudio, kImplemented);
+
+dword_result_t XAudioSetSpeakerConfig_entry(dword_t config) {
+  // Host output keeps its own channel layout and the guest mixes 5.1 frames
+  // regardless. Only the value reported back to titles changes.
+  GetXboxkrnlModule()->set_speaker_config(config);
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XAudioSetSpeakerConfig, kAudio, kImplemented);
 
 // Structure for XAudioQueryDriverPerformance
 struct XAudioDriverPerformance {
@@ -47,7 +66,7 @@ dword_result_t XAudioQueryDriverPerformance_entry(
   auto audio_system = kernel_state()->emulator()->audio_system();
 
   // Get real performance metrics from the audio system
-  apu::AudioSystem::ClientPerformance perf;
+  apu::AudioSystem::ClientPerformance perf = {};
   if (audio_system->GetClientPerformance(client_index, &perf)) {
     perf_ptr->frames_submitted = perf.frames_submitted;
     perf_ptr->frames_processed = perf.frames_processed;
@@ -78,27 +97,44 @@ DECLARE_XBOXKRNL_EXPORT1(XAudioQueryDriverPerformance, kAudio, kStub);
 
 dword_result_t XAudioGetVoiceCategoryVolumeChangeMask_entry(
     lpunknown_t driver_ptr, lpdword_t out_ptr) {
-  assert_true((driver_ptr.guest_address() & 0xFFFF0000) == 0x41550000);
-
+  // Some games spin threads on this.
   xe::threading::MaybeYield();
 
-  // Checking these bits to see if any voice volume changed.
-  // I think.
-  *out_ptr = 0;
+  const uint32_t handle = driver_ptr.guest_address();
+  uint32_t mask = 0;
+  if ((handle & 0xFFFF0000) != 0x41550000 ||
+      !kernel_state()->emulator()->audio_system()->TakeVoiceCategoryChangeMask(
+          handle & 0x0000FFFF, &mask)) {
+    return X_E_INVALIDARG;
+  }
+  *out_ptr = mask;
   return X_ERROR_SUCCESS;
 }
-DECLARE_XBOXKRNL_EXPORT2(XAudioGetVoiceCategoryVolumeChangeMask, kAudio, kStub,
-                         kHighFrequency);
+DECLARE_XBOXKRNL_EXPORT2(XAudioGetVoiceCategoryVolumeChangeMask, kAudio,
+                         kImplemented, kHighFrequency);
 
-dword_result_t XAudioGetVoiceCategoryVolume_entry(dword_t unk,
+dword_result_t XAudioGetVoiceCategoryVolume_entry(dword_t category,
                                                   lpfloat_t out_ptr) {
-  // Expects a floating point single. Volume %?
-  *out_ptr = 1.0f;
-
+  float volume = 0.0f;
+  if (!kernel_state()->emulator()->audio_system()->GetVoiceCategoryVolume(
+          category, &volume)) {
+    return X_E_INVALIDARG;
+  }
+  *out_ptr = volume;
   return X_ERROR_SUCCESS;
 }
-DECLARE_XBOXKRNL_EXPORT2(XAudioGetVoiceCategoryVolume, kAudio, kStub,
+DECLARE_XBOXKRNL_EXPORT2(XAudioGetVoiceCategoryVolume, kAudio, kImplemented,
                          kHighFrequency);
+
+dword_result_t XAudioSetVoiceCategoryVolume_entry(dword_t category,
+                                                  double_t volume) {
+  if (!kernel_state()->emulator()->audio_system()->SetVoiceCategoryVolume(
+          category, static_cast<float>(volume))) {
+    return X_E_INVALIDARG;
+  }
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XAudioSetVoiceCategoryVolume, kAudio, kImplemented);
 
 dword_result_t XAudioEnableDucker_entry(dword_t unk) { return X_ERROR_SUCCESS; }
 DECLARE_XBOXKRNL_EXPORT1(XAudioEnableDucker, kAudio, kStub);

@@ -104,14 +104,6 @@ add_library(tomlplusplus INTERFACE)
 target_include_directories(tomlplusplus INTERFACE tomlplusplus/include)
 
 # ==============================================================================
-# dxbc
-# ==============================================================================
-add_library(dxbc STATIC
-  dxbc/DXBCChecksum.cpp
-)
-target_include_directories(dxbc PUBLIC dxbc)
-
-# ==============================================================================
 # discord-rpc
 # ==============================================================================
 add_library(discord-rpc STATIC
@@ -158,8 +150,7 @@ target_include_directories(fmt PUBLIC fmt/include)
 
 # ==============================================================================
 # glslang-spirv (runtime: SPIR-V emission primitives for Xenia's own
-# SpirvShaderTranslator; used by the Vulkan backend and by the Metal backend's
-# SPIRV-Cross path)
+# SpirvShaderTranslator; used by the Vulkan and Metal backends)
 # ==============================================================================
 file(GLOB _glslang_spirv_cpp "glslang/SPIRV/*.cpp")
 file(GLOB _glslang_spirv_h "glslang/SPIRV/*.h")
@@ -281,8 +272,7 @@ endif()
 endif()  # NOT _xe_use_host_shader_cc (SPIRV-Tools + glslang block)
 
 # ==============================================================================
-# SPIRV-Cross (Apple only — used at runtime by xenia-gpu-metal for SPIR-V → MSL
-# via MslShader, and by MoltenVKShaderConverter below)
+# SPIRV-Cross (Apple only — used by MoltenVKShaderConverter below)
 # ==============================================================================
 if(APPLE)
   add_library(spirv-cross STATIC
@@ -300,6 +290,16 @@ if(APPLE)
   if(MSVC)
     target_compile_options(spirv-cross PRIVATE /EHsc)
   endif()
+endif()
+
+# ==============================================================================
+# spirv2air (Apple only — compiles xenia-gpu-metal's SPIR-V shaders straight to
+# AIR)
+# ==============================================================================
+if(APPLE)
+  set(SPIRV2AIR_SPIRV_HEADERS_DIR
+      "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Headers/include")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/spirv2air/cmake/spirv2air.cmake")
 endif()
 
 # ==============================================================================
@@ -479,21 +479,128 @@ add_library(imgui STATIC
 target_include_directories(imgui PUBLIC imgui PRIVATE stb)
 
 # ==============================================================================
-# mbedtls (crypto modules only, chosen in mbedtls-xenia/xenia_mbedtls_config.h)
+# libjuice (ICE connections between Xenia instances over the internet)
+# ==============================================================================
+add_library(juice STATIC
+  libjuice/src/addr.c
+  libjuice/src/agent.c
+  libjuice/src/base64.c
+  libjuice/src/conn.c
+  libjuice/src/conn_mux.c
+  libjuice/src/conn_poll.c
+  libjuice/src/conn_thread.c
+  libjuice/src/const_time.c
+  libjuice/src/crc32.c
+  libjuice/src/hash.c
+  libjuice/src/hmac.c
+  libjuice/src/ice.c
+  libjuice/src/juice.c
+  libjuice/src/log.c
+  libjuice/src/random.c
+  libjuice/src/stun.c
+  libjuice/src/tcp.c
+  libjuice/src/timestamp.c
+  libjuice/src/turn.c
+  libjuice/src/udp.c
+)
+target_include_directories(juice PUBLIC libjuice/include
+  PRIVATE libjuice/include/juice)
+target_compile_definitions(juice PUBLIC JUICE_STATIC
+  PRIVATE NO_SERVER USE_NETTLE=0)
+if(WIN32)
+  target_link_libraries(juice PRIVATE bcrypt ws2_32)
+else()
+  find_package(Threads REQUIRED)
+  target_link_libraries(juice PRIVATE Threads::Threads)
+endif()
+
+# ==============================================================================
+# miniupnpc (UPnP port mappings for play over the internet)
+# ==============================================================================
+add_library(miniupnpc STATIC
+  miniupnp/miniupnpc/src/addr_is_reserved.c
+  miniupnp/miniupnpc/src/connecthostport.c
+  miniupnp/miniupnpc/src/igd_desc_parse.c
+  miniupnp/miniupnpc/src/minisoap.c
+  miniupnp/miniupnpc/src/minissdpc.c
+  miniupnp/miniupnpc/src/miniupnpc.c
+  miniupnp/miniupnpc/src/miniwget.c
+  miniupnp/miniupnpc/src/minixml.c
+  miniupnp/miniupnpc/src/portlistingparse.c
+  miniupnp/miniupnpc/src/receivedata.c
+  miniupnp/miniupnpc/src/upnpcommands.c
+  miniupnp/miniupnpc/src/upnpdev.c
+  miniupnp/miniupnpc/src/upnperrors.c
+  miniupnp/miniupnpc/src/upnpreplyparse.c
+)
+# The header miniupnpc's own build generates, with its version.
+function(xe_miniupnpc_strings)
+  file(STRINGS miniupnp/miniupnpc/VERSION version LIMIT_COUNT 1)
+  string(STRIP "${version}" PROJECT_VERSION)
+  configure_file(miniupnp/miniupnpc/miniupnpcstrings.h.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/miniupnpc/miniupnpcstrings.h)
+endfunction()
+xe_miniupnpc_strings()
+target_include_directories(miniupnpc PUBLIC miniupnp/miniupnpc/include
+  PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/miniupnpc)
+target_compile_definitions(miniupnpc PUBLIC MINIUPNP_STATICLIB)
+if(WIN32)
+  target_compile_definitions(miniupnpc PRIVATE
+    _CRT_SECURE_NO_WARNINGS _WINSOCK_DEPRECATED_NO_WARNINGS)
+  target_link_libraries(miniupnpc PRIVATE ws2_32 iphlpapi)
+else()
+  target_compile_definitions(miniupnpc PRIVATE
+    MINIUPNPC_SET_SOCKET_TIMEOUT MINIUPNPC_GET_SRC_ADDR
+    _BSD_SOURCE _DEFAULT_SOURCE)
+  if(APPLE)
+    target_compile_definitions(miniupnpc PRIVATE _DARWIN_C_SOURCE)
+  else()
+    target_compile_definitions(miniupnpc PRIVATE _XOPEN_SOURCE=600)
+  endif()
+endif()
+
+# ==============================================================================
+# mbedtls (modules chosen in mbedtls-xenia/xenia_mbedtls_config.h)
 # ==============================================================================
 add_library(mbedtls STATIC
   mbedtls/library/aes.c
+  mbedtls/library/asn1parse.c
+  mbedtls/library/asn1write.c
+  mbedtls/library/base64.c
   mbedtls/library/bignum.c
   mbedtls/library/bignum_core.c
+  mbedtls/library/cipher.c
+  mbedtls/library/cipher_wrap.c
   mbedtls/library/constant_time.c
   mbedtls/library/des.c
   mbedtls/library/dhm.c
+  mbedtls/library/ecdh.c
+  mbedtls/library/ecdsa.c
+  mbedtls/library/ecp.c
+  mbedtls/library/ecp_curves.c
+  mbedtls/library/gcm.c
+  mbedtls/library/hkdf.c
   mbedtls/library/md.c
   mbedtls/library/md5.c
+  mbedtls/library/oid.c
+  mbedtls/library/pem.c
+  mbedtls/library/pk.c
+  mbedtls/library/pk_ecc.c
+  mbedtls/library/pk_wrap.c
+  mbedtls/library/pkparse.c
   mbedtls/library/platform_util.c
+  mbedtls/library/rsa.c
+  mbedtls/library/rsa_alt_helpers.c
   mbedtls/library/sha1.c
   mbedtls/library/sha256.c
   mbedtls/library/sha512.c
+  mbedtls/library/ssl_ciphersuites.c
+  mbedtls/library/ssl_client.c
+  mbedtls/library/ssl_msg.c
+  mbedtls/library/ssl_tls.c
+  mbedtls/library/ssl_tls12_client.c
+  mbedtls/library/x509.c
+  mbedtls/library/x509_crt.c
 )
 target_include_directories(mbedtls PUBLIC mbedtls/include mbedtls-xenia)
 target_compile_definitions(mbedtls PUBLIC
@@ -525,6 +632,20 @@ add_library(pugixml STATIC
   pugixml/src/pugixml.cpp
 )
 target_include_directories(pugixml PUBLIC pugixml/src)
+
+# ==============================================================================
+# secp256k1 (BIP-340 signatures for Nostr)
+# ==============================================================================
+add_library(secp256k1 STATIC
+  secp256k1/src/secp256k1.c
+  secp256k1/src/precomputed_ecmult.c
+  secp256k1/src/precomputed_ecmult_gen.c
+)
+target_include_directories(secp256k1 PUBLIC secp256k1/include)
+target_compile_definitions(secp256k1
+  PRIVATE ENABLE_MODULE_EXTRAKEYS=1 ENABLE_MODULE_SCHNORRSIG=1
+  PUBLIC SECP256K1_STATIC
+)
 
 # ==============================================================================
 # snappy
@@ -1125,6 +1246,32 @@ add_library(libavformat STATIC
 target_link_libraries(libavformat PRIVATE libavutil libavcodec)
 ffmpeg_common(libavformat)
 
+# --- libswresample ---
+add_library(libswresample STATIC
+  FFmpeg/libswresample/audioconvert.c
+  FFmpeg/libswresample/dither.c
+  FFmpeg/libswresample/options.c
+  FFmpeg/libswresample/rematrix.c
+  FFmpeg/libswresample/resample.c
+  FFmpeg/libswresample/resample_dsp.c
+  FFmpeg/libswresample/swresample.c
+  FFmpeg/libswresample/swresample_frame.c
+  FFmpeg/libswresample/version.c
+)
+# aarch64 platform files (x86 SIMD needs x86asm, which is off)
+if(XE_TARGET_AARCH64 AND XE_HAS_GAS_ASM)
+  target_sources(libswresample PRIVATE
+    FFmpeg/libswresample/aarch64/audio_convert_init.c
+    FFmpeg/libswresample/aarch64/resample_init.c
+  )
+  xe_add_gas_sources(libswresample
+    FFmpeg/libswresample/aarch64/audio_convert_neon.S
+    FFmpeg/libswresample/aarch64/resample.S
+  )
+endif()
+target_link_libraries(libswresample PRIVATE libavutil)
+ffmpeg_common(libswresample)
+
 # ==============================================================================
 # wxWidgets
 # ==============================================================================
@@ -1152,6 +1299,11 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android" AND NOT XENIA_BUILD_LIBRETRO)
       find_package(OpenGL REQUIRED)
       find_package(ZLIB REQUIRED)
       find_package(EXPAT REQUIRED)
+      if(NOT APPLE)
+        # wxWebRequest's only Linux backend. Without it wx drops wxWebRequest
+        # and with it wx::net.
+        find_package(CURL REQUIRED)
+      endif()
       # Tag bare IMPORTED_LOCATION imports with Release before wx is added —
       # wx references these targets during its own configure pass, where
       # CMAKE_MAP_IMPORTED_CONFIG_DEBUG="Release;NOCONFIG" can't resolve a
@@ -1207,6 +1359,13 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android" AND NOT XENIA_BUILD_LIBRETRO)
     set(wxUSE_LIBJPEG OFF CACHE BOOL "" FORCE)
     set(wxUSE_LIBWEBP OFF CACHE BOOL "" FORCE)
     set(wxUSE_NANOSVG OFF CACHE BOOL "" FORCE)
+    set(wxUSE_APPINDICATOR OFF CACHE BOOL "" FORCE)
+    # Forced since wx caches these as OFF when it can't find a backend, which
+    # would outlive installing one.
+    set(wxUSE_WEBREQUEST ON CACHE BOOL "" FORCE)
+    if(UNIX AND NOT APPLE)
+      set(wxUSE_WEBREQUEST_CURL ON CACHE BOOL "" FORCE)
+    endif()
     add_subdirectory(wxWidgets)
     if(WIN32)
       # Generic file dialog (not built by default on MSW) — used as a Wine
@@ -1254,291 +1413,10 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android" AND NOT XENIA_BUILD_LIBRETRO)
     set_property(DIRECTORY PROPERTY COMPILE_OPTIONS
         "${_xe_save_thirdparty_options}")
     add_library(xe-wxWidgets INTERFACE)
-    target_link_libraries(xe-wxWidgets INTERFACE wx::aui wx::adv wx::core wx::base)
+    target_link_libraries(xe-wxWidgets INTERFACE
+        wx::aui wx::adv wx::core wx::net wx::base)
     # Consumers including wx headers must agree on wxDEBUG_LEVEL with the
     # compiled wx libraries to keep inline assert expansions consistent.
     target_compile_definitions(xe-wxWidgets INTERFACE
         $<$<CONFIG:Release>:wxDEBUG_LEVEL=0>)
-endif()
-
-# spirv_to_dxil (Mesa, NIR based SPIR-V to DXIL) is the D3D12 guest shader
-# backend. Mesa is meson only, so it is built out of tree by meson and linked
-# statically (no runtime DLL, matching the rest of xenia). libspirv_to_dxil.a
-# does not bundle its deps, so we link the whole archive set (nir, vtn,
-# compiler, dxil_compiler, util, blake3, and on Windows the bundled zlib wrap).
-#
-# Built on WIN32 and APPLE. The Windows build runs release with /MD to match
-# xenia's CRT under an MSVC environment so meson detects cl. Verify the archive
-# paths below against the real build output if Mesa is restructured.
-if(WIN32 OR APPLE)
-  # Mesa source tree built for spirv_to_dxil. Defaults to the third_party/mesa
-  # submodule (our fork with the barycentric, linking, keep_io_vars and FSI->ROV
-  # changes). Repoint this cache variable to build a different Mesa checkout.
-  get_filename_component(_xe_mesa_default
-      "${CMAKE_SOURCE_DIR}/third_party/mesa" ABSOLUTE)
-  set(XENIA_MESA_SOURCE_DIR "${_xe_mesa_default}" CACHE PATH
-      "Mesa source tree built for spirv_to_dxil")
-  set(_xe_mesa_dir "${XENIA_MESA_SOURCE_DIR}")
-  if(NOT EXISTS "${_xe_mesa_dir}/meson.build")
-    message(FATAL_ERROR
-      "spirv_to_dxil requires a Mesa tree at ${_xe_mesa_dir}. Run: "
-      "git submodule update --init third_party/mesa "
-      "(or set XENIA_MESA_SOURCE_DIR to your Mesa checkout).")
-  endif()
-  find_program(XE_MESON_EXECUTABLE meson)
-  find_program(XE_NINJA_EXECUTABLE ninja)
-  if(NOT XE_MESON_EXECUTABLE OR NOT XE_NINJA_EXECUTABLE)
-    message(FATAL_ERROR
-      "spirv_to_dxil needs meson>=1.4 and ninja on PATH (and the python mako "
-      "module). meson=${XE_MESON_EXECUTABLE} ninja=${XE_NINJA_EXECUTABLE}")
-  endif()
-
-  set(_xe_s2d_build "${CMAKE_BINARY_DIR}/third_party/mesa-build")
-  set(_xe_s2d_main "${_xe_s2d_build}/src/microsoft/spirv_to_dxil/libspirv_to_dxil.a")
-  # Dependency archives, in the layout meson emits under the build tree.
-  set(_xe_s2d_deps
-    "${_xe_s2d_build}/src/microsoft/compiler/libdxil_compiler.a"
-    "${_xe_s2d_build}/src/compiler/spirv/libvtn.a"
-    "${_xe_s2d_build}/src/compiler/nir/libnir.a"
-    "${_xe_s2d_build}/src/compiler/libcompiler.a"
-    "${_xe_s2d_build}/src/util/libmesa_util.a"
-    "${_xe_s2d_build}/src/util/libmesa_util_simd.a"
-    "${_xe_s2d_build}/src/c11/impl/libmesa_util_c11.a"
-    "${_xe_s2d_build}/src/util/blake3/libblake3.a")
-  # Windows has no system zlib, so meson builds the bundled wrap subproject.
-  # macOS finds the system zlib, so that archive is never emitted there.
-  if(WIN32)
-    list(APPEND _xe_s2d_deps "${_xe_s2d_build}/subprojects/zlib-1.3.1/libz.a")
-  endif()
-
-  # We only static-link the archives above; spirv_to_dxil is a both_libraries()
-  # target, so a full "meson compile" also links spirv_to_dxil.dll and builds
-  # the spirv2dxil.exe tool, neither of which we consume. Drive ninja against
-  # exactly the archive outputs instead (each pulls in its own objects and
-  # codegen), skipping the dll link and the exe. Ninja matches target names
-  # relative to the build dir, so strip the absolute prefix.
-  set(_xe_s2d_ninja_targets "")
-  foreach(_xe_ar IN LISTS _xe_s2d_main _xe_s2d_deps)
-    file(RELATIVE_PATH _xe_ar_rel "${_xe_s2d_build}" "${_xe_ar}")
-    list(APPEND _xe_s2d_ninja_targets "${_xe_ar_rel}")
-  endforeach()
-
-  # Meson takes [host_machine] from the build machine, so an off-arch target
-  # needs a cross file - which also drops its run-the-sanity-binary probe.
-  set(_xe_s2d_host_aarch64 FALSE)
-  if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64|arm64")
-    set(_xe_s2d_host_aarch64 TRUE)
-  endif()
-  set(_xe_s2d_cross FALSE)
-  if((XE_TARGET_AARCH64 AND NOT _xe_s2d_host_aarch64) OR
-     (_xe_s2d_host_aarch64 AND NOT XE_TARGET_AARCH64))
-    set(_xe_s2d_cross TRUE)
-  endif()
-  if(XE_TARGET_AARCH64)
-    set(_xe_s2d_cpu "aarch64")
-  else()
-    set(_xe_s2d_cpu "x86_64")
-  endif()
-
-  # Common meson feature toggles. MSVC also needs the CRT selector and a warning
-  # override; clang (macOS) rejects the MSVC /wd flag, so those are MSVC only.
-  set(_xe_s2d_meson_args
-    --default-library=static --buildtype=release
-    -Dspirv-to-dxil=true
-    -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms=
-    -Dglx=disabled -Degl=disabled -Dgbm=disabled
-    -Dopengl=false -Dgles1=disabled -Dgles2=disabled
-    -Dllvm=disabled -Dvideo-codecs=)
-  if(MSVC)
-    # /MD matches xenia's CRT; /wd4189 overrides mesa's /we4189: Release strips
-    # asserts, leaving assert-only locals that would trip the promoted warning.
-    list(APPEND _xe_s2d_meson_args
-      -Db_vscrt=md -Dc_args=/wd4189 -Dcpp_args=/wd4189)
-    if(_xe_s2d_cross)
-      set(_xe_s2d_cross_file
-        "${CMAKE_CURRENT_BINARY_DIR}/mesa-windows-cross-${_xe_s2d_cpu}.ini")
-      file(WRITE "${_xe_s2d_cross_file}"
-"[binaries]
-c = 'cl'
-cpp = 'cl'
-ar = 'lib'
-
-[host_machine]
-system = 'windows'
-cpu_family = '${_xe_s2d_cpu}'
-cpu = '${_xe_s2d_cpu}'
-endian = 'little'
-")
-      list(APPEND _xe_s2d_meson_args --cross-file "${_xe_s2d_cross_file}")
-    endif()
-  endif()
-  if(APPLE)
-    # Mesa's meson build sets no deployment target, so its objects get the SDK's
-    # and the linker warns about every one of them being newer than what the
-    # rest of the tree links against.
-    if(CMAKE_OSX_DEPLOYMENT_TARGET)
-      list(APPEND _xe_s2d_meson_args
-        "-Dc_args=-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}"
-        "-Dcpp_args=-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
-    endif()
-
-    # Extend the Apple ar/ranlib "has no symbols" quieting we apply to CMake
-    # targets (root CMakeLists.txt) to meson's mesa build. Several util/nir
-    # sources compile to empty objects on macOS (futex is Linux-only,
-    # strndup/u_string/u_atomic/bitscan are libc or inline, nir_validate is
-    # NDEBUG-gated). Meson's rule is `ar csr ... && ranlib -c ...` and both
-    # steps warn. Meson hardcodes the `csr` args, so route ar through a wrapper
-    # that creates with `Scr` (capital S skips the symtab, keeping ar quiet) and
-    # override ranlib with -no_warning_for_no_symbols (it writes the symtab) via
-    # a native file - the same recipe as CMAKE_*_ARCHIVE_CREATE/FINISH. Written
-    # outside _xe_s2d_build, which configure wipes.
-    set(_xe_s2d_ar "${CMAKE_CURRENT_BINARY_DIR}/mesa-macos-ar.sh")
-    file(WRITE "${_xe_s2d_ar}" [=[#!/bin/sh
-# Create static archives with 'Scr' (capital S skips the symbol table, so Apple
-# ar stays quiet on zero-symbol objects); the ranlib step writes it afterward.
-# Pass meson's `ar --version` linker probe straight through for detection.
-case "$1" in
-  c*) shift; exec /usr/bin/ar Scr "$@" ;;
-  *) exec /usr/bin/ar "$@" ;;
-esac
-]=])
-    file(CHMOD "${_xe_s2d_ar}"
-      PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ WORLD_READ)
-    set(_xe_s2d_ar_ini
-      "ar = '${_xe_s2d_ar}'\nranlib = ['/usr/bin/ranlib', '-no_warning_for_no_symbols']\n")
-    set(_xe_s2d_native "${CMAKE_CURRENT_BINARY_DIR}/mesa-macos-native.ini")
-    file(WRITE "${_xe_s2d_native}" "[binaries]\n${_xe_s2d_ar_ini}")
-    list(APPEND _xe_s2d_meson_args --native-file "${_xe_s2d_native}")
-
-    if(_xe_s2d_cross)
-      # meson spells it aarch64, clang -arch spells it arm64.
-      string(REPLACE "aarch64" "arm64" _xe_s2d_clang_arch "${_xe_s2d_cpu}")
-      set(_xe_s2d_cross_file
-        "${CMAKE_CURRENT_BINARY_DIR}/mesa-macos-cross-${_xe_s2d_cpu}.ini")
-      file(WRITE "${_xe_s2d_cross_file}"
-"[binaries]
-c = ['${CMAKE_C_COMPILER}', '-arch', '${_xe_s2d_clang_arch}']
-cpp = ['${CMAKE_CXX_COMPILER}', '-arch', '${_xe_s2d_clang_arch}']
-objc = ['${CMAKE_C_COMPILER}', '-arch', '${_xe_s2d_clang_arch}']
-${_xe_s2d_ar_ini}
-[host_machine]
-system = 'darwin'
-cpu_family = '${_xe_s2d_cpu}'
-cpu = '${_xe_s2d_cpu}'
-endian = 'little'
-")
-      list(APPEND _xe_s2d_meson_args --cross-file "${_xe_s2d_cross_file}")
-    endif()
-  endif()
-
-  include(ExternalProject)
-  # Cross builds (clang-cl on a non-Windows host) need a meson cross file so
-  # meson doesn't probe the host cc with MSVC-style flags.
-  set(_xe_meson_cross_args "")
-  if(CMAKE_CROSSCOMPILING AND XWIN_ROOT)
-    set(_xe_meson_cross_file "${CMAKE_BINARY_DIR}/meson-clang-cl-cross.ini")
-    file(WRITE "${_xe_meson_cross_file}" "
-[binaries]
-# Include paths live in the compiler arrays: -Dc_args on the setup command
-# line would override cross-file [built-in options] c_args.
-c = ['clang-cl', '--target=x86_64-pc-windows-msvc', '-fuse-ld=lld', '/imsvc${XWIN_ROOT}/crt/include', '/imsvc${XWIN_ROOT}/sdk/include/ucrt', '/imsvc${XWIN_ROOT}/sdk/include/um', '/imsvc${XWIN_ROOT}/sdk/include/shared', '/imsvc${XWIN_ROOT}/sdk/include/winrt']
-cpp = ['clang-cl', '--target=x86_64-pc-windows-msvc', '-fuse-ld=lld', '/imsvc${XWIN_ROOT}/crt/include', '/imsvc${XWIN_ROOT}/sdk/include/ucrt', '/imsvc${XWIN_ROOT}/sdk/include/um', '/imsvc${XWIN_ROOT}/sdk/include/shared', '/imsvc${XWIN_ROOT}/sdk/include/winrt']
-ar = 'llvm-lib'
-c_ld = 'lld-link'
-cpp_ld = 'lld-link'
-windres = ['llvm-rc', '/I', '${XWIN_ROOT}/sdk/include/um', '/I', '${XWIN_ROOT}/sdk/include/shared', '/I', '${XWIN_ROOT}/crt/include', '/I', '${XWIN_ROOT}/sdk/include/ucrt']
-
-[host_machine]
-system = 'windows'
-cpu_family = 'x86_64'
-cpu = 'x86_64'
-endian = 'little'
-
-[built-in options]
-c_link_args = ['/libpath:${XWIN_ROOT}/crt/lib/x64', '/libpath:${XWIN_ROOT}/sdk/lib/um/x64', '/libpath:${XWIN_ROOT}/sdk/lib/ucrt/x64']
-cpp_link_args = ['/libpath:${XWIN_ROOT}/crt/lib/x64', '/libpath:${XWIN_ROOT}/sdk/lib/um/x64', '/libpath:${XWIN_ROOT}/sdk/lib/ucrt/x64']
-")
-    set(_xe_meson_cross_args --cross-file "${_xe_meson_cross_file}")
-  endif()
-  # Wipe then setup keeps the configure step idempotent across reconfigures.
-  # Upstream builds Mesa with the host toolchain and a dynamic CRT. Our
-  # Linux -> Windows core build drives clang-cl/lld-link against the xwin SDK,
-  # so meson needs the cross file written above, and its CRT must match ours or
-  # the final link fails with /failifmismatch RuntimeLibrary errors.
-  if(_xe_meson_cross_args)
-    list(APPEND _xe_s2d_meson_args ${_xe_meson_cross_args})
-  endif()
-  if(MSVC AND XE_STATIC_CRT)
-    list(REMOVE_ITEM _xe_s2d_meson_args -Db_vscrt=md)
-    list(APPEND _xe_s2d_meson_args -Db_vscrt=mt)
-  endif()
-  ExternalProject_Add(mesa_spirv_to_dxil
-    SOURCE_DIR "${_xe_mesa_dir}"
-    CONFIGURE_COMMAND
-      "${CMAKE_COMMAND}" -E rm -rf "${_xe_s2d_build}"
-      COMMAND "${XE_MESON_EXECUTABLE}" setup "${_xe_s2d_build}" "${_xe_mesa_dir}"
-        ${_xe_s2d_meson_args}
-    BUILD_COMMAND "${XE_NINJA_EXECUTABLE}" -C "${_xe_s2d_build}"
-      ${_xe_s2d_ninja_targets}
-    INSTALL_COMMAND ""
-    BUILD_BYPRODUCTS "${_xe_s2d_main}" ${_xe_s2d_deps}
-    # Editable source tree, so re-run ninja every build. It is incremental and
-    # cheap when nothing changed, and picks up local Mesa edits.
-    BUILD_ALWAYS ON
-    USES_TERMINAL_BUILD ON)
-
-  add_library(spirv_to_dxil STATIC IMPORTED GLOBAL)
-  add_dependencies(spirv_to_dxil mesa_spirv_to_dxil)
-  # synchronization/version are the only non-default system libs Mesa needs, and
-  # only on Windows (mesa's meson resolves both to nothing off Windows).
-  set(_xe_s2d_link ${_xe_s2d_deps})
-  if(WIN32)
-    list(APPEND _xe_s2d_link synchronization version)
-  endif()
-  set_target_properties(spirv_to_dxil PROPERTIES
-    IMPORTED_LOCATION "${_xe_s2d_main}"
-    INTERFACE_INCLUDE_DIRECTORIES
-      "${_xe_mesa_dir}/src/microsoft/spirv_to_dxil;${_xe_mesa_dir}/src/microsoft/compiler"
-    INTERFACE_LINK_LIBRARIES "${_xe_s2d_link}")
-  # Multi-Config evaluates every config, so point each at the same archive.
-  foreach(_xe_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
-    string(TOUPPER "${_xe_cfg}" _xe_cfg_u)
-    set_target_properties(spirv_to_dxil PROPERTIES
-      IMPORTED_LOCATION_${_xe_cfg_u} "${_xe_s2d_main}")
-  endforeach()
-endif()
-
-# ==============================================================================
-# Metal Shader Converter (Apple only — the DXIL -> AIR half of the Metal guest
-# shader path, taking the DXIL that spirv_to_dxil above produces)
-# ==============================================================================
-# Apache 2.0 but closed source, so it is downloaded rather than built. The
-# headers are vendored here; the dylib is mirrored as a release asset and
-# fetched by `./xenia-build.py msc` into .metal-shader-converter/, because
-# Apple's own download requires a developer login.
-if(APPLE)
-  set(_xe_msc_root "${CMAKE_CURRENT_SOURCE_DIR}/metal-shader-converter")
-  file(GLOB _xe_msc_found
-       "${PROJECT_SOURCE_DIR}/.metal-shader-converter/*/libmetalirconverter.dylib")
-  if(NOT _xe_msc_found)
-    message(FATAL_ERROR
-      "The Metal backend requires Apple's Metal Shader Converter. Run: "
-      "./xenia-build.py msc")
-  endif()
-  list(GET _xe_msc_found 0 _xe_msc_dylib)
-
-  add_library(xenia-third-party-metal-shader-converter SHARED IMPORTED GLOBAL)
-  # IR_RUNTIME_METALCPP makes metal_irconverter_runtime.h's inline helpers take
-  # metal-cpp types instead of Objective-C ones.
-  set_target_properties(xenia-third-party-metal-shader-converter PROPERTIES
-    IMPORTED_LOCATION "${_xe_msc_dylib}"
-    INTERFACE_INCLUDE_DIRECTORIES
-      "${_xe_msc_root}/include;${_xe_msc_root}/include/metal_irconverter;${_xe_msc_root}/include/metal_irconverter_runtime"
-    INTERFACE_COMPILE_DEFINITIONS "IR_RUNTIME_METALCPP")
-  # Multi-Config evaluates every config, so point each at the same dylib.
-  foreach(_xe_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
-    string(TOUPPER "${_xe_cfg}" _xe_cfg_u)
-    set_target_properties(xenia-third-party-metal-shader-converter PROPERTIES
-      IMPORTED_LOCATION_${_xe_cfg_u} "${_xe_msc_dylib}")
-  endforeach()
 endif()

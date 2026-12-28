@@ -39,6 +39,8 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       command_processor_.GetVulkanDevice()->functions();
   const uintmax_t* stream = command_stream_.data();
   size_t stream_remaining = command_stream_.size();
+  // A late bound graphics pipeline whose creation failed.
+  bool graphics_pipeline_missing = false;
   while (stream_remaining) {
     const CommandHeader& header =
         *reinterpret_cast<const CommandHeader*>(stream);
@@ -129,6 +131,25 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         auto& args = *reinterpret_cast<const ArgsVkBindPipeline*>(stream);
         dfn.vkCmdBindPipeline(command_buffer, args.pipeline_bind_point,
                               args.pipeline);
+        if (args.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+          graphics_pipeline_missing = false;
+        }
+      } break;
+
+      case Command::kVkBindPipelineLate: {
+        auto& args = *reinterpret_cast<const ArgsVkBindPipelineLate*>(stream);
+        VkPipeline pipeline = args.pipeline->load(std::memory_order_acquire);
+        if (pipeline ==
+            args.placeholder_pipeline->load(std::memory_order_acquire)) {
+          pipeline = VK_NULL_HANDLE;
+        }
+        if (pipeline != VK_NULL_HANDLE) {
+          dfn.vkCmdBindPipeline(command_buffer, args.pipeline_bind_point,
+                                pipeline);
+        }
+        if (args.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+          graphics_pipeline_missing = pipeline == VK_NULL_HANDLE;
+        }
       } break;
 
       case Command::kVkBindVertexBuffers: {
@@ -264,12 +285,18 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       } break;
 
       case Command::kVkDraw: {
+        if (graphics_pipeline_missing) {
+          break;
+        }
         auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
         dfn.vkCmdDraw(command_buffer, args.vertex_count, args.instance_count,
                       args.first_vertex, args.first_instance);
       } break;
 
       case Command::kVkDrawIndexed: {
+        if (graphics_pipeline_missing) {
+          break;
+        }
         auto& args = *reinterpret_cast<const ArgsVkDrawIndexed*>(stream);
         dfn.vkCmdDrawIndexed(command_buffer, args.index_count,
                              args.instance_count, args.first_index,
@@ -411,6 +438,24 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         dfn.vkCmdSetDepthBias(command_buffer, args.depth_bias_constant_factor,
                               args.depth_bias_clamp,
                               args.depth_bias_slope_factor);
+      } break;
+
+      case Command::kVkSetDepthBias2EXT: {
+        auto& args = *reinterpret_cast<const ArgsVkSetDepthBias2EXT*>(stream);
+        VkDepthBiasRepresentationInfoEXT representation_info = {};
+        representation_info.sType =
+            VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+        representation_info.depthBiasRepresentation =
+            args.depth_bias_representation;
+        representation_info.depthBiasExact = args.depth_bias_exact;
+        VkDepthBiasInfoEXT depth_bias_info = {};
+        depth_bias_info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+        depth_bias_info.pNext = &representation_info;
+        depth_bias_info.depthBiasConstantFactor =
+            args.depth_bias_constant_factor;
+        depth_bias_info.depthBiasClamp = args.depth_bias_clamp;
+        depth_bias_info.depthBiasSlopeFactor = args.depth_bias_slope_factor;
+        dfn.vkCmdSetDepthBias2EXT(command_buffer, &depth_bias_info);
       } break;
 
       case Command::kVkSetScissor: {

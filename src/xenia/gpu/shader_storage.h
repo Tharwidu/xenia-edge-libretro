@@ -41,7 +41,7 @@
 namespace xe {
 namespace gpu {
 
-// Shader storage file format (.xsh) - shared between D3D12 and Vulkan backends.
+// Shader storage file format (.xsh) - shared between the GPU backends.
 // Stores guest shader microcode (Xbox 360 bytecode) for persistent caching.
 
 // File magic: 'XESH'
@@ -65,7 +65,7 @@ constexpr uint32_t kPipelineStorageMagic = 0x53504558;
 // Storage directory structure:
 //   <cache_root>/shaders/
 //     shareable/           - Files shared between different machines/drivers
-//       {TITLE_ID}.xsh     - Shader microcode (shared between D3D12/Vulkan)
+//       {TITLE_ID}.xsh     - Shader microcode (shared between backends)
 //       {TITLE_ID}.*.xpso  - Pipeline descriptions (API-specific)
 //     local/               - Files specific to this machine/driver
 //       {TITLE_ID}.*.bin   - Driver-specific pipeline cache
@@ -101,7 +101,7 @@ inline bool EnsureShaderStorageDirectoriesExist(
       XELOGE(
           "Failed to create shader storage directory, persistent shader "
           "storage will be disabled: {}",
-          xe::path_to_utf8(shareable_root));
+          xe::strip_pii(xe::path_to_utf8(shareable_root)));
       return false;
     }
   }
@@ -183,6 +183,17 @@ XEPACKEDSTRUCT(PipelineStorageFileHeader, {
   uint32_t version_swapped;
 });
 
+// Hash of everything in a stored pipeline description after description_hash,
+// its first member.
+template <typename TPipelineStoredDescription>
+uint64_t GetStoredDescriptionHash(
+    const TPipelineStoredDescription& stored_description) {
+  constexpr size_t kHashSize = sizeof(stored_description.description_hash);
+  return XXH3_64bits(
+      reinterpret_cast<const uint8_t*>(&stored_description) + kHashSize,
+      sizeof(stored_description) - kHashSize);
+}
+
 // Template class for shader and pipeline storage management.
 // TPipelineStoredDescription is the API-specific pipeline description type.
 template <typename TPipelineStoredDescription>
@@ -190,8 +201,8 @@ class ShaderStorageWriter {
  public:
   // Configuration for pipeline storage files.
   struct PipelineStorageConfig {
-    std::string file_suffix;  // e.g., ".fsi.vk.xpso" or ".rov.d3d12.xpso"
-    uint32_t api_magic;       // e.g., 'VKPS' or 'DXRO'
+    std::string file_suffix;  // e.g., ".fbo.vk.xpso"
+    uint32_t api_magic;       // e.g., 'VKPS'
     uint32_t version;         // Pipeline description version
   };
 
@@ -242,7 +253,7 @@ class ShaderStorageWriter {
       XELOGE(
           "Failed to open the pipeline storage file for writing, persistent "
           "shader storage will be disabled: {}",
-          xe::path_to_utf8(pipeline_storage_file_path));
+          xe::strip_pii(xe::path_to_utf8(pipeline_storage_file_path)));
       return false;
     }
     // "a+" leaves the read position at end of file on the BSDs, macOS included.
@@ -280,8 +291,7 @@ class ShaderStorageWriter {
         size_t valid_count = 0;
         for (size_t i = 0; i < pipeline_descriptions_out.size(); ++i) {
           const TPipelineStoredDescription& desc = pipeline_descriptions_out[i];
-          if (XXH3_64bits(&desc.description, sizeof(desc.description)) !=
-              desc.description_hash) {
+          if (GetStoredDescriptionHash(desc) != desc.description_hash) {
             break;
           }
           ++valid_count;
@@ -318,7 +328,7 @@ class ShaderStorageWriter {
       XELOGE(
           "Failed to open the guest shader storage file for writing, "
           "persistent shader storage will be disabled: {}",
-          xe::path_to_utf8(shader_storage_file_path));
+          xe::strip_pii(xe::path_to_utf8(shader_storage_file_path)));
       fclose(pipeline_storage_file_);
       pipeline_storage_file_ = nullptr;
       return false;
@@ -395,7 +405,7 @@ class ShaderStorageWriter {
         storage_write_thread_shutdown_ = true;
       }
       storage_write_request_cond_.notify_one();
-      xe::threading::Wait(storage_write_thread_.get(), false);
+      xe::threading::Wait(storage_write_thread_.get());
       storage_write_thread_.reset();
     }
 
@@ -518,7 +528,7 @@ class ShaderStorageWriter {
     // The calling thread takes part too.
     analyze_function();
     for (auto& thread : analysis_threads) {
-      xe::threading::Wait(thread.get(), false);
+      xe::threading::Wait(thread.get());
     }
 
     XELOGI("Analyzed {} shaders in {} ms", shaders_to_analyze.size(),
@@ -629,9 +639,8 @@ class ShaderStorageWriter {
 };
 
 // Hands each pipeline description loaded from storage to |queue_stored|, which
-// either queues the pipeline's creation, setting its Shader*& argument to the
-// vertex shader, and returns nullptr, or returns why it didn't. Logs the
-// outcome and returns how many were queued.
+// either queues the pipeline's creation and returns nullptr, or returns why it
+// didn't. Logs the outcome and returns how many were queued.
 template <typename TPipelineStoredDescription, typename QueueStored>
 size_t ReplayStoredPipelines(
     const std::vector<TPipelineStoredDescription>& stored_descriptions,
@@ -644,8 +653,7 @@ size_t ReplayStoredPipelines(
   std::vector<std::pair<std::string_view, size_t>> skip_counts;
   for (const TPipelineStoredDescription& stored_description :
        stored_descriptions) {
-    Shader* vertex_shader = nullptr;
-    const char* skip_reason = queue_stored(stored_description, vertex_shader);
+    const char* skip_reason = queue_stored(stored_description);
     if (skip_reason) {
       auto skip_it = std::find_if(skip_counts.begin(), skip_counts.end(),
                                   [&](const auto& skip_count) {
@@ -658,9 +666,6 @@ size_t ReplayStoredPipelines(
       }
       continue;
     }
-    // Stored shaders count as drawn only with a pipeline queued for them here,
-    // which those only another backend or render target path drew lack.
-    vertex_shader->set_drawn();
     ++queued_count;
   }
   std::string skipped;

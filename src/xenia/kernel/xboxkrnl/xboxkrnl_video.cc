@@ -9,11 +9,17 @@
 
 #include "xenia/kernel/xboxkrnl/xboxkrnl_video.h"
 
+#include <atomic>
+#include <cstring>
+#include <vector>
+
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_rtl.h"
 #include "xenia/xbox.h"
@@ -347,11 +353,11 @@ DECLARE_XBOXKRNL_EXPORT1(VdSetSystemCommandBufferGpuIdentifierAddress, kVideo,
 // no op?
 
 dword_result_t VdInitializeScalerCommandBuffer_entry(
-    dword_t scaler_source_xy,      // ((uint16_t)y << 16) | (uint16_t)x
-    dword_t scaler_source_wh,      // ((uint16_t)h << 16) | (uint16_t)w
-    dword_t scaled_output_xy,      // ((uint16_t)y << 16) | (uint16_t)x
-    dword_t scaled_output_wh,      // ((uint16_t)h << 16) | (uint16_t)w
-    dword_t front_buffer_wh,       // ((uint16_t)h << 16) | (uint16_t)w
+    dword_t scaler_source_xy,      // ((uint16_t)x << 16) | (uint16_t)y
+    dword_t scaler_source_wh,      // ((uint16_t)w << 16) | (uint16_t)h
+    dword_t scaled_output_xy,      // ((uint16_t)x << 16) | (uint16_t)y
+    dword_t scaled_output_wh,      // ((uint16_t)w << 16) | (uint16_t)h
+    dword_t front_buffer_wh,       // ((uint16_t)w << 16) | (uint16_t)h
     dword_t vertical_filter_type,  // 7?
     pointer_t<X_D3DFILTER_PARAMETERS> vertical_filter_params,    //
     dword_t horizontal_filter_type,                              // 7?
@@ -361,12 +367,19 @@ dword_result_t VdInitializeScalerCommandBuffer_entry(
                         // sources from.
     dword_t dest_count  // Count in words.
 ) {
-  // We could fake the commands here, but I'm not sure the game checks for
-  // anything but success (non-zero ret).
-  // For now, we just fill it with NOPs.
+  // The console fills this with scaler register writes the title submits to the
+  // GPU, so the source rect travels the same way.
+  namespace xenos = xe::gpu::xenos;
   auto dest = dest_ptr.as_array<uint32_t>();
-  for (size_t i = 0; i < dest_count; ++i) {
-    dest[i] = 0x80000000;
+  uint32_t offset = 0;
+  if (dest_count >= 4) {
+    dest[offset++] = xenos::MakePacketType3(xenos::PM4_XE_SET_SCALER, 3);
+    dest[offset++] = xenos::kScalerSignature;
+    dest[offset++] = scaler_source_xy.value();
+    dest[offset++] = scaler_source_wh.value();
+  }
+  for (uint32_t i = offset; i < dest_count; ++i) {
+    dest[i] = xenos::MakePacketType2();
   }
 
   uint32_t fb_x = (scaled_output_wh >> 16) & 0xFFFF;
@@ -411,20 +424,55 @@ dword_result_t VdIsHSIOTrainingSucceeded_entry() {
 }
 DECLARE_XBOXKRNL_EXPORT1(VdIsHSIOTrainingSucceeded, kVideo, kStub);
 
-dword_result_t VdPersistDisplay_entry(unknown_t unk0, lpdword_t unk1_ptr) {
-  // unk1_ptr needs to be populated with a pointer passed to
-  // MmFreePhysicalMemory(1, *unk1_ptr).
-  if (unk1_ptr) {
-    auto heap = kernel_memory()->LookupHeapByType(true, 16 * 1024);
-    uint32_t unk1_value;
-    heap->Alloc(64, 32, kMemoryAllocationReserve | kMemoryAllocationCommit,
-                kMemoryProtectNoAccess, false, &unk1_value);
-    *unk1_ptr = unk1_value;
+X_PERSISTED_DISPLAY XboxkrnlModule::ExchangePersistedDisplay(
+    const X_PERSISTED_DISPLAY* display) {
+  auto global_lock = global_critical_region_.Acquire();
+  const X_PERSISTED_DISPLAY old_display = persisted_display_;
+  if (display) {
+    persisted_display_ = *display;
   }
-
-  return 1;
+  return old_display;
 }
-DECLARE_XBOXKRNL_EXPORT2(VdPersistDisplay, kVideo, kImplemented, kSketchy);
+
+void XboxkrnlModule::PlacePersistedDisplay() {
+  X_PERSISTED_DISPLAY display = ExchangePersistedDisplay(nullptr);
+  // 1280x720 at 32 bpp, its height aligned to 32.
+  uint32_t size = 1280 * 736 * 4;
+  std::vector<uint8_t> contents;
+  if (display.address) {
+    auto heap = memory_->LookupHeap(display.address);
+    heap->QuerySize(display.address, &size);
+    const uint8_t* source = memory_->TranslateVirtual(display.address);
+    contents.assign(source, source + size);
+    heap->Release(display.address);
+  } else {
+    display.width = 1280;
+    display.height = 720;
+    display.format = 0x28280106;  // D3DFMT_LE_X8R8G8B8
+  }
+  // Only the 64 KB page window reaches the top.
+  display.address = xeMmAllocatePhysicalMemoryEx(
+      1, size, X_MEM_LARGE_PAGES | X_PAGE_READWRITE | X_PAGE_WRITECOMBINE, 0,
+      UINT32_MAX, 0);
+  if (display.address && !contents.empty()) {
+    std::memcpy(memory_->TranslateVirtual(display.address), contents.data(),
+                contents.size());
+  }
+  ExchangePersistedDisplay(&display);
+}
+
+// The title frees the old display's memory.
+dword_result_t VdPersistDisplay_entry(
+    pointer_t<X_PERSISTED_DISPLAY> display_ptr,
+    pointer_t<X_PERSISTED_DISPLAY> old_display_ptr) {
+  const X_PERSISTED_DISPLAY old_display =
+      GetXboxkrnlModule()->ExchangePersistedDisplay(display_ptr);
+  if (old_display_ptr) {
+    *old_display_ptr = old_display;
+  }
+  return old_display.address ? 1 : 0;
+}
+DECLARE_XBOXKRNL_EXPORT1(VdPersistDisplay, kVideo, kImplemented);
 
 dword_result_t VdRetrainEDRAMWorker_entry(unknown_t unk0) { return 0; }
 DECLARE_XBOXKRNL_EXPORT1(VdRetrainEDRAMWorker, kVideo, kStub);
@@ -480,11 +528,16 @@ void VdSwap_entry(
   gpu_fetch.base_address = frontbuffer_physical_address >> 12;
   XE_MAYBE_UNUSED
   auto texture_format = gpu::xenos::TextureFormat(texture_format_ptr.value());
-  auto color_space = *color_space_ptr;
+  uint32_t color_space = *color_space_ptr;
   assert_true(texture_format == gpu::xenos::TextureFormat::k_8_8_8_8 ||
               texture_format ==
                   gpu::xenos::TextureFormat::k_2_10_10_10_AS_16_16_16_16);
-  assert_true(color_space == 0);  // RGB(0)
+  // RGB(0), or YCbCr taken as BT.601(1) and BT.709(2).
+  assert_true(color_space <= 2);
+  static std::atomic<uint32_t> last_color_space{0};
+  if (last_color_space.exchange(color_space) != color_space) {
+    XELOGI("VdSwap: front buffer color space {}", color_space);
+  }
   assert_true(*width == 1 + gpu_fetch.size_2d.width);
   assert_true(*height == 1 + gpu_fetch.size_2d.height);
 
@@ -508,12 +561,13 @@ void VdSwap_entry(
   dwords[offset++] = gpu_fetch.dword_4;
   dwords[offset++] = gpu_fetch.dword_5;
 
-  dwords[offset++] = xenos::MakePacketType3(xenos::PM4_XE_SWAP, 4);
+  dwords[offset++] = xenos::MakePacketType3(xenos::PM4_XE_SWAP, 5);
   dwords[offset++] = xe::gpu::xenos::kSwapSignature;
   dwords[offset++] = frontbuffer_physical_address;
 
   dwords[offset++] = *width;
   dwords[offset++] = *height;
+  dwords[offset++] = color_space;
 
   // Fill the rest of the buffer with NOP packets.
   for (uint32_t i = offset; i < 64; i++) {
@@ -522,6 +576,14 @@ void VdSwap_entry(
 }
 DECLARE_XBOXKRNL_EXPORT3(VdSwap, kVideo, kImplemented, kHighFrequency,
                          kImportant);
+
+void VdRegisterHDCPNotification_entry(lpvoid_t notification_ptr,
+                                      dword_t register_notification) {
+  // The block is linked into a kernel list and its routine is called when the
+  // HDCP link state changes. The host presents frames itself and the state
+  // never changes. Nothing is ever called and there is nothing to track.
+}
+DECLARE_XBOXKRNL_EXPORT1(VdRegisterHDCPNotification, kVideo, kStub);
 
 dword_result_t PsCamDeviceRequest_entry(dword_t request_type,
                                         lpvoid_t param_ptr) {

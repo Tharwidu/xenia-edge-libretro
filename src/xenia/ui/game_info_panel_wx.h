@@ -15,6 +15,8 @@
 #include <ctime>
 #include <filesystem>
 #include <functional>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 #include <wx/panel.h>
@@ -52,6 +54,24 @@ class EmulatorWindow;
 struct ContentLocation {
   XContentType content_type = XContentType::kInvalid;
   uint64_t xuid = 0;
+  // The release's own title when zero.
+  uint32_t title_id = 0;
+  // Only the packages whose names start with it, every one when empty.
+  std::string file_name_prefix;
+};
+
+// A title's Live sessions hosted over the internet now.
+struct OnlineCount {
+  uint32_t sessions = 0;
+  uint32_t players = 0;
+  bool operator==(const OnlineCount&) const = default;
+};
+
+// One row of a content section.
+struct ContentItem {
+  wxString name;
+  uint64_t size_bytes = 0;
+  std::filesystem::path path;
 };
 
 // Everything known about one title: art, name and play progress in a header,
@@ -77,6 +97,11 @@ class GameInfoPanel : public wxPanel {
   void ShowTitle(const LibraryKey& key, CompatState compat,
                  const TitleStats& stats);
   void ShowNoSelection();
+  // The shown title's sessions over the internet, none while they aren't
+  // counted.
+  void SetOnline(std::optional<OnlineCount> online);
+  // Shows the library's peak players for the shown title again.
+  void RefreshPeakPlayers();
 
   // Fired after a disc edit changes what the game list would show.
   void SetLibraryChangedCallback(std::function<void()> cb) {
@@ -109,6 +134,10 @@ class GameInfoPanel : public wxPanel {
   void BuildHeader(wxWindow* parent, wxBoxSizer* sizer);
   void BuildDetailsSection(wxWindow* parent, wxBoxSizer* sizer);
   void BuildCompatSection(wxWindow* parent, wxBoxSizer* sizer);
+  // The release in the library, null when it has none.
+  const LibraryEntry* Entry() const;
+  // Whether the release is an original Xbox game, which XeFu runs.
+  bool IsOriginalXbox() const;
   void BuildDiscsSection(wxWindow* parent, wxBoxSizer* sizer);
   // The content folders one section covers, listed together. `header_format`
   // is a complete translatable phrase holding a single %zu for the item count.
@@ -124,6 +153,19 @@ class GameInfoPanel : public wxPanel {
   // Vets picked packages against this title and moves each good one into the
   // location its own content type names. Rejects are reported together.
   void ImportContent(const std::vector<ContentLocation>& locations);
+  // Runs the title update dialog for the default disc's release, false when
+  // there's none to run it for.
+  bool AddTitleUpdate();
+  // An original Xbox game keeps its saves and downloads where XeFu puts them,
+  // not in a profile.
+  void BuildXboxOriginalSaves(wxWindow* parent, wxBoxSizer* sizer);
+  void BuildXboxOriginalContent(wxWindow* parent, wxBoxSizer* sizer);
+  // This title's folder under XeFu's Xbox1\<area>, empty when it has none.
+  // UDATA is the signed-in profile's.
+  std::filesystem::path XboxOriginalTitleDir(std::string_view area) const;
+  // Name and size rows, or a note when there are none.
+  void AddContentRows(wxWindow* parent, wxBoxSizer* sizer,
+                      const std::vector<ContentItem>& items);
   void BuildPatchesSection(wxWindow* parent, wxBoxSizer* sizer);
   void BuildConfigSection(wxWindow* parent, wxBoxSizer* sizer);
 
@@ -163,6 +205,7 @@ class GameInfoPanel : public wxPanel {
   LibraryKey key_;
   CompatState compat_ = CompatState::kUnknown;
   TitleStats stats_;
+  std::optional<OnlineCount> online_;
   std::function<void()> library_changed_cb_;
   std::function<void()> close_cb_;
   wxTimer refresh_timer_;
@@ -173,6 +216,11 @@ class GameInfoPanel : public wxPanel {
   std::array<wxScrolledWindow*, kPageCount> pages_{};
   // Pages holding another title's content, or none yet.
   std::array<bool, kPageCount> page_stale_{};
+  // The header's, none while sessions aren't counted.
+  wxStaticText* players_online_ = nullptr;
+  wxStaticText* online_sessions_ = nullptr;
+  // None until players are seen.
+  wxStaticText* peak_players_ = nullptr;
   // All owned by a page and dropped on every Rebuild().
   wxStaticText* discs_header_ = nullptr;
   wxDataViewListCtrl* disc_list_ = nullptr;

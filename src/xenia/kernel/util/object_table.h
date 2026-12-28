@@ -20,10 +20,6 @@
 #include "xenia/xbox.h"
 
 namespace xe {
-class ByteStream;
-}  // namespace xe
-
-namespace xe {
 namespace kernel {
 namespace util {
 
@@ -44,12 +40,6 @@ class ObjectTable {
   X_STATUS ReleaseHandleInLock(X_HANDLE handle);
   X_STATUS RemoveHandle(X_HANDLE handle);
 
-  bool Save(ByteStream* stream);
-  bool Restore(ByteStream* stream);
-
-  // Restores a XObject reference with a handle. Mainly for internal use - do
-  // not use.
-  X_STATUS RestoreHandle(X_HANDLE handle, XObject* object);
   template <typename T>
   object_ref<T> LookupObject(X_HANDLE handle, bool already_locked = false) {
     auto object = LookupObject(handle, already_locked);
@@ -64,6 +54,7 @@ class ObjectTable {
   }
 
   X_STATUS AddNameMapping(const std::string_view name, X_HANDLE handle);
+  bool IsNameMappedTo(const std::string_view name, X_HANDLE handle);
   void RemoveNameMapping(const std::string_view name);
   X_STATUS GetObjectByName(const std::string_view name, X_HANDLE* out_handle);
   template <typename T>
@@ -86,6 +77,13 @@ class ObjectTable {
   std::vector<object_ref<XObject>> GetAllObjects();
   void PurgeAllObjects();  // Purges the object table of all guest objects
 
+  // The objects of the bodies CreateNative made, since a body that isn't a
+  // dispatcher has no room for the handle stashed in a dispatch header.
+  void AddAllocatedBody(uint32_t body, XObject* object);
+  void RemoveAllocatedBody(uint32_t body, const XObject* object);
+  // Null when |body| has no object or its last reference is gone.
+  object_ref<XObject> LookupAllocatedBody(uint32_t body);
+
  private:
   struct ObjectTableEntry {
     int handle_ref_count = 0;
@@ -102,7 +100,7 @@ class ObjectTable {
     handle &= host ? ~XObject::kHandleHostBase : ~XObject::kHandleBase;
     return handle >> 2;
   }
-  X_STATUS FindFreeSlot(uint32_t* out_slot, bool host);
+  X_STATUS FindFreeSlot(uint32_t* out_slot, bool host, bool allow_zero);
   bool Resize(uint32_t new_capacity, bool host);
 
   xe::global_critical_region global_critical_region_;
@@ -113,6 +111,7 @@ class ObjectTable {
   uint32_t last_free_entry_ = 0;
   uint32_t last_free_host_entry_ = 0;
   std::unordered_map<string_key_case, X_HANDLE> name_table_;
+  std::unordered_map<uint32_t, XObject*> allocated_bodies_;
 };
 
 // Generic lookup

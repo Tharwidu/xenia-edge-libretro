@@ -9,10 +9,13 @@ Run with --help or no arguments for possible commands.
 from multiprocessing import Pool
 from functools import partial
 from argparse import ArgumentParser, ArgumentTypeError
+from datetime import datetime, timezone
 from glob import glob
-from json import loads as jsonloads
+from json import dump as jsondump, loads as jsonloads
 import hashlib
 import os
+import re
+from re import fullmatch as re_fullmatch
 import platform
 from shutil import rmtree, copy2, which as shutil_which
 import subprocess
@@ -116,7 +119,7 @@ VS_GENERATOR_MAP = {
 vs_install_path = None
 
 
-def get_vs_generator(vs_path, product_line_version):
+def get_vs_generator(vs_path, product_line_version, platform_type):
     """Returns the CMake Visual Studio generator and optional platform toolset.
 
     For newer VS versions, use the latest generator in the table with the newest
@@ -132,9 +135,22 @@ def get_vs_generator(vs_path, product_line_version):
     toolset = None
     vc_dir = os.path.join(vs_path or "", "MSBuild", "Microsoft", "VC")
     if os.path.isdir(vc_dir):
-        toolsets = sorted(d for d in os.listdir(vc_dir) if d.startswith("v"))
-        if toolsets:
-            toolset = toolsets[-1]
+        # Newest VC targets folder (e.g. v180)
+        vc_versions = sorted(
+            (d for d in os.listdir(vc_dir) if re_fullmatch(r"v\d+", d)),
+            key=lambda d: int(d[1:]))
+        for vc_version in reversed(vc_versions):
+            toolsets_dir = os.path.join(
+                vc_dir, vc_version, "Platforms", platform_type, "PlatformToolsets")
+            if not os.path.isdir(toolsets_dir):
+                continue
+            toolsets = sorted(
+                (d for d in os.listdir(toolsets_dir) if re_fullmatch(r"v\d+", d)),
+                key=lambda d: int(d[1:]))
+            if toolsets:
+                toolset = toolsets[-1]
+                break
+    print(f"  Using \"{toolset}\" toolset.")
     return vs_generator, toolset
 
 
@@ -153,12 +169,18 @@ def import_vs_environment():
     install_path = None
     env_tool_args = None
 
+    # Absolute: with NoDefaultCurrentDirectoryInExePath set, Windows doesn't
+    # look in the working directory for a relative path without a backslash.
     vswhere = subprocess.check_output(
-        "tools/vswhere/vswhere.exe -version \"[17,)\" -latest -prerelease -format json -utf8 -products"
-        " Microsoft.VisualStudio.Product.Enterprise"
-        " Microsoft.VisualStudio.Product.Professional"
-        " Microsoft.VisualStudio.Product.Community"
-        " Microsoft.VisualStudio.Product.BuildTools",
+        [
+            os.path.join(self_path, "tools", "vswhere", "vswhere.exe"),
+            "-version", "[17,)", "-latest", "-prerelease",
+            "-format", "json", "-utf8", "-products",
+            "Microsoft.VisualStudio.Product.Enterprise",
+            "Microsoft.VisualStudio.Product.Professional",
+            "Microsoft.VisualStudio.Product.Community",
+            "Microsoft.VisualStudio.Product.BuildTools",
+        ],
         encoding="utf-8",
     )
     if vswhere:
@@ -371,6 +393,12 @@ def generate_version_h(build_dir="build"):
 #define XE_BUILD_PR_NUMBER "{pr_number}"
 """
 
+    # Release number, set by CI for edge releases.
+    version = os.getenv("XE_BUILD_VERSION")
+    if version:
+        contents_new += f"""#define XE_BUILD_VERSION "{version}"
+"""
+
     # footer
     contents_new += """#endif  // GENERATED_VERSION_H_
 """
@@ -480,8 +508,91 @@ def git_submodule_update():
             ])
 
 
+def download_github_release_asset(repo, tag, name, path):
+    """Downloads a release asset through the GitHub API, which redirects to a
+    freshly signed URL. GitHub's CDN can keep serving a cached error for the
+    plain release download URL for hours."""
+    with urllib.request.urlopen(
+            f"https://api.github.com/repos/{repo}/releases/tags/{tag}") as r:
+        assets = jsonloads(r.read())["assets"]
+    asset = next((a for a in assets if a["name"] == name), None)
+    if asset is None:
+        raise OSError(f"{name} is not in release {tag} of {repo}")
+    request = urllib.request.Request(
+        asset["url"], headers={"Accept": "application/octet-stream"})
+    with urllib.request.urlopen(request) as r, open(path, "wb") as f:
+        f.write(r.read())
+
+
+def parse_live_date(text):
+    """Returns a date in a title storage log as a FILETIME."""
+    exact = re.search(r"\(0x([0-9A-F]{16})\)$", text)
+    if exact:
+        return int(exact[1], 16)
+    date = datetime.strptime(text.split(" (")[0], "%d/%m/%Y - %H:%M:%S")
+    seconds = int(date.replace(tzinfo=timezone.utc).timestamp())
+    return (seconds + 11644473600) * 10000000
+
+
+def write_xstorage_index(repo_path, raw_url, path):
+    """Writes the index of the title files Xbox Live kept to path.
+
+    They're archived in the repo at repo_path, where a log for each title gives
+    its version and their sizes, dates and SHA-1 as Live listed them. The index
+    has the version as in the title's XEX header. It leaves out files the repo
+    has under another path. raw_url followed by the commit is where the repo's
+    files download from. Raises ValueError, KeyError or TypeError when the logs
+    don't read as expected.
+    """
+    def git(*args):
+        return subprocess.check_output(["git", "-C", repo_path, *args],
+                                       encoding="utf-8")
+
+    commit = git("rev-parse", "HEAD").strip()
+    archived = set(
+        git("ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0"))
+    titles = {}
+    logs_dir = os.path.join(repo_path, "$Logs")
+    for log_name in sorted(os.listdir(logs_dir)):
+        with open(os.path.join(logs_dir, log_name), encoding="utf-8") as f:
+            log = f.read()
+        entries = re.split(r"^File\[\d+\]: ", log, flags=re.MULTILINE)[1:]
+        total = re.search(r"^XStorageEnumerate: .* - Total: (\d+)$", log,
+                          re.MULTILINE)
+        if total and int(total[1]) != len(entries):
+            raise ValueError(f"{log_name} has {len(entries)} of {total[1]} files")
+        major, minor, build, qfe = map(int, re.search(
+            r"^Version: (\d+\.\d+\.\d+\.\d+)$", log, re.MULTILINE)[1].split("."))
+        version = major << 28 | minor << 24 | build << 8 | qfe
+        for entry in entries:
+            server_path = entry.split("\n", 1)[0]
+            file = re_fullmatch(r"//title\.([0-9a-f]{8})/t:\1/(.+)", server_path)
+            if not file:
+                raise ValueError(f"{log_name} has {server_path}")
+            title_id, name = file[1].upper(), file[2]
+            if f"{title_id}/{name}" not in archived:
+                continue
+            fields = dict(re.findall(r"^ *(\w+): (.+)$", entry, re.MULTILINE))
+            title = titles.setdefault(title_id,
+                                      {"version": version, "files": []})
+            title["files"].append({
+                "name": name,
+                "size": int(fields["StorageSize"].split()[0]),
+                "created": parse_live_date(fields["Created"]),
+                "modified": parse_live_date(fields["Modified"]),
+                "sha1": re_fullmatch(r"[0-9A-F]{40}", fields["SHA1"])[0],
+            })
+    if not titles:
+        raise ValueError("the logs name no archived files")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        jsondump({"url": f"{raw_url}/{commit}/", "titles": titles}, f,
+                 separators=(",", ":"))
+
+
 def fetch_data_repos():
-    """Fetches data repositories (game-patches, game-compat, controller db)
+    """Fetches data repositories (game-patches, game-compat, controller db,
+    title storage index)
     into build/data_repos/.
 
     Removes and re-clones all data repos fresh each time. They are not submodules
@@ -518,6 +629,12 @@ def fetch_data_repos():
             "branch": "master",
             "sparse_paths": ["gamecontrollerdb.txt"],
         },
+        {
+            "name": "TitleManagedStorageArchiveXbox360",
+            "url": "https://github.com/AdrianCassar/TitleManagedStorageArchiveXbox360.git",
+            "branch": "main",
+            "sparse_paths": ["/$Logs/"],
+        },
     ]
 
     # Clone each repo fresh
@@ -548,6 +665,17 @@ def fetch_data_repos():
                 repo_path,
             ])
 
+    print("  - indexing Xbox Live title storage...")
+    try:
+        write_xstorage_index(
+            os.path.join(data_dir, "TitleManagedStorageArchiveXbox360"),
+            "https://raw.githubusercontent.com/AdrianCassar/"
+            "TitleManagedStorageArchiveXbox360",
+            os.path.join(data_dir, "xstorage", "xstorage.json"))
+    except (LookupError, OSError, TypeError, ValueError) as e:
+        print_error(f"the title storage archive's logs can't be read: {e!r}")
+        sys.exit(1)
+
     # Assemble the game-compatibility bake dir. compatibility_data.json comes
     # from the xenia-canary/game-compatibility release. master.json is vendored.
     compat_dir = os.path.join(data_dir, "game-compatibility")
@@ -559,9 +687,11 @@ def fetch_data_repos():
     else:
         print_warning("vendored master.json not found at " + vendored_master)
 
+    compat_repo = "xenia-canary/game-compatibility"
+    compat_tag = "game-compatibility"
     compat_url = (
-        "https://github.com/xenia-canary/game-compatibility/releases/download/"
-        "game-compatibility/compatibility_data.json"
+        f"https://github.com/{compat_repo}/releases/download/{compat_tag}/"
+        "compatibility_data.json"
     )
     compat_url_parsed = urlparse(compat_url)
     compat_path = os.path.join(compat_dir, "compatibility_data.json")
@@ -574,7 +704,13 @@ def fetch_data_repos():
         for attempt in range(1, max_attempts + 1):
             tmp_path = compat_path + ".tmp"
             try:
-                urllib.request.urlretrieve(compat_url, tmp_path)
+                try:
+                    urllib.request.urlretrieve(compat_url, tmp_path)
+                except urllib.error.HTTPError as e:
+                    print(f"  - {e}, downloading through the GitHub API...")
+                    download_github_release_asset(compat_repo, compat_tag,
+                                                  "compatibility_data.json",
+                                                  tmp_path)
                 os.replace(tmp_path, compat_path)
                 break
             except (urllib.error.URLError, OSError) as e:
@@ -729,82 +865,6 @@ def find_slangc(slang_dir, slangc_relpath):
         if os.path.basename(os.path.dirname(cand)) == "bin":
             return cand
     return direct
-
-
-# Apple's Metal Shader Converter turns the DXIL that spirv_to_dxil emits into
-# the AIR the Metal backend runs. Apple's own download needs a developer login,
-# so the dylib is mirrored as a release asset (Apache 2.0 permits it), versioned
-# by the label on Apple's download page.
-MSC_VERSION = "4.0-beta2"
-MSC_SHA256 = "4b007174a7d67d7122d4b0230781ce344b6ee5273c8c27cd2b1ab20c0537ea69"
-MSC_RELEASE_URL = ("https://github.com/has207/xenia-edge/releases/download/"
-                   f"deps-metal-shader-converter-{MSC_VERSION}")
-MSC_DYLIB_NAME = "libmetalirconverter.dylib"
-
-
-def download_metal_shader_converter():
-    """Downloads the pinned Metal Shader Converter dylib into
-    .metal-shader-converter/<version>/.
-
-    Skips the download if the pinned version is already present. Any other
-    (stale) version is removed so the tree holds only the pinned one (cmake
-    globs .metal-shader-converter/*/libmetalirconverter.dylib to find it).
-    macOS only - the dylib is the Metal backend's shader compiler.
-    """
-    if sys.platform != "darwin":
-        print("- Metal Shader Converter is macOS only; skipping.")
-        return None
-
-    root = os.path.abspath(".metal-shader-converter")
-    msc_dir = os.path.join(root, MSC_VERSION)
-    dylib_path = os.path.join(msc_dir, MSC_DYLIB_NAME)
-    if os.path.exists(dylib_path):
-        print(f"- Metal Shader Converter {MSC_VERSION} already present: "
-              f"{dylib_path}")
-        return dylib_path
-
-    if os.path.isdir(root):
-        rmtree(root, onerror=remove_readonly)
-    os.makedirs(msc_dir)
-
-    archive_name = f"libmetalirconverter-{MSC_VERSION}-macos.zip"
-    url = f"{MSC_RELEASE_URL}/{archive_name}"
-    print(f"- downloading Metal Shader Converter {MSC_VERSION} "
-          f"({archive_name})...")
-    archive_path = os.path.join(msc_dir, archive_name)
-    try:
-        urllib.request.urlretrieve(url, archive_path)
-        digest = hashlib.sha256()
-        with open(archive_path, "rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != MSC_SHA256:
-            print_error(f"{archive_name} sha256 is {digest.hexdigest()}, "
-                        f"expected {MSC_SHA256}.")
-            sys.exit(1)
-        with zipfile.ZipFile(archive_path) as zf:
-            zf.extractall(msc_dir)
-    finally:
-        if os.path.exists(archive_path):
-            os.remove(archive_path)
-
-    if not os.path.exists(dylib_path):
-        print_error(f"The download did not produce {MSC_DYLIB_NAME} under "
-                    f"{msc_dir}.")
-        sys.exit(1)
-
-    # The dylib carries Apple's own signature, so this proves the mirrored copy
-    # is Apple's untampered binary rather than merely the bytes we uploaded.
-    result = subprocess.run(["codesign", "--verify", "--strict", dylib_path],
-                            capture_output=True, text=True)
-    if result.returncode != 0:
-        print_error(f"{MSC_DYLIB_NAME} failed Apple signature verification: "
-                    f"{result.stderr.strip()}")
-        sys.exit(1)
-
-    os.chmod(dylib_path, os.stat(dylib_path).st_mode | stat.S_IEXEC)
-    print(f"- Metal Shader Converter: {dylib_path}")
-    return dylib_path
 
 
 def download_slang():
@@ -1054,7 +1114,6 @@ def discover_commands(subparsers):
         "setup": SetupCommand(subparsers),
         "fetchdata": FetchDataCommand(subparsers),
         "slang": SlangCommand(subparsers),
-        "msc": MetalShaderConverterCommand(subparsers),
         "build": BuildCommand(subparsers),
         "devenv": DevenvCommand(subparsers),
         "gentests": GenTestsCommand(subparsers),
@@ -1144,7 +1203,7 @@ class FetchDataCommand(Command):
         super(FetchDataCommand, self).__init__(
             subparsers,
             name="fetchdata",
-            help_short="Fetches data repositories (game-patches, game-compat, controller db).",
+            help_short="Fetches data repositories (game-patches, game-compat, controller db, title storage index).",
             *args, **kwargs)
 
     def execute(self, args, pass_args, cwd):
@@ -1174,25 +1233,6 @@ class SlangCommand(Command):
     def execute(self, args, pass_args, cwd):
         print("Downloading the Slang shader compiler...\n")
         download_slang()
-        print("\nSuccess!")
-        return 0
-
-
-class MetalShaderConverterCommand(Command):
-    """'msc' command.
-    """
-
-    def __init__(self, subparsers, *args, **kwargs):
-        super(MetalShaderConverterCommand, self).__init__(
-            subparsers,
-            name="msc",
-            help_short="Downloads Apple's Metal Shader Converter (macOS build "
-                       "dependency).",
-            *args, **kwargs)
-
-    def execute(self, args, pass_args, cwd):
-        print("Downloading Apple's Metal Shader Converter...\n")
-        download_metal_shader_converter()
         print("\nSuccess!")
         return 0
 
@@ -1336,7 +1376,7 @@ class TestCommand(BaseBuildCommand):
         super(TestCommand, self).__init__(
             subparsers,
             name="test",
-            help_short="Runs automated tests that have been built with `xb build`.",
+            help_short="Builds and runs automated tests.",
             help_long="""
             To pass arguments to the test executables separate them with `--`.
             For example, you can run only the instr_foo.s tests with:
@@ -1362,6 +1402,8 @@ class TestCommand(BaseBuildCommand):
             "xenia-cpu-ppc-tests"
             ]
         args["target"] = test_targets
+        # Test targets only exist when XENIA_BUILD_TESTS is enabled.
+        args["build_tests"] = True
 
         # Build all targets (if desired).
         if not args["no_build"]:
@@ -1941,7 +1983,8 @@ class DevenvCommand(Command):
         ]
         # Without -G, CMake falls back to the CMAKE_GENERATOR environment
         # variable, commonly Ninja, which rejects -A.
-        vs_generator, toolset = get_vs_generator(vs_install_path, vs_version)
+        vs_generator, toolset = get_vs_generator(vs_install_path, vs_version,
+                                                 vs_arch)
         cmake_args += ["-G", vs_generator]
         if toolset:
             cmake_args += ["-T", toolset]

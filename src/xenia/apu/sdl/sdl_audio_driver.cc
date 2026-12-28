@@ -14,6 +14,7 @@
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/conversion.h"
 #include "xenia/base/assert.h"
+#include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/profiling.h"
 #include "xenia/helper/sdl/sdl_helper.h"
@@ -50,10 +51,7 @@ SDLAudioDriver::~SDLAudioDriver() {
 };
 
 bool SDLAudioDriver::Initialize() {
-  if (!xe::helper::sdl::SDLHelper::Prepare()) {
-    return false;
-  }
-  if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+  if (!xe::helper::sdl::SDLHelper::InitAudio()) {
     return false;
   }
   sdl_initialized_ = true;
@@ -116,18 +114,10 @@ void SDLAudioDriver::SubmitFrame(float* frame) {
     std::unique_lock<std::mutex> guard(frames_mutex_);
     frames_queued_.push(output_frame);
   }
-}
 
-void SDLAudioDriver::Pause() {
-  if (sdl_stream_) {
-    SDL_PauseAudioStreamDevice(sdl_stream_);
-  }
-}
-
-void SDLAudioDriver::Resume() {
-  if (sdl_stream_) {
-    SDL_ResumeAudioStreamDevice(sdl_stream_);
-  }
+  // Keep playback in sync with the guest clock.
+  SDL_SetAudioStreamFrequencyRatio(
+      sdl_stream_, static_cast<float>(xe::Clock::guest_time_scalar()));
 }
 
 void SDLAudioDriver::Shutdown() {
@@ -138,7 +128,7 @@ void SDLAudioDriver::Shutdown() {
     sdl_stream_ = nullptr;
   }
   if (sdl_initialized_) {
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    xe::helper::sdl::SDLHelper::QuitAudio();
     sdl_initialized_ = false;
   }
   std::unique_lock<std::mutex> guard(frames_mutex_);

@@ -8,10 +8,13 @@
 */
 
 #include <algorithm>
+#include <cstring>
+#include <random>
 #include <tuple>
 
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
+#include "xenia/cpu/xex_module.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_crypt.h"
@@ -22,6 +25,7 @@
 #include "xenia/kernel/xboxkrnl/xecrypt_md5.h"
 #include "xenia/kernel/xboxkrnl/xecrypt_rsa.h"
 #include "xenia/kernel/xboxkrnl/xecrypt_sha.h"
+#include "xenia/vfs/virtual_file_system.h"
 
 namespace xe {
 namespace kernel {
@@ -58,6 +62,10 @@ static_assert_size(XECRYPT_SIG, 0x100);  // size 256
 
 // Console Serial Number Key - unimplemented
 static constexpr uint8_t key14[] = {'0', '1', '2', '3', '4', '5',
+                                    '6', '7', '8', '9', '1', '0'};  // string
+
+// Motherboard Serial Number Key, XeFu builds the Xbox 1 HD key from it
+static constexpr uint8_t key15[] = {'0', '1', '2', '3', '4', '5',
                                     '6', '7', '8', '9', '1', '0'};  // string
 
 // Retail key 0x19
@@ -102,7 +110,7 @@ static constexpr uint8_t key39[] = {                 // pirs_retail_public
 
 const static std::map<uint16_t, std::span<const uint8_t>> key_vault = {
     {0x14, key14},
-    {0x19, key19},
+    {0x15, key15},
     {0x39, key39},
 };
 
@@ -368,7 +376,7 @@ void XeCryptShaUpdate_entry(pointer_t<XECRYPT_SHA_STATE> sha_state,
                             lpvoid_t input, dword_t input_size) {
   XeCryptShaUpdate(sha_state, input.as<uint8_t*>(), input_size);
 }
-DECLARE_XBOXKRNL_EXPORT1(XeCryptShaUpdate, kNone, kImplemented);
+DECLARE_XBOXKRNL_EXPORT2(XeCryptShaUpdate, kNone, kImplemented, kHighFrequency);
 
 void XeCryptShaFinal_entry(pointer_t<XECRYPT_SHA_STATE> sha_state,
                            pointer_t<uint8_t> out, dword_t out_size) {
@@ -431,6 +439,16 @@ void XeCryptSha256Final_entry(pointer_t<XECRYPT_SHA256_STATE> sha_state,
 }
 DECLARE_XBOXKRNL_EXPORT1(XeCryptSha256Final, kNone, kImplemented);
 
+void XeCryptSha256_entry(lpvoid_t input_1, dword_t input_1_size,
+                         lpvoid_t input_2, dword_t input_2_size,
+                         lpvoid_t input_3, dword_t input_3_size,
+                         lpvoid_t output, dword_t output_size) {
+  XeCryptSha256(input_1.as<uint8_t*>(), input_1_size, input_2.as<uint8_t*>(),
+                input_2_size, input_3.as<uint8_t*>(), input_3_size,
+                output.as<uint8_t*>(), output ? uint32_t(output_size) : 0);
+}
+DECLARE_XBOXKRNL_EXPORT1(XeCryptSha256, kNone, kImplemented);
+
 void XeCryptSha512Init_entry(pointer_t<XECRYPT_SHA512_STATE> sha_state) {
   XeCryptSha512Init(sha_state);
 }
@@ -464,6 +482,20 @@ void XeCryptMd5Final_entry(pointer_t<XECRYPT_MD5_STATE> md5_state,
   XeCryptMd5Final(md5_state, out, out_size);
 }
 DECLARE_XBOXKRNL_EXPORT1(XeCryptMd5Final, kNone, kImplemented);
+
+// Copies forward a dword at a time so an overlapping destination reads back
+// what was just stored.
+void XeCryptBnDw_Copy_entry(lpdword_t source, lpdword_t dest, dword_t count) {
+  if (source.guest_address() == dest.guest_address()) {
+    return;
+  }
+  const xe::be<uint32_t>* src = source;
+  xe::be<uint32_t>* dst = dest;
+  for (uint32_t i = 0; i < count; ++i) {
+    dst[i] = src[i];
+  }
+}
+DECLARE_XBOXKRNL_EXPORT1(XeCryptBnDw_Copy, kNone, kImplemented);
 
 // Byteswaps each 8 bytes
 void XeCryptBnQw_SwapDwQwLeBe_entry(pointer_t<uint64_t> qw_inp,
@@ -503,10 +535,26 @@ dword_result_t XeCryptBnDwLePkcs1Verify_entry(lpvoid_t hash, lpvoid_t sig,
 }
 DECLARE_XBOXKRNL_EXPORT1(XeCryptBnDwLePkcs1Verify, kNone, kStub);
 
-void XeCryptRandom_entry(lpvoid_t buf, dword_t buf_size) {
-  std::memset(buf, 0xFD, buf_size);
+dword_result_t XeKeysVerifyRSASignature_entry(dword_t key_index, lpvoid_t hash,
+                                              lpvoid_t sig) {
+  // Indexes above 3 name no key. The public keys aren't available, so every
+  // signature checked against one passes. The dashboard checks its language
+  // packs with it.
+  return key_index <= 3;
 }
-DECLARE_XBOXKRNL_EXPORT1(XeCryptRandom, kNone, kStub);
+DECLARE_XBOXKRNL_EXPORT1(XeKeysVerifyRSASignature, kNone, kStub);
+
+void XeCryptRandom_entry(lpvoid_t buf, dword_t buf_size) {
+  uint8_t* buf_data = buf.as<uint8_t*>();
+
+  thread_local std::mt19937_64 gen(std::random_device{}());
+  std::uniform_int_distribution<uint16_t> dist(
+      0, std::numeric_limits<uint8_t>::max());
+
+  std::generate(buf_data, buf_data + buf_size,
+                [&]() { return static_cast<uint8_t>(dist(gen)); });
+}
+DECLARE_XBOXKRNL_EXPORT1(XeCryptRandom, kNone, kImplemented);
 
 void XeCryptDesKey_entry(pointer_t<XECRYPT_DES_STATE> state_ptr, lpvoid_t key) {
   XeCryptDesKey(state_ptr, key.as<uint8_t*>());
@@ -578,6 +626,27 @@ void XeCryptAesCbc_entry(pointer_t<XECRYPT_AES_STATE> state_ptr,
 }
 DECLARE_XBOXKRNL_EXPORT1(XeCryptAesCbc, kNone, kImplemented);
 
+// The schedule is opaque to its caller, so it takes XeCryptAesKey's state. The
+// dashboard leaves 0x1D8 bytes for it and passes 128-bit keys.
+void XeCryptAesCreateKeySchedule_entry(lpvoid_t key, dword_t key_size,
+                                       pointer_t<XECRYPT_AES_STATE> schedule) {
+  if (key_size != 16) {
+    XELOGE("XeCryptAesCreateKeySchedule: {}-byte keys aren't supported",
+           uint32_t(key_size));
+    return;
+  }
+  XeCryptAesKey(schedule, key.as<uint8_t*>());
+}
+DECLARE_XBOXKRNL_EXPORT1(XeCryptAesCreateKeySchedule, kNone, kSketchy);
+
+void XeCryptAesCbcDecrypt_entry(pointer_t<XECRYPT_AES_STATE> schedule,
+                                lpvoid_t inp_ptr, dword_t inp_size,
+                                lpvoid_t out_ptr, lpvoid_t feed_ptr) {
+  XeCryptAesCbc(schedule, inp_ptr.as<uint8_t*>(), inp_size,
+                out_ptr.as<uint8_t*>(), feed_ptr.as<uint8_t*>(), false);
+}
+DECLARE_XBOXKRNL_EXPORT1(XeCryptAesCbcDecrypt, kNone, kImplemented);
+
 void XeCryptHmacSha_entry(lpvoid_t key, dword_t key_size_in, lpvoid_t inp_1,
                           dword_t inp_1_size, lpvoid_t inp_2,
                           dword_t inp_2_size, lpvoid_t inp_3,
@@ -603,7 +672,12 @@ dword_result_t XeKeysGetKey_entry(word_t key, lpvoid_t key_buffer,
                                   lpdword_t key_length) {
   if (key_vault.contains(key)) {
     std::span<const uint8_t> key_needed = key_vault.at(key);
-    std::memcpy(key_buffer, key_needed.data(), *key_length);
+    // The hypervisor returns a fixed size key only into a buffer of its size.
+    if (*key_length != key_needed.size()) {
+      return 0xC8000004;
+    }
+    std::memcpy(key_buffer, key_needed.data(), key_needed.size());
+    *key_length = static_cast<uint32_t>(key_needed.size());
   } else {
     XELOGW("Key 0x{:04X} not implemented", static_cast<uint16_t>(key));
   }
@@ -612,15 +686,69 @@ dword_result_t XeKeysGetKey_entry(word_t key, lpvoid_t key_buffer,
 }
 DECLARE_XBOXKRNL_EXPORT1(XeKeysGetKey, kNone, kSketchy);
 
+// The media ID of the disc in the drive, the XGD2 one its executable is signed
+// for.
+dword_result_t XeKeysGetMediaID_entry(lpvoid_t media_id_ptr) {
+  // Returned when there's no disc to take one from.
+  constexpr X_STATUS kNoMediaId = 0xC0052000;
+  vfs::Entry* entry = kernel_state()->file_system()->ResolvePath(
+      "\\Device\\Cdrom0\\default.xex");
+  vfs::File* file = nullptr;
+  if (!media_id_ptr || !entry ||
+      XFAILED(entry->Open(vfs::FileAccess::kFileReadData, &file))) {
+    return kNoMediaId;
+  }
+  xex2_header header;
+  constexpr size_t kHeaderSize = offsetof(xex2_header, headers);
+  constexpr size_t kMediaIdSize = sizeof(xex2_security_info::xgd2_media_id);
+  size_t bytes_read = 0;
+  bool found = XSUCCEEDED(file->ReadSync(
+                   {reinterpret_cast<uint8_t*>(&header), kHeaderSize}, 0,
+                   &bytes_read)) &&
+               bytes_read == kHeaderSize && header.magic == cpu::kXEX2Signature;
+  if (found) {
+    found = XSUCCEEDED(
+                file->ReadSync({media_id_ptr.as<uint8_t*>(), kMediaIdSize},
+                               header.security_offset +
+                                   offsetof(xex2_security_info, xgd2_media_id),
+                               &bytes_read)) &&
+            bytes_read == kMediaIdSize;
+  }
+  file->Destroy();
+  return found ? X_STATUS_SUCCESS : kNoMediaId;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysGetMediaID, kNone, kImplemented);
+
+// The per-console obfuscation key (0x17) differs on every console. Like the key
+// obfuscation key above it is one of our own. Data a title protects with it
+// only has to come back the same on this emulator.
+static const uint8_t xe_console_obfuscation_key[16] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+// The keys the key numbered calls (XeKeysHmacSha, XeKeysAesCbc) can use, or
+// nullptr for one we don't have.
+static const uint8_t* GetKeysKey(uint32_t key_num) {
+  switch (key_num) {
+    case CONSOLE_OBFUSCATION_KEY:
+      return xe_console_obfuscation_key;
+    case ROAMABLE_OBFUSCATION_KEY:
+      return key19;
+    default:
+      return nullptr;
+  }
+}
+
 bool XeKeysHmacSha(uint32_t key_num, const uint8_t* inp_1, uint32_t inp_1_size,
                    const uint8_t* inp_2, uint32_t inp_2_size,
                    const uint8_t* inp_3, uint32_t inp_3_size, uint8_t* out,
                    uint32_t out_size) {
-  if (key_num != 0x19) {
+  const uint8_t* key = GetKeysKey(key_num);
+  if (!key) {
     return false;
   }
-  XeCryptHmacSha(key19, sizeof(key19), inp_1, inp_1_size, inp_2, inp_2_size,
-                 inp_3, inp_3_size, out, out_size);
+  XeCryptHmacSha(key, 16, inp_1, inp_1_size, inp_2, inp_2_size, inp_3,
+                 inp_3_size, out, out_size);
   return true;
 }
 
@@ -636,6 +764,40 @@ dword_result_t XeKeysHmacSha_entry(dword_t key_num, lpvoid_t inp_1,
              : X_STATUS_UNSUCCESSFUL;
 }
 DECLARE_XBOXKRNL_EXPORT1(XeKeysHmacSha, kNone, kImplemented);
+
+// AES with one of the keys above: CBC through feed, or ECB block by block
+// without one. Silverlight's XamlHost wraps each storage file's key with the
+// console obfuscation key through this.
+dword_result_t XeKeysAesCbc_entry(dword_t key_num, lpvoid_t inp_ptr,
+                                  dword_t inp_size, lpvoid_t out_ptr,
+                                  lpvoid_t feed_ptr, dword_t encrypt) {
+  const uint8_t* key = GetKeysKey(key_num);
+  if (!key) {
+    XELOGW("XeKeysAesCbc: key 0x{:X} not implemented", uint32_t(key_num));
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  // The hypervisor takes whole blocks only.
+  if (inp_size % 16) {
+    return 0xC8000004;
+  }
+  if (inp_size && (!inp_ptr || !out_ptr)) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  XECRYPT_AES_STATE aes;
+  XeCryptAesKey(&aes, key);
+  const uint8_t* input = inp_ptr.as<uint8_t*>();
+  uint8_t* output = out_ptr.as<uint8_t*>();
+  if (feed_ptr) {
+    XeCryptAesCbc(&aes, input, inp_size, output, feed_ptr.as<uint8_t*>(),
+                  encrypt != 0);
+  } else {
+    for (uint32_t offset = 0; offset < inp_size; offset += 16) {
+      XeCryptAesEcb(&aes, input + offset, output + offset, encrypt != 0);
+    }
+  }
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysAesCbc, kNone, kImplemented);
 
 void XeCryptRotSumSha_entry(lpvoid_t inp_1, dword_t inp_1_size, lpvoid_t inp_2,
                             dword_t inp_2_size, lpvoid_t out,
@@ -724,6 +886,27 @@ dword_result_t XeKeysGetConsoleID_entry(pointer_t<XE_CONSOLE_ID> raw_bytes,
 }
 DECLARE_XBOXKRNL_EXPORT1(XeKeysGetConsoleID, kNone, kImplemented);
 
+// The certificate this console signs with.
+static void FillConsoleCertificate(XE_CONSOLE_CERTIFICATE* certificate) {
+  std::memset(certificate, 0, sizeof(*certificate));
+  certificate->console_id.RefurbBits = 0b0011;
+  certificate->console_id.ManufactureMonth = 0b1001;
+  certificate->console_id.ManufactureYear = 0b0001;
+  certificate->console_id.MacIndex3 = 0b01000000;
+  certificate->console_id.MacIndex4 = 0b01100110;
+  certificate->console_id.MacIndex5 = 0b01111110;
+  certificate->console_id.Crc = 0b0000;
+  certificate->console_type = Retail;
+  certificate->manufacture_date[0] = 2;
+  certificate->manufacture_date[1] = 0;
+  certificate->manufacture_date[2] = 0;
+  certificate->manufacture_date[3] = 5;
+  certificate->manufacture_date[4] = 1;
+  certificate->manufacture_date[5] = 1;
+  certificate->manufacture_date[6] = 2;
+  certificate->manufacture_date[7] = 2;
+}
+
 dword_result_t XeKeysConsolePrivateKeySign_entry(
     lpvoid_t hash, pointer_t<XE_CONSOLE_CERTIFICATE> output) {
   if (!hash) {
@@ -734,26 +917,30 @@ dword_result_t XeKeysConsolePrivateKeySign_entry(
     return false;
   }
 
-  output.Zero();
-  output->console_id.RefurbBits = 0b0011;
-  output->console_id.ManufactureMonth = 0b1001;
-  output->console_id.ManufactureYear = 0b0001;
-  output->console_id.MacIndex3 = 0b01000000;
-  output->console_id.MacIndex4 = 0b01100110;
-  output->console_id.MacIndex5 = 0b01111110;
-  output->console_id.Crc = 0b0000;
-  output->console_type = Retail;
-  output->manufacture_date[0] = 2;
-  output->manufacture_date[1] = 0;
-  output->manufacture_date[2] = 0;
-  output->manufacture_date[3] = 5;
-  output->manufacture_date[4] = 1;
-  output->manufacture_date[5] = 1;
-  output->manufacture_date[6] = 2;
-  output->manufacture_date[7] = 2;
+  FillConsoleCertificate(output);
   return true;
 }
 DECLARE_XBOXKRNL_EXPORT1(XeKeysConsolePrivateKeySign, kNone, kSketchy);
+
+// Signatures from XeKeysConsolePrivateKeySign hold only the certificate, the
+// one thing checked here.
+dword_result_t XeKeysConsoleSignatureVerification_entry(
+    lpvoid_t hash, pointer_t<XE_CONSOLE_SIGNATURE> signature,
+    lpdword_t same_console) {
+  if (!hash || !signature) {
+    return false;
+  }
+
+  XE_CONSOLE_CERTIFICATE certificate;
+  FillConsoleCertificate(&certificate);
+  const bool matches = !std::memcmp(&signature->console_certificate,
+                                    &certificate, sizeof(certificate));
+  if (same_console) {
+    *same_console = matches;
+  }
+  return matches;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysConsoleSignatureVerification, kNone, kSketchy);
 
 }  // namespace xboxkrnl
 }  // namespace kernel

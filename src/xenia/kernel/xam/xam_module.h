@@ -10,15 +10,27 @@
 #ifndef XENIA_KERNEL_XAM_XAM_MODULE_H_
 #define XENIA_KERNEL_XAM_XAM_MODULE_H_
 
+#include <array>
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 
 #include "xenia/cpu/export_resolver.h"
 #include "xenia/kernel/kernel_module.h"
 #include "xenia/kernel/kernel_state.h"
-#include "xenia/net/system_link.h"
+#include "xenia/kernel/xam/live_storage_downloads.h"
+#include "xenia/kernel/xam/xam_live.h"
+#include "xenia/kernel/xam/xam_task.h"
+#include "xenia/kernel/xam/xam_xhttp.h"
+#include "xenia/kernel/xam/xam_xnet.h"
+#include "xenia/net/live_directory.h"
+#include "xenia/net/live_presence.h"
+#include "xenia/net/xnet.h"
 
 namespace xe {
 namespace kernel {
@@ -34,6 +46,8 @@ class XamModule : public KernelModule {
   struct LoaderData {
     bool launch_data_present = false;
     std::string host_path;  // Full host path to next title to load
+    // The package inside the disc at host_path that the title runs from.
+    std::string package_path;
     std::string
         launch_path;  // Full guest path to next xex. might be default.xex
 
@@ -46,12 +60,27 @@ class XamModule : public KernelModule {
   const LoaderData& loader_data() const { return loader_data_; }
   LoaderData& loader_data() { return loader_data_; }
 
-  // Started on first use, see GetSystemLink.
-  std::shared_ptr<net::SystemLink> system_link();
-  // Moves System Link to the resolved UDP |port|, or picks the port it starts
-  // on when it hasn't started yet.
+  // Started on first use, see GetXNet.
+  std::shared_ptr<net::XNet> xnet();
+  // Null before XNet starts and when it could not start.
+  std::shared_ptr<net::XNet> started_xnet();
+  // Serves Live sessions on the XNet from first use, see GetLiveDirectory.
+  std::shared_ptr<net::LiveDirectory> live_directory();
+  // Carries presence and invites over the LAN from when XNet starts. Never
+  // waits on XNet, as presence changes under the global critical region.
+  std::shared_ptr<net::PresenceBackend> presence_backend();
+  // The keys that seal sessions for consoles of the title, none before XNet
+  // starts.
+  std::optional<net::secure::RegistrationKeys> title_keys();
+  // Stops XNet for good, joining its worker, whose callbacks into the
+  // kernel take the global critical region.
+  void ShutdownXNet();
+  // Moves XNet's System Link port to the resolved UDP |port|, or picks the port
+  // it starts on when it hasn't started yet.
   uint32_t SetSystemLinkPort(uint16_t port);
   uint16_t system_link_port();
+  EthernetIntercept& ethernet_intercept() { return ethernet_intercept_; }
+  TaskPool& task_pool() { return task_pool_; }
 
   // XNetStartup, or WSAStartup with |wsa| and no |params|. Only the first
   // start since everything was cleaned up takes its parameters.
@@ -60,18 +89,59 @@ class XamModule : public KernelModule {
   void CleanupXNet(bool wsa);
   net::StartupParams xnet_startup_params();
 
+  // Blocks XNet hands the title for it to release.
+  enum class XNetBlock { kQos, kDns };
+  // Records a block of |kind| handed to the title.
+  void AddXNetBlock(XNetBlock kind, uint32_t guest_address);
+  // Forgets a block, false when the title got no block of |kind| there.
+  bool RemoveXNetBlock(XNetBlock kind, uint32_t guest_address);
+
+  const std::shared_ptr<XHttpState>& xhttp_state() const {
+    return xhttp_state_;
+  }
+
+  StorageDownloads& storage_downloads() { return *storage_downloads_; }
+
+  using LocalPresences = std::array<LocalPresence, XUserMaxUserCount>;
+  LocalPresences local_presence();
+  // Changes user |user_index|'s presence with it locked. |edit| must not call
+  // into XNet.
+  void EditLocalPresence(uint32_t user_index,
+                         const std::function<void(LocalPresence&)>& edit);
+  // Bit i is set while user i is signed in to Live, as of the presence last
+  // published.
+  uint32_t live_users() const { return live_users_; }
+  void set_live_users(uint32_t users) { live_users_ = users; }
+
  private:
   uint32_t callback_ = 0;
   LoaderData loader_data_;
 
-  std::mutex system_link_mutex_;
-  bool system_link_started_ = false;
-  std::shared_ptr<net::SystemLink> system_link_;
-  uint16_t system_link_port_ = net::secure::kSystemLinkPort;
-
   std::mutex xnet_mutex_;
+  bool xnet_started_ = false;
+  std::shared_ptr<net::XNet> xnet_;
+  std::shared_ptr<net::LiveDirectory> live_directory_;
+  uint16_t system_link_port_ = net::secure::kSystemLinkPort;
+  EthernetIntercept ethernet_intercept_;
+  TaskPool task_pool_;
+
+  std::mutex xnet_wsa_startup_mutex_;
   uint32_t xnet_starts_ = 0, wsa_starts_ = 0;
   net::StartupParams xnet_startup_params_ = net::NormalizeStartupParams({});
+
+  std::mutex xnet_blocks_mutex_;
+  std::unordered_map<uint32_t, XNetBlock> xnet_blocks_;
+
+  std::shared_ptr<XHttpState> xhttp_state_ = CreateXHttpState();
+  const std::shared_ptr<StorageDownloads> storage_downloads_ =
+      std::make_shared<StorageDownloads>();
+
+  // Never held while waiting on anything else.
+  std::mutex presence_mutex_;
+  std::shared_ptr<net::LivePresence> live_presence_;
+  std::optional<net::secure::RegistrationKeys> title_keys_;
+  LocalPresences local_presence_;
+  std::atomic<uint32_t> live_users_{0};
 };
 
 }  // namespace xam

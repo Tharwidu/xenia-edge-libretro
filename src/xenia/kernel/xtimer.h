@@ -36,25 +36,20 @@ class XTimer : public XObject {
   X_STATUS SetTimer(int64_t due_time, uint32_t period_ms, uint32_t routine,
                     uint32_t routine_arg, bool resume, uint32_t dpc = 0);
   X_STATUS Cancel();
+  bool IsSignaled();
 
   // Disarms every timer so none fires into a kernel being torn down.
   static void CancelAll();
 
  protected:
-  xe::threading::WaitHandle* GetWaitHandle() override {
-    if (signal_) {
-      return signal_.get();
-    }
-    return timer_.get();
-  }
+  xe::threading::WaitHandle* GetWaitHandle() override { return signal_.get(); }
 
  private:
   // Callers must cancel the host timer first.
   void RemoveApc();
 
   std::unique_ptr<xe::threading::Timer> timer_;
-  // Guest scheduler only. Set by the expiry callback, so a waiter it wakes
-  // finds it signaled.
+  // Set by the expiry callback, so a waiter it wakes finds it signaled.
   std::unique_ptr<xe::threading::Event> signal_;
   std::mutex timer_lock_;
 

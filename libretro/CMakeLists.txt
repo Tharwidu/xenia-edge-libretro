@@ -7,16 +7,11 @@ add_library(xenia-libretro SHARED
   libretro_audio_driver.cc
   libretro_disc.cc
   libretro_disc_install.cc
-  libretro_graphics_system.cc
   libretro_headless_stubs.cc
   libretro_hid.cc
   libretro_keyboard.cc
   libretro_vk_presenter.cc
 )
-if(WIN32)
-  target_sources(xenia-libretro PRIVATE libretro_d3d12_presenter.cc)
-endif()
-
 set_target_properties(xenia-libretro PROPERTIES
   OUTPUT_NAME "xenia_edge_libretro"
   PREFIX ""
@@ -41,13 +36,13 @@ target_link_libraries(xenia-libretro PRIVATE
   xenia-hid
   xenia-hid-nop
   xenia-kernel
+  xenia-net
   xenia-patcher
   xenia-ui
   xenia-ui-vulkan
   xenia-vfs
   capstone
   fmt
-  dxbc
   glslang-spirv
   imgui
   libavcodec
@@ -63,8 +58,7 @@ endif()
 
 if(WIN32)
   target_link_libraries(xenia-libretro PRIVATE
-    xenia-gpu-d3d12 xenia-ui-d3d12
-    d3d12 dxgi d3dcompiler vulkan-1 winmm)
+    dxgi vulkan-1 winmm)
   if(DEFINED ENV{VULKAN_SDK})
     target_include_directories(xenia-libretro PRIVATE "$ENV{VULKAN_SDK}/Include")
     target_link_directories(xenia-libretro PRIVATE "$ENV{VULKAN_SDK}/Lib")

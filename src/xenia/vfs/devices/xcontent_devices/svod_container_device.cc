@@ -23,12 +23,14 @@ static bool ReadAt(xe::filesystem::FileHandle* file, size_t offset,
          bytes_read == length;
 }
 
-SvodContainerDevice::SvodContainerDevice(const std::string_view mount_path,
-                                         const std::filesystem::path& host_path)
-    : XContentContainerDevice(mount_path, host_path),
+SvodContainerDevice::SvodContainerDevice(
+    const std::string_view mount_path, const std::filesystem::path& host_path,
+    std::unique_ptr<XContentContainerHeader> header, size_t files_size)
+    : XContentContainerDevice(mount_path, host_path, std::move(header),
+                              files_size),
       svod_base_offset_(),
       svod_layout_() {
-  SetName("FATX");
+  SetName("GDFX");
 }
 
 SvodContainerDevice::~SvodContainerDevice() {}
@@ -38,7 +40,7 @@ SvodContainerDevice::Result SvodContainerDevice::LoadHostFiles() {
   data_fragment_path += ".data";
   if (!std::filesystem::exists(data_fragment_path)) {
     XELOGE("STFS container is multi-file, but path {} does not exist.",
-           data_fragment_path);
+           xe::strip_pii(xe::path_to_utf8(data_fragment_path)));
     return Result::kFileMismatch;
   }
 
@@ -53,31 +55,30 @@ SvodContainerDevice::Result SvodContainerDevice::LoadHostFiles() {
 
   for (size_t i = 0; i < fragment_files.size(); i++) {
     auto& fragment = fragment_files.at(i);
-    // A handle opens on a directory too, so reject one here rather than let it
-    // sit in the map and fail every read routed to its fragment index.
+    // A handle opens on a directory too, so reject one here rather than let
+    // every read routed to its fragment index fail.
     if (fragment.type != xe::filesystem::FileInfo::Type::kFile) {
-      XELOGE("SVOD data fragment {} is not a file.", fragment.name);
+      XELOGE("SVOD data fragment {} is not a file.",
+             xe::strip_pii(xe::path_to_utf8(fragment.name)));
       return Result::kFileMismatch;
     }
     auto path = fragment.path / fragment.name;
-    auto file = xe::filesystem::FileHandle::OpenExisting(
-        path, xe::filesystem::FileAccess::kGenericRead);
-    if (!file) {
-      XELOGI("Failed to map SVOD file {}.", path);
-      return Result::kReadError;
-    }
 
-    // Size the path, not the listing entry, which reports 0 for a symlinked
-    // fragment on Windows where the target size is what counts.
-    std::error_code ec;
-    const uintmax_t fragment_size = std::filesystem::file_size(path, ec);
-    if (ec) {
-      XELOGI("Failed to size SVOD file {}.", path);
-      return Result::kReadError;
+    // The listing reports 0 for a symlinked fragment on Windows where the
+    // target size is what counts, so size the path then.
+    uintmax_t fragment_size = fragment.total_size;
+    if (!fragment_size) {
+      std::error_code ec;
+      fragment_size = std::filesystem::file_size(path, ec);
+      if (ec) {
+        XELOGI("Failed to size SVOD file {}.",
+               xe::strip_pii(xe::path_to_utf8(path)));
+        return Result::kReadError;
+      }
     }
 
     files_total_size_ += fragment_size;
-    files_.emplace(i, std::move(file));
+    files_.Add(std::move(path));
   }
   XELOGI("SVOD successfully mapped {} files.", fragment_files.size());
   return Result::kSuccess;
@@ -87,17 +88,22 @@ XContentContainerDevice::Result SvodContainerDevice::Read() {
   // SVOD Systems can have different layouts. The root block is
   // denoted by the magic "MICROSOFT*XBOX*MEDIA" and is always in
   // the first "actual" data fragment of the system.
-  auto* svod_header = files_.at(0).get();
+  auto* svod_header = files_.Get(0);
+  if (!svod_header) {
+    return Result::kReadError;
+  }
 
-  size_t magic_offset;
-  SetLayout(svod_header, magic_offset);
+  size_t magic_offset = 0;
+  if (const Result result = SetLayout(svod_header, magic_offset);
+      result != Result::kSuccess) {
+    return result;
+  }
 
   // Parse the root directory
   struct {
     uint32_t block;
     uint32_t size;
-    uint32_t creation_date;
-    uint32_t creation_time;
+    uint64_t creation_time;  // A FILETIME, not FAT date and time words.
   } root_data;
   static_assert_size(root_data, 0x10);
 
@@ -108,8 +114,7 @@ XContentContainerDevice::Result SvodContainerDevice::Read() {
     return Result::kReadError;
   }
 
-  const uint64_t root_creation_timestamp =
-      decode_fat_timestamp(root_data.creation_date, root_data.creation_time);
+  const uint64_t root_creation_timestamp = root_data.creation_time;
 
   auto root_entry = new SvodContainerEntry(this, nullptr, "", &files_);
   root_entry->attributes_ = kFileAttributeDirectory;
@@ -119,78 +124,64 @@ XContentContainerDevice::Result SvodContainerDevice::Read() {
   root_entry_ = std::unique_ptr<Entry>(root_entry);
 
   // Traverse all child entries
-  return ReadEntry(root_data.block, 0, root_entry);
+  const Result result =
+      ReadDirectory(root_data.block, root_data.size, root_entry);
+  directory_blocks_.clear();
+  return result;
+}
+
+const uint8_t* SvodContainerDevice::ReadDirectoryBlock(size_t block) {
+  auto [it, inserted] = directory_blocks_.try_emplace(block);
+  if (!inserted) {
+    return it->second.data();
+  }
+
+  size_t address, file_index;
+  BlockToOffset(block, &address, &file_index);
+  auto* file = files_.Get(file_index);
+  if (!file || !ReadAt(file, address, it->second.data(), it->second.size())) {
+    XELOGE("ReadEntrySVOD failed to read directory block at {:016X}", address);
+    directory_blocks_.erase(it);
+    return nullptr;
+  }
+  return it->second.data();
+}
+
+SvodContainerDevice::Result SvodContainerDevice::ReadDirectory(
+    uint32_t block, size_t length, SvodContainerEntry* parent) {
+  for (size_t read = 0; read < length; read += kGdfxSectorSize) {
+    const size_t directory_block_index = block + read / kGdfxSectorSize;
+    const uint8_t* directory_block = ReadDirectoryBlock(directory_block_index);
+    if (!directory_block) {
+      return Result::kReadError;
+    }
+    Result result = Result::kSuccess;
+    if (!GdfxForEachSectorEntry(directory_block,
+                                std::min(length - read, kGdfxSectorSize),
+                                [&](const GdfxDirectoryEntry& dir_entry) {
+                                  result = ReadEntry(dir_entry, parent);
+                                  return result == Result::kSuccess;
+                                })) {
+      if (result != Result::kSuccess) {
+        return result;
+      }
+      XELOGE(
+          "ReadEntrySVOD directory block {:08X} has an entry spanning blocks",
+          directory_block_index);
+      return Result::kReadError;
+    }
+  }
+  return Result::kSuccess;
 }
 
 SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
-    uint32_t block, uint32_t ordinal, SvodContainerEntry* parent) {
-  // For games with a large amount of files, the ordinal offset can overrun
-  // the current block and potentially hit a hash block.
-  size_t ordinal_offset = ordinal * 0x4;
-  size_t block_offset = ordinal_offset / 0x800;
-  size_t true_ordinal_offset = ordinal_offset % 0x800;
-
-  // Calculate the file & address of the block
-  size_t entry_address, entry_file;
-  BlockToOffset(block + block_offset, &entry_address, &entry_file);
-  entry_address += true_ordinal_offset;
-
-  // Read directory entry
-  auto* file = files_.at(entry_file).get();
-
-#pragma pack(push, 1)
-  struct {
-    uint16_t node_l;
-    uint16_t node_r;
-    uint32_t data_block;
-    uint32_t length;
-    uint8_t attributes;
-    uint8_t name_length;
-  } dir_entry;
-  static_assert_size(dir_entry, 0xE);
-#pragma pack(pop)
-
-  if (!ReadAt(file, entry_address, &dir_entry, sizeof(dir_entry))) {
-    XELOGE("ReadEntrySVOD failed to read directory entry at {:016X}",
-           entry_address);
-    return Result::kReadError;
-  }
-
-  if (dir_entry.node_l == kGdfxPaddingOffset) {
-    const uint32_t padded_ordinal = GdfxPaddedEntryOrdinal(ordinal);
-    return padded_ordinal ? ReadEntry(block, padded_ordinal, parent)
-                          : Result::kSuccess;
-  }
-
-  auto name_buffer = std::make_unique<char[]>(dir_entry.name_length);
-  if (!ReadAt(file, entry_address + sizeof(dir_entry), name_buffer.get(),
-              dir_entry.name_length)) {
-    XELOGE("ReadEntrySVOD failed to read directory entry name at {:016X}",
-           entry_address);
-    return Result::kReadError;
-  }
-
+    const GdfxDirectoryEntry& dir_entry, SvodContainerEntry* parent) {
   // Filename is stored as Windows-1252, convert it to UTF-8.
-  auto ansi_name = std::string(name_buffer.get(), dir_entry.name_length);
-  auto name = xe::win1252_to_utf8(ansi_name);
-
-  // Fallback to normal name if for whatever reason conversion from 1252 code
-  // page failed.
-  if (name.empty()) {
-    name = ansi_name;
-  }
-
-  // Read the left node
-  if (dir_entry.node_l) {
-    auto node_result = ReadEntry(block, dir_entry.node_l, parent);
-    if (node_result != Result::kSuccess) {
-      return node_result;
-    }
-  }
+  auto name = xe::win1252_to_utf8(dir_entry.name);
 
   // Read file & address of block's data
   size_t data_address, data_file;
-  BlockToOffset(dir_entry.data_block, &data_address, &data_file);
+  BlockToOffset(dir_entry.sector, &data_address, &data_file);
 
   // Create the entry
   // NOTE: SVOD entries don't have timestamps for individual files, which can
@@ -202,14 +193,15 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
     entry->attributes_ = kFileAttributeDirectory | kFileAttributeReadOnly;
     entry->data_offset_ = 0;
     entry->data_size_ = 0;
-    entry->block_ = block;
+    entry->block_ = dir_entry.sector;
     entry->access_timestamp_ = root_entry_->create_timestamp();
     entry->create_timestamp_ = root_entry_->create_timestamp();
     entry->write_timestamp_ = root_entry_->create_timestamp();
 
     if (dir_entry.length) {
       // If length is greater than 0, traverse the directory's children
-      auto directory_result = ReadEntry(dir_entry.data_block, 0, entry.get());
+      auto directory_result =
+          ReadDirectory(dir_entry.sector, dir_entry.length, entry.get());
       if (directory_result != Result::kSuccess) {
         return directory_result;
       }
@@ -221,14 +213,14 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
     entry->allocation_size_ = xe::round_up(dir_entry.length, kBlockSize);
     entry->data_offset_ = data_address;
     entry->data_size_ = dir_entry.length;
-    entry->block_ = dir_entry.data_block;
+    entry->block_ = dir_entry.sector;
     entry->access_timestamp_ = root_entry_->create_timestamp();
     entry->create_timestamp_ = root_entry_->create_timestamp();
     entry->write_timestamp_ = root_entry_->create_timestamp();
 
     // Fill in all block records, sector by sector.
     if (entry->attributes() & X_FILE_ATTRIBUTE_NORMAL) {
-      uint32_t block_index = dir_entry.data_block;
+      uint32_t block_index = dir_entry.sector;
       size_t remaining_size = xe::round_up(dir_entry.length, 0x800);
 
       size_t last_record = -1;
@@ -257,14 +249,6 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
   }
 
   parent->children_.emplace_back(std::move(entry));
-
-  // Read the right node.
-  if (dir_entry.node_r) {
-    auto node_result = ReadEntry(block, dir_entry.node_r, parent);
-    if (node_result != Result::kSuccess) {
-      return node_result;
-    }
-  }
 
   return Result::kSuccess;
 }
@@ -343,33 +327,33 @@ XContentContainerDevice::Result SvodContainerDevice::SetNormalLayout(
     xe::filesystem::FileHandle* header, size_t& magic_offset) {
   uint8_t magic_buf[20];
 
-  const uint32_t magic_pos =
-      header_->content_metadata.data_file_count == 1 ? 0xD000 : 0x2000;
-  if (!ReadAt(header, magic_pos, magic_buf, countof(magic_buf))) {
-    XELOGE("ReadSVOD failed to read SVOD magic at 0x{:04X}", magic_pos);
-    return Result::kReadError;
-  }
-
-  if (std::memcmp(magic_buf, MEDIA_MAGIC, 20) != 0) {
-    XELOGE("Could not locate SVOD magic block.");
-    return Result::kReadError;
-  }
-
-  // If the SVOD's magic block is at 0xD000, it most likely means that it
-  // is a single-file system. The STFS Header is 0xB000 bytes and the
-  // remaining 0x2000 is from hash tables. In most cases, these will be
-  // STFS, not SVOD.
-  if (header_->content_metadata.data_file_count == 1) {
+  // A single-file system usually has its magic block at 0xD000: the STFS
+  // header is 0xB000 bytes and the remaining 0x2000 is from hash tables. In
+  // most cases, these will be STFS, not SVOD. Some single-file packages are
+  // laid out like multiple-file ones instead, with it at 0x2000.
+  if (header_->content_metadata.data_file_count == 1 &&
+      ReadAt(header, 0xD000, magic_buf, countof(magic_buf)) &&
+      std::memcmp(magic_buf, MEDIA_MAGIC, countof(magic_buf)) == 0) {
     svod_base_offset_ = 0xB000;
     svod_layout_ = SvodLayoutType::kSingleFile;
     XELOGI("SVOD is a single file. Magic block present at 0xD000.");
     magic_offset = 0xD000;
-  } else {
-    svod_base_offset_ = 0x0000;
-    svod_layout_ = SvodLayoutType::kMultipleFiles;
-    XELOGI("SVOD is a multiple files. Magic block present at 0x2000.");
-    magic_offset = 0x2000;
+    return Result::kSuccess;
   }
+
+  if (!ReadAt(header, 0x2000, magic_buf, countof(magic_buf))) {
+    XELOGE("ReadSVOD failed to read SVOD magic at 0x2000");
+    return Result::kReadError;
+  }
+  if (std::memcmp(magic_buf, MEDIA_MAGIC, countof(magic_buf)) != 0) {
+    XELOGE("Could not locate SVOD magic block.");
+    return Result::kReadError;
+  }
+
+  svod_base_offset_ = 0x0000;
+  svod_layout_ = SvodLayoutType::kMultipleFiles;
+  XELOGI("SVOD uses a multiple-file layout. Magic block present at 0x2000.");
+  magic_offset = 0x2000;
   return Result::kSuccess;
 }
 

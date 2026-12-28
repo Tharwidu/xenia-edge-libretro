@@ -11,8 +11,10 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "xenia/app/discord/discord_presence.h"
 #include "xenia/app/emulator_window.h"
@@ -24,11 +26,12 @@
 #include "xenia/base/profiling.h"
 #include "xenia/base/threading.h"
 #include "xenia/config.h"
-#include "xenia/debug/gdb/gdbstub.h"
-#include "xenia/debug/ui/debug_window.h"
 #include "xenia/emulator.h"
+#include "xenia/kernel/xam/live_friends.h"
 #include "xenia/kernel/xam/xam_module.h"
+#include "xenia/net/internet_transport.h"
 #include "xenia/ui/file_picker.h"
+#include "xenia/ui/http_download.h"
 #include "xenia/ui/redist_installer_wx.h"
 #include "xenia/ui/window.h"
 #include "xenia/ui/window_listener.h"
@@ -41,16 +44,10 @@
 #if !XE_PLATFORM_ANDROID
 #include "xenia/apu/sdl/sdl_audio_system.h"
 #endif  // !XE_PLATFORM_ANDROID
-#if XE_PLATFORM_WIN32
-#include "xenia/apu/xaudio2/xaudio2_audio_system.h"
-#endif  // XE_PLATFORM_WIN32
 
 // Available graphics systems:
 #include "xenia/gpu/null/null_graphics_system.h"
 #include "xenia/gpu/vulkan/vulkan_graphics_system.h"
-#if XE_PLATFORM_WIN32
-#include "xenia/gpu/d3d12/d3d12_graphics_system.h"
-#endif  // XE_PLATFORM_WIN32
 #if XE_PLATFORM_MAC
 #include "xenia/gpu/metal/metal_graphics_system.h"
 #endif  // XE_PLATFORM_MAC
@@ -89,24 +86,19 @@ DEFINE_path(
     "for the OS, will be used.",
     "Storage");
 
-DECLARE_bool(mount_scratch);
-DECLARE_bool(mount_cache);
-DECLARE_bool(mount_memory_unit);
-DECLARE_bool(force_mount_devkit);
-
 // Positional cvar bound to the first non-flag argv entry (see
 // EmulatorApp::EmulatorApp -> AddPositionalOption("target")).
 DEFINE_transient_path(target, "", "Specifies the target file to run.",
+                      "General");
+DEFINE_transient_bool(boot_animation, false,
+                      "Plays the boot animation from the installed system "
+                      "files before the target starts.",
                       "General");
 DEFINE_transient_bool(portable, false,
                       "Specifies if Xenia should run in portable mode.",
                       "General");
 
-DECLARE_bool(debug);
-DEFINE_int32(
-    gdbport, 0,
-    "Port for GDBStub debugger to listen on, requires --debug (0 = disable)",
-    "General");
+DECLARE_bool(disable_ui);
 
 DEFINE_bool(discord, true, "Enable Discord rich presence", "General");
 
@@ -115,6 +107,7 @@ DECLARE_bool(widescreen);
 DECLARE_uint32(launch_flags);
 DECLARE_string(launch_data);
 DECLARE_string(launch_xbox_disc);
+DECLARE_string(launch_package);
 
 #if XE_PLATFORM_WIN32 && XE_ARCH_AMD64 == 1
 DEFINE_bool(enable_rdrand_ntdll_patch, false,
@@ -318,17 +311,6 @@ class EmulatorApp final : public xe::ui::WindowedApp {
     }
   };
 
-  class DebugWindowClosedListener final : public xe::ui::WindowListener {
-   public:
-    explicit DebugWindowClosedListener(EmulatorApp& emulator_app)
-        : emulator_app_(emulator_app) {}
-
-    void OnClosing(xe::ui::UIEvent& e) override;
-
-   private:
-    EmulatorApp& emulator_app_;
-  };
-
   explicit EmulatorApp(xe::ui::WindowedAppContext& app_context);
 
   static std::unique_ptr<apu::AudioSystem> CreateAudioSystem(
@@ -340,16 +322,12 @@ class EmulatorApp final : public xe::ui::WindowedApp {
   void EmulatorThread();
   void ShutdownEmulatorThreadFromUIThread();
 
-  DebugWindowClosedListener debug_window_closed_listener_;
+  // What the emulator downloads through, for one thread at a time.
+  std::unique_ptr<ui::HttpDownloader> downloader_;
+  std::mutex downloader_mutex_;
 
   std::unique_ptr<Emulator> emulator_;
   std::unique_ptr<EmulatorWindow> emulator_window_;
-
-  // Created on demand, used by the emulator.
-  std::unique_ptr<xe::debug::ui::DebugWindow> debug_window_;
-#if XE_PLATFORM_WIN32
-  std::unique_ptr<xe::debug::gdb::GDBStub> debug_gdbstub_;
-#endif
 
   // Refreshing the emulator - placed after its dependencies.
   std::atomic<bool> emulator_thread_quit_requested_;
@@ -357,15 +335,8 @@ class EmulatorApp final : public xe::ui::WindowedApp {
   std::thread emulator_thread_;
 };
 
-void EmulatorApp::DebugWindowClosedListener::OnClosing(xe::ui::UIEvent& e) {
-  EmulatorApp* emulator_app = &emulator_app_;
-  emulator_app->emulator_->processor()->set_debug_listener(nullptr);
-  emulator_app->debug_window_.reset();
-}
-
 EmulatorApp::EmulatorApp(xe::ui::WindowedAppContext& app_context)
-    : xe::ui::WindowedApp(app_context, "xenia", "[Path to .iso/.xex]"),
-      debug_window_closed_listener_(*this) {
+    : xe::ui::WindowedApp(app_context, "xenia", "[Path to .iso/.xex]") {
   AddPositionalOption("target");
 }
 
@@ -379,9 +350,6 @@ EmulatorApp::~EmulatorApp() {
 std::unique_ptr<apu::AudioSystem> EmulatorApp::CreateAudioSystem(
     cpu::Processor* processor) {
   Factory<apu::AudioSystem, cpu::Processor*> factory;
-#if XE_PLATFORM_WIN32
-  factory.Add<apu::xaudio2::XAudio2AudioSystem>("xaudio2");
-#endif  // XE_PLATFORM_WIN32
 #if !XE_PLATFORM_ANDROID
   factory.Add<apu::sdl::SDLAudioSystem>("sdl");
 #endif  // !XE_PLATFORM_ANDROID
@@ -390,70 +358,6 @@ std::unique_ptr<apu::AudioSystem> EmulatorApp::CreateAudioSystem(
 }
 
 std::unique_ptr<gpu::GraphicsSystem> EmulatorApp::CreateGraphicsSystem() {
-  // While Vulkan is supported by a large variety of operating systems (Windows,
-  // GNU/Linux, Android, also via the MoltenVK translation layer on top of Metal
-  // on macOS and iOS), please don't remove platform-specific GPU backends from
-  // Xenia.
-  //
-  // Regardless of the operating system, having multiple options provides more
-  // stability to users. In case of driver issues, users may try switching
-  // between the available backends. For example, in June 2022, on Nvidia Ampere
-  // (RTX 30xx), Xenia had synchronization issues that resulted in flickering,
-  // most prominently in 4D5307E6, on Direct3D 12 - but the same issue was not
-  // reproducible in the Vulkan backend, however, it used ImageSampleExplicitLod
-  // with explicit gradients for cubemaps, which triggered a different driver
-  // bug on Nvidia (every 1 out of 2x2 pixels receiving junk).
-  //
-  // Specifically on Microsoft platforms, there are a few reasons why supporting
-  // Direct3D 12 is desirable rather than limiting Xenia to Vulkan only:
-  // - Wider hardware support for Direct3D 12 on x86 Windows desktops.
-  //   Direct3D 12 requires the minimum of Nvidia Fermi, or, with a pre-2021
-  //   driver version, Intel HD Graphics 4200. Vulkan, however, is supported
-  //   only starting with Nvidia Kepler and a much more recent Intel UHD
-  //   Graphics generation.
-  // - Wider hardware support on other kinds of Microsoft devices. The Xbox One
-  //   and the Xbox Series X|S only support Direct3D as the GPU API in their UWP
-  //   runtime, and only version 12 can be granted expanded resource access.
-  //   Qualcomm, as of June 2022, also doesn't provide a Vulkan implementation
-  //   for their Arm-based Windows devices, while Direct3D 12 is available.
-  // - As of June 2022, AMD also refuses to implement the
-  //   VK_EXT_fragment_shader_interlock Vulkan extension in their drivers, as
-  //   well as its OpenGL counterpart, which is heavily utilized for accurate
-  //   support of Xenos render target formats that don't have PC equivalents
-  //   (8_8_8_8_GAMMA, 2_10_10_10_FLOAT, 16_16 and 16_16_16_16 with -32 to 32
-  //   range, D24FS8) with correct blending. Direct3D 12, however, requires
-  //   support for similar functionality (rasterizer-ordered views) on the
-  //   feature level 12_1, and the AMD driver implements it on Direct3D, as well
-  //   as raster order groups in their Metal driver.
-  //
-  // Additionally, different host GPU APIs receive feature support at different
-  // paces. VK_EXT_fragment_shader_interlock first appeared in 2019, for
-  // instance, while Xenia had been taking advantage of rasterizer-ordered views
-  // on Direct3D 12 for over half a year at that point (they have existed in
-  // Direct3D 12 since the first version).
-  //
-  // MoltenVK on top Metal also has its flaws and limitations. Metal, for
-  // instance, as of June 2022, doesn't provide a switch for primitive restart,
-  // while Vulkan does - so MoltenVK is not completely transparent to Xenia,
-  // many of its issues that may be not very obvious (unlike when the Metal API
-  // is used directly) should be taken into account in Xenia. Also, as of June
-  // 2022, MoltenVK translates SPIR-V shaders into the C++-based Metal Shading
-  // Language rather than AIR directly, which likely massively increases
-  // pipeline object creation time - and Xenia translates shaders and creates
-  // pipelines when they're first actually used for a draw command by the game,
-  // thus it can't precompile anything that hasn't ever been encountered before
-  // there's already no time to waste.
-  //
-  // Very old hardware (Direct3D 10 level) is also not supported by most Vulkan
-  // drivers. However, in the future, Xenia may be ported to it using the
-  // Direct3D 11 API with the feature level 10_1 or 10_0. OpenGL, however, had
-  // been lagging behind Direct3D prior to versions 4.x, and didn't receive
-  // compute shaders until a 4.2 extension (while 4.2 already corresponds
-  // roughly to Direct3D 11 features) - and replacing Xenia compute shaders with
-  // transform feedback / stream output is not always trivial (in particular,
-  // will need to rely on GL_ARB_transform_feedback3 for skipping over memory
-  // locations that shouldn't be overwritten).
-  //
   // For maintainability, as much implementation code as possible should be
   // placed in `xe::gpu` and shared between the backends rather than duplicated
   // between them.
@@ -462,9 +366,6 @@ std::unique_ptr<gpu::GraphicsSystem> EmulatorApp::CreateGraphicsSystem() {
     return std::make_unique<gpu::null::NullGraphicsSystem>();
   }
   Factory<gpu::GraphicsSystem> factory;
-#if XE_PLATFORM_WIN32
-  factory.Add<gpu::d3d12::D3D12GraphicsSystem>("d3d12");
-#endif  // XE_PLATFORM_WIN32
   factory.Add<gpu::vulkan::VulkanGraphicsSystem>("vulkan");
 #if XE_PLATFORM_MAC
   factory.Add<gpu::metal::MetalGraphicsSystem>("metal");
@@ -480,11 +381,6 @@ std::unique_ptr<gpu::GraphicsSystem> EmulatorApp::CreateGraphicsSystem() {
         "feature.\n"
         "\n"
 #else
-#if XE_PLATFORM_WIN32
-        "For Direct3D 12, at least Windows 10 is required, and the GPU must be "
-        "compatible with Direct3D 12 feature level 11_0.\n"
-        "\n"
-#endif  // XE_PLATFORM_WIN32
         "For Vulkan, the Vulkan runtime must be installed, and the GPU must "
         "support at least Vulkan 1.0. The Vulkan runtime can be downloaded at "
         "https://vulkan.lunarg.com/sdk/home.\n"
@@ -527,6 +423,21 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
 }
 
 bool EmulatorApp::OnInitialize() {
+  // Discord's launcher on Linux passes its URL, which names no title.
+  if (xe::path_to_utf8(cvars::target).starts_with("discord-")) {
+    cvars::target.clear();
+  }
+  // Nobody could answer a dialog in a window that isn't shown or close it.
+  if (cvars::disable_ui && !xe::IsUnattended()) {
+    xe::FatalError("disable_ui needs unattended.");
+    return false;
+  }
+  // Unattended, there's no game list to pick a title from.
+  if (xe::IsUnattended() && cvars::target.empty()) {
+    XELOGE("Unattended runs need a target");
+    xe::ExitUnattended(EXIT_FAILURE, "no target");
+  }
+
   Profiler::Initialize();
   Profiler::ThreadEnter("Main");
 
@@ -545,7 +456,7 @@ bool EmulatorApp::OnInitialize() {
     }
   }
   storage_root = std::filesystem::absolute(storage_root);
-  XELOGI("Storage root: {}", storage_root);
+  XELOGI("Storage root: {}", xe::strip_pii(xe::path_to_utf8(storage_root)));
 
   config::SetupConfig(storage_root);
 
@@ -580,7 +491,7 @@ bool EmulatorApp::OnInitialize() {
     }
   }
   content_root = std::filesystem::absolute(content_root);
-  XELOGI("Content root: {}", content_root);
+  XELOGI("Content root: {}", xe::strip_pii(xe::path_to_utf8(content_root)));
 
   std::filesystem::path cache_root = cvars::cache_root;
   if (cache_root.empty()) {
@@ -595,11 +506,17 @@ bool EmulatorApp::OnInitialize() {
     }
   }
   cache_root = std::filesystem::absolute(cache_root);
-  XELOGI("Host cache root: {}", cache_root);
+  XELOGI("Host cache root: {}", xe::strip_pii(xe::path_to_utf8(cache_root)));
 
   // Create the emulator but don't initialize so we can setup the window.
   emulator_ =
       std::make_unique<Emulator>("", storage_root, content_root, cache_root);
+  downloader_ = std::make_unique<ui::HttpDownloader>();
+  emulator_->set_downloader(
+      [this](const std::string& url, std::vector<uint8_t>& out) {
+        std::lock_guard lock(downloader_mutex_);
+        return downloader_->DownloadToMemory(url, out);
+      });
 
 #if XE_PLATFORM_WIN32 && XE_ARCH_AMD64 == 1
   if (cvars::enable_rdrand_ntdll_patch) {
@@ -624,7 +541,18 @@ bool EmulatorApp::OnInitialize() {
 }
 
 void EmulatorApp::OnDestroy() {
+  // Title exits and crashes end an unattended run before this, any other quit
+  // is a failure to run it.
+  if (xe::IsUnattended()) {
+    xe::ExitUnattended(EXIT_FAILURE, "emulator quit");
+  }
+
   ShutdownEmulatorThreadFromUIThread();
+
+  // Quitting with a title running skips ResetTitle, which reports this.
+  if (emulator_ && emulator_->kernel_state()) {
+    emulator_->kernel_state()->guest_scheduler()->ReportStateOnStop();
+  }
 
   if (cvars::discord) {
     discord::DiscordPresence::Shutdown();
@@ -632,6 +560,9 @@ void EmulatorApp::OnDestroy() {
 
   // The profiler needs to shut down before the graphics context.
   Profiler::Shutdown();
+
+  // The exit below skips what tells other instances this one is going.
+  net::LeaveInternet(std::chrono::seconds(1));
 
   // TODO(DrChat): Remove this code and do a proper exit.
   XELOGI("Cheap-skate exit!");
@@ -644,6 +575,10 @@ void EmulatorApp::EmulatorThread() {
 
   xe::threading::set_name("Emulator");
   Profiler::ThreadEnter("Emulator");
+
+  if (emulator_window_->CheckForAppUpdateAtStartup()) {
+    return;
+  }
 
   // Setup is bare-essentials only (memory/cpu/kernel/vfs/input shell). The
   // factories are stored for SetupSubsystems, which runs at first title
@@ -659,43 +594,20 @@ void EmulatorApp::EmulatorThread() {
 
   emulator_->MountStandardDrives();
 
-  // Set a debug handler.
-  // This will respond to debugging requests so we can open the debug UI.
-  if (cvars::debug) {
-    if (cvars::gdbport > 0) {
-#if XE_PLATFORM_WIN32
-      emulator_->processor()->set_debug_listener_request_handler(
-          [this](xe::cpu::Processor* processor) {
-            if (debug_gdbstub_) {
-              return debug_gdbstub_.get();
-            }
-            debug_gdbstub_ = xe::debug::gdb::GDBStub::Create(emulator_.get(),
-                                                             cvars::gdbport);
-            return debug_gdbstub_.get();
-          });
-      emulator_->processor()->ShowDebugger();
-#endif
-    } else {
-      emulator_->processor()->set_debug_listener_request_handler(
-          [this](xe::cpu::Processor* processor) {
-            if (debug_window_) {
-              return debug_window_.get();
-            }
-            app_context().CallInUIThreadSynchronous([this]() {
-              debug_window_ = xe::debug::ui::DebugWindow::Create(
-                  emulator_.get(), app_context());
-              debug_window_->window()->AddListener(
-                  &debug_window_closed_listener_);
-            });
-            // If failed to enqueue the UI thread call, this will just be null.
-            return debug_window_.get();
-          });
-    }
+  if (cvars::discord && !xe::IsUnattended()) {
+    discord::DiscordPresence::Initialize(
+        [this](const kernel::xam::JoinTicket& ticket) {
+          app_context().CallInUIThread(
+              [this, ticket] { emulator_window_->JoinFromDiscord(ticket); });
+        });
+    emulator_->on_live_party.AddListener(
+        [](const kernel::xam::LiveParty* party) {
+          discord::DiscordPresence::SetParty(party);
+        });
   }
 
   emulator_->on_launch.AddListener([&](auto title_id, const auto& game_title) {
-    if (cvars::discord) {
-      discord::DiscordPresence::Initialize();
+    if (cvars::discord && !xe::IsUnattended()) {
       discord::DiscordPresence::PlayingTitle(
           game_title.empty() ? "Unknown Title" : std::string(game_title));
     }
@@ -736,7 +648,7 @@ void EmulatorApp::EmulatorThread() {
 
   emulator_->on_before_shutdown.AddListener([this]() {
     // Tear down presenter painting while the graphics system is still alive,
-    // so the D3D12 immediate drawer can release its resources cleanly.
+    // so the immediate drawer can release its resources cleanly.
     app_context().CallInUIThreadSynchronous([this]() {
       emulator_window_->ShutdownGraphicsSystemPresenterPainting();
     });
@@ -794,6 +706,7 @@ void EmulatorApp::EmulatorThread() {
     // (must be set before LaunchPath so the game sees it immediately)
     if (xam) {
       xam->loader_data().host_path = xe::path_to_utf8(abs_path);
+      xam->loader_data().package_path = cvars::launch_package;
     }
 
     // Apply per-game cvar overrides before bringing up subsystems so the
@@ -808,8 +721,11 @@ void EmulatorApp::EmulatorThread() {
     app_context().CallInUIThreadSynchronous(
         [this]() { emulator_window_->SetupGraphicsSystemPresenterPainting(); });
 
+    if (cvars::boot_animation) {
+      emulator_->RequestBootAnimation();
+    }
     // TODO(has207): Add archive format check like in RunTitle?
-    result = emulator_->LaunchPath(abs_path);
+    result = emulator_->LaunchPath(abs_path, cvars::launch_package);
     if (const std::string file = emulator_->TakeMissingXeFuFile();
         !file.empty()) {
       app_context().CallInUIThreadSynchronous(
@@ -826,8 +742,11 @@ void EmulatorApp::EmulatorThread() {
 
   // Now, we're going to use this thread to drive events related to emulation.
   while (!emulator_thread_quit_requested_.load(std::memory_order_relaxed)) {
-    xe::threading::Wait(emulator_thread_event_.get(), false);
+    xe::threading::Wait(emulator_thread_event_.get());
     emulator_->WaitUntilExit();
+    if (xe::IsUnattended()) {
+      xe::ExitUnattended(EXIT_SUCCESS, "title exited");
+    }
   }
 }
 

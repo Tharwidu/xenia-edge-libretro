@@ -75,7 +75,8 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
     }
 
     // Public constructor for creating render targets
-    MetalRenderTarget(RenderTargetKey key) : RenderTarget(key) {}
+    MetalRenderTarget(RenderTargetKey key, uint32_t height)
+        : RenderTarget(key, height) {}
 
    private:
     MTL::Texture* texture_ = nullptr;
@@ -96,9 +97,6 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
 
   bool Initialize();
   void Shutdown(bool from_destructor = false);
-
-  // RenderTargetCache implementation
-  Path GetPath() const override;
 
   // Fixed-point render targets (k_16_16 / k_16_16_16_16) are backed by *_SNORM
   // formats in the host render targets path, which are -1...1 rather than the
@@ -130,7 +128,9 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
 
   bool Update(bool is_rasterization_done,
               reg::RB_DEPTHCONTROL normalized_depth_control,
-              uint32_t normalized_color_mask, const Shader& vertex_shader,
+              uint32_t normalized_color_mask,
+              uint32_t color_targets_written_on_every_path,
+              const Shader& vertex_shader,
               int32_t window_offset_tiles) override;
 
   // Metal-specific methods
@@ -166,9 +166,8 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       uint32_t pitch, xenos::MsaaSamples samples, uint32_t base,
       xenos::ColorRenderTargetFormat format) const;
 
-  // Restore EDRAM contents from snapshot (for trace playback), matching
-  // D3D12RenderTargetCache::RestoreEdramSnapshot.
-  void RestoreEdramSnapshot(const void* snapshot);
+  // Restore EDRAM contents from snapshot (for trace playback).
+  void RestoreEdramSnapshot(const void* snapshot, size_t size_bytes);
 
   MTL::Buffer* GetEdramBuffer() const { return edram_buffer_; }
 
@@ -229,10 +228,19 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   uint32_t GetMaxRenderTargetWidth() const override;
   uint32_t GetMaxRenderTargetHeight() const override;
 
-  RenderTarget* CreateRenderTarget(RenderTargetKey key) override;
+  RenderTarget* CreateRenderTarget(RenderTargetKey key,
+                                   uint32_t height) override;
+  RenderTarget* GrowRenderTarget(
+      RenderTarget* source, uint32_t height,
+      const std::vector<Transfer>& transfers) override;
+  bool CanReuseRenderTarget(const RenderTarget& render_target) const override;
+  void RenderTargetReused(RenderTarget& render_target,
+                          RenderTargetKey old_key) override;
 
   bool IsHostDepthEncodingDifferent(
       xenos::DepthRenderTargetFormat format) const override;
+  // The pixel shaders don't convert the depth to float24.
+  bool IsDepthFloat24ConversionSupported() const override { return false; }
 
  private:
   void RecordRenderTargetViewCreated();
@@ -263,8 +271,7 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   MTL::Library* edram_load_library_msaa_ = nullptr;
 
   // EDRAM dump compute shaders for host render target -> EDRAM copies, built
-  // on demand from the shared SPIR-V emitter by way of DXIL and the Metal
-  // Shader Converter.
+  // on demand from the shared SPIR-V emitter through spirv2air.
   std::unordered_map<EdramDumpShaderKey, MTL::ComputePipelineState*,
                      EdramDumpShaderKey::Hasher>
       dump_pipelines_;
@@ -296,7 +303,7 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   // Host depth store compute shaders (1x/2x/4x MSAA).
   MTL::ComputePipelineState* host_depth_store_pipelines_[3] = {};
 
-  // Transfer shaders (host RT ownership transfers) - modeled after D3D12.
+  // Transfer shaders (host RT ownership transfers).
 
   using TransferColorAttachmentFormats =
       std::array<MTL::PixelFormat, xenos::kMaxColorRenderTargets>;
@@ -407,9 +414,8 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   std::unordered_map<TransferPipelineKey, MTL::RenderPipelineState*,
                      TransferPipelineKey::Hasher>
       transfer_pipelines_;
-  // The fragment half comes from the shared SPIR-V emitter, through either
-  // spirv_to_dxil and the Metal Shader Converter or SPIRV-Cross. A key that
-  // failed is kept as null so it is not retried on every transfer.
+  // The fragment half comes from the shared SPIR-V emitter through spirv2air.
+  // A key that failed is kept as null so it is not retried on every transfer.
   std::unordered_map<EdramTransferShaderKey, MTL::Function*,
                      EdramTransferShaderKey::Hasher>
       transfer_fragment_functions_;
@@ -511,8 +517,7 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   bool InitializeEdramComputeShaders();
   void ShutdownEdramComputeShaders();
 
-  // Transfer pipeline setup (host RT ownership transfers) - Metal analogue of
-  // D3D12RenderTargetCache::GetOrCreateTransferPipelines.
+  // Transfer pipeline setup (host RT ownership transfers).
   // A null color_attachment_formats builds for a pass whose only color
   // attachment is the destination, at color_attachment_index; an invalid
   // depth/stencil format on a depth destination means the destination's own.
@@ -570,7 +575,7 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
 
   // Ownership transfer support - copies data between render targets when
   // EDRAM regions are aliased between different RT configurations.
-  // This mirrors D3D12/Vulkan's PerformTransfersAndResolveClears.
+  // This mirrors Vulkan's PerformTransfersAndResolveClears.
   // With active_render_encoder the transfers are encoded as draws into that
   // encoder's pass rather than into standalone passes of their own, which rules
   // out resolve clears, host depth stores and the blit fast path.

@@ -57,7 +57,7 @@ class MetalTextureCache : public TextureCache {
       xenos::TextureFormat format,
       xenos::Endian endian = xenos::Endian::k8in32);
 
-  // Null texture accessors for invalid bindings (following D3D12/Vulkan
+  // Null texture accessors for invalid bindings (following the Vulkan
   // pattern)
   MTL::Texture* GetNullTexture2D() const { return null_texture_2d_; }
   MTL::Texture* GetNullTexture3D() const { return null_texture_3d_; }
@@ -131,8 +131,6 @@ class MetalTextureCache : public TextureCache {
  private:
   // GPU-based texture loading entry point. Returns true on success.
   bool TryGpuLoadTexture(Texture& texture, bool load_base, bool load_mips);
-  MTL::StorageMode GetCacheTextureStorageMode() const;
-  bool ShouldUploadViaBlit() const;
   void BeginUploadCommandBufferBatch();
   // Creates the batch command buffer on the first upload that wants it, so a
   // request that uploads nothing costs none.
@@ -165,22 +163,17 @@ class MetalTextureCache : public TextureCache {
   class MetalTexture : public Texture {
    public:
     MetalTexture(MetalTextureCache& texture_cache, const TextureKey& key,
-                 MTL::Texture* metal_texture, bool track_usage = true);
+                 MTL::Texture* metal_texture);
     ~MetalTexture() override;
 
     MTL::Texture* metal_texture() const { return metal_texture_; }
     MTL::Texture* GetOrCreateView(uint32_t host_swizzle,
                                   xenos::FetchOpDimension dimension,
                                   bool is_signed);
-    MTL::Texture* GetOrCreate3DAs2DView(uint32_t host_swizzle,
-                                        xenos::FetchOpDimension dimension,
-                                        bool is_signed);
-    void Invalidate3DAs2DView() { texture_3d_as_2d_.reset(); }
 
    private:
     MetalTextureCache& texture_cache_;
     MTL::Texture* metal_texture_;
-    std::unique_ptr<MetalTexture> texture_3d_as_2d_;
     std::unordered_map<uint64_t, MTL::Texture*> swizzled_view_cache_;
   };
 

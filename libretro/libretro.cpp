@@ -23,7 +23,7 @@
 #include "libretro.h"
 #include "libretro_vulkan.h"
 #ifdef _WIN32
-#include "libretro_d3d12.h"
+#include "xenia/base/platform_win.h"  // before timeapi.h, which needs it
 #include <timeapi.h>  // timeBeginPeriod/timeEndPeriod (link: winmm)
 #endif
 #include "libretro_core_options.h"
@@ -65,8 +65,6 @@ DECLARE_bool(widescreen);
 DECLARE_int32(video_standard);
 DECLARE_uint32(kernel_display_gamma_type);
 DECLARE_bool(use_dedicated_xma_thread);
-DECLARE_bool(enable_xmp);
-DECLARE_int32(xmp_default_volume);
 DECLARE_bool(apply_patches);
 DECLARE_bool(patch_all_in_file);
 
@@ -95,17 +93,12 @@ DECLARE_bool(vibration);
 DECLARE_uint32(volume);
 DECLARE_uint32(apu_max_queued_frames);
 DECLARE_int32(avpack);
-DECLARE_bool(allow_incompatible_title_update);
 DECLARE_bool(vulkan_sparse_shared_memory);
 DECLARE_bool(tiled_shared_memory);
-#ifdef _WIN32
-// Defined in d3d12_command_processor.cc, and xenia-gpu-d3d12-headless is built
-// only `if os.istarget("windows")` - declaring it unconditionally compiles
-// everywhere and then fails to link on Linux.
-DECLARE_bool(d3d12_bindless);
-#endif
 DECLARE_int32(user_country);
 DECLARE_bool(protect_zero);
+DECLARE_string(network_transport);
+DECLARE_bool(network_live_local_only);
 DECLARE_bool(clear_memory_page_state);
 // Declared for the effective-settings report only - these are not exposed as
 // core options, so a config file is the only way to set them and the log is
@@ -115,21 +108,14 @@ DECLARE_bool(elide_e0_check);
 DECLARE_bool(inline_loadclock);
 DECLARE_uint32(align_all_basic_blocks);
 DECLARE_bool(enable_rmw_context_merging);
-DECLARE_bool(ignore_thread_priorities);
 DECLARE_bool(disable_context_promotion);
-#ifdef _WIN32
-#include "xenia/gpu/d3d12/d3d12_graphics_system.h"
-#include "xenia/ui/d3d12/d3d12_provider.h"
-#endif
 #include "xenia/gpu/vulkan/vulkan_graphics_system.h"
 #include "xenia/ui/presenter.h"
 #include "libretro_vk_presenter.h"
-#ifdef _WIN32
-#include "libretro_d3d12_presenter.h"
-#endif
 #include "xenia/vfs/virtual_file_system.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xam/xam_state.h"
 
 // Single-header MPEG-1 decoder for the optional boot splash video.
 #define PL_MPEG_IMPLEMENTATION
@@ -154,8 +140,6 @@ DEFINE_path(content_root, "", "Root path for guest content storage.",
             "Storage");
 DEFINE_path(cache_root, "", "Root path for cache files.", "Storage");
 
-DECLARE_bool(mount_scratch);
-DECLARE_bool(mount_cache);
 
 // win32_high_resolution_timer / win32_mmcss are now defined upstream in
 // base/main_win.cc, which the libretro build links.
@@ -333,35 +317,9 @@ static VulkanFrameResources vk_frames[VK_MAX_SYNC] = {};
 static struct retro_vulkan_image vk_current_image = {};
 static bool vulkan_hw_render_active = false;
 
-#ifdef _WIN32
-/* ================================================================== */
-/*  D3D12 HW render state                                              */
-/* ================================================================== */
-struct D3D12FrameResources {
-    ID3D12Resource *texture;
-    ID3D12Resource *upload_buffer;
-    void *upload_mapped;
-    ID3D12CommandAllocator *cmd_alloc;
-    ID3D12GraphicsCommandList *cmd_list;
-    ID3D12Fence *fence;
-    HANDLE fence_event;
-    UINT64 fence_value;
-    uint32_t width;
-    uint32_t height;
-};
-
-static const struct retro_hw_render_interface_d3d12 *d3d12_hw = nullptr;
-static constexpr int D3D12_NUM_FRAMES = 2;
-static D3D12FrameResources d3d12_frames[D3D12_NUM_FRAMES] = {};
-static int d3d12_frame_idx = 0;
-static bool d3d12_hw_render_active = false;
-#else
-static bool d3d12_hw_render_active = false;
-#endif
-
 // Reported as library_version and logged at load, so a log says which build
 // produced it.
-static const char kCoreVersion[] = "0.4.3";
+static const char kCoreVersion[] = "0.5.0";
 
 /* ================================================================== */
 /*  Logging                                                            */
@@ -540,134 +498,6 @@ static void vulkan_context_destroy(void) {
     memset(&vk_current_image, 0, sizeof(vk_current_image));
 }
 
-#ifdef _WIN32
-/* ================================================================== */
-/*  D3D12 HW render helpers                                            */
-/* ================================================================== */
-static void d3d12_destroy_frame(D3D12FrameResources &f) {
-    if (f.upload_mapped && f.upload_buffer) {
-        f.upload_buffer->Unmap(0, nullptr);
-        f.upload_mapped = nullptr;
-    }
-    if (f.cmd_list)   { f.cmd_list->Release();   f.cmd_list = nullptr; }
-    if (f.cmd_alloc)  { f.cmd_alloc->Release();  f.cmd_alloc = nullptr; }
-    if (f.fence)      { f.fence->Release();      f.fence = nullptr; }
-    if (f.fence_event){ CloseHandle(f.fence_event); f.fence_event = nullptr; }
-    if (f.upload_buffer) { f.upload_buffer->Release(); f.upload_buffer = nullptr; }
-    if (f.texture)    { f.texture->Release();    f.texture = nullptr; }
-    f.fence_value = 0;
-    f.width = f.height = 0;
-}
-
-static bool d3d12_create_frame(D3D12FrameResources &f,
-                                ID3D12Device *device,
-                                uint32_t w, uint32_t h) {
-    HRESULT hr;
-
-    // Command allocator + list
-    hr = device->CreateCommandAllocator(
-        D3D12_COMMAND_LIST_TYPE_DIRECT,
-        IID_PPV_ARGS(&f.cmd_alloc));
-    if (FAILED(hr)) return false;
-
-    hr = device->CreateCommandList(
-        0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-        f.cmd_alloc, nullptr,
-        IID_PPV_ARGS(&f.cmd_list));
-    if (FAILED(hr)) return false;
-    f.cmd_list->Close();
-
-    // Fence
-    hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f.fence));
-    if (FAILED(hr)) return false;
-    f.fence_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-    f.fence_value = 0;
-
-    // Texture: DEFAULT heap, COPY_DEST ??? COPY_SOURCE
-    D3D12_RESOURCE_DESC tex_desc = {};
-    tex_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    tex_desc.Width = w;
-    tex_desc.Height = h;
-    tex_desc.DepthOrArraySize = 1;
-    tex_desc.MipLevels = 1;
-    tex_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    tex_desc.SampleDesc.Count = 1;
-    tex_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    tex_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-    D3D12_HEAP_PROPERTIES default_heap = {};
-    default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    hr = device->CreateCommittedResource(
-        &default_heap, D3D12_HEAP_FLAG_NONE,
-        &tex_desc, D3D12_RESOURCE_STATE_COPY_DEST,
-        nullptr, IID_PPV_ARGS(&f.texture));
-    if (FAILED(hr)) return false;
-
-    // Upload buffer (row-pitch aligned)
-    UINT64 upload_size = 0;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = {};
-    device->GetCopyableFootprints(&tex_desc, 0, 1, 0, &layout, nullptr, nullptr, &upload_size);
-
-    D3D12_RESOURCE_DESC buf_desc = {};
-    buf_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    buf_desc.Width = upload_size;
-    buf_desc.Height = 1;
-    buf_desc.DepthOrArraySize = 1;
-    buf_desc.MipLevels = 1;
-    buf_desc.SampleDesc.Count = 1;
-    buf_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-    D3D12_HEAP_PROPERTIES upload_heap = {};
-    upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    hr = device->CreateCommittedResource(
-        &upload_heap, D3D12_HEAP_FLAG_NONE,
-        &buf_desc, D3D12_RESOURCE_STATE_GENERIC_READ,
-        nullptr, IID_PPV_ARGS(&f.upload_buffer));
-    if (FAILED(hr)) return false;
-
-    // Persistently map
-    D3D12_RANGE read_range = {0, 0};
-    hr = f.upload_buffer->Map(0, &read_range, &f.upload_mapped);
-    if (FAILED(hr)) return false;
-
-    f.width = w;
-    f.height = h;
-    return true;
-}
-
-static void d3d12_context_reset(void) {
-    const struct retro_hw_render_interface *iface = nullptr;
-    if (!core_state.environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, &iface) ||
-        !iface ||
-        iface->interface_type != RETRO_HW_RENDER_INTERFACE_D3D12 ||
-        iface->interface_version < RETRO_HW_RENDER_INTERFACE_D3D12_VERSION) {
-        xenia_log(RETRO_LOG_ERROR,
-                  "Failed to get D3D12 HW render interface (type=%d ver=%u)\n",
-                  iface ? iface->interface_type : -1,
-                  iface ? iface->interface_version : 0);
-        d3d12_hw_render_active = false;
-        return;
-    }
-    d3d12_hw = (const struct retro_hw_render_interface_d3d12 *)iface;
-    d3d12_hw_render_active = true;
-    xenia_log(RETRO_LOG_INFO,
-              "D3D12 HW render interface acquired (ver %u, device %p)\n",
-              d3d12_hw->interface_version, (void *)d3d12_hw->device);
-}
-
-static void d3d12_destroy_all_frames(void) {
-    for (int i = 0; i < D3D12_NUM_FRAMES; i++)
-        d3d12_destroy_frame(d3d12_frames[i]);
-    d3d12_frame_idx = 0;
-}
-
-static void d3d12_context_destroy(void) {
-    d3d12_destroy_all_frames();
-    d3d12_hw = nullptr;
-    d3d12_hw_render_active = false;
-}
-#endif /* _WIN32 */
-
 /* ================================================================== */
 /*  Core options helper (operates on xenia_core_state)                 */
 /* ================================================================== */
@@ -700,21 +530,10 @@ static bool opt_is_auto(const char *v) {
 
 #ifdef _WIN32
 // Win32 API surface for the environment report below (GetModuleHandleA,
-// GetProcAddress, WideCharToMultiByte). It arrives transitively via dxgi.h
-// today, but through xenia's wrapper rather than raw windows.h so the
-// project's NOMINMAX / lean-and-mean defines apply.
+// GetProcAddress, WideCharToMultiByte), through xenia's wrapper rather than
+// raw windows.h so the project's NOMINMAX / lean-and-mean defines apply.
 #include "xenia/base/platform_win.h"
-
-// The D3D12 backend needs the Agility runtime (D3D12Core.dll) shipped in a
-// D3D12/ folder next to the frontend executable. Detect it so we can prefer
-// D3D12 (faster on demanding titles) when it's present and fall back to the
-// self-contained Vulkan backend when it isn't, instead of failing to init.
-static bool d3d12_runtime_available() {
-    std::error_code ec;
-    auto core_dll = xe::filesystem::GetExecutablePath().parent_path() /
-                    "D3D12" / "D3D12Core.dll";
-    return std::filesystem::exists(core_dll, ec);
-}
+#include <dxgi.h>
 
 // True when this process is running under Wine/Proton rather than real Windows.
 // wine_get_version is exported by Wine's ntdll and by nothing else, so its
@@ -742,18 +561,11 @@ static bool running_under_wine(const char** version_out = nullptr) {
     return is_wine;
 }
 
-// Report the graphics environment once, before a backend is chosen.
-//
-// When D3D12 failed under Proton the core logged a single line naming the
-// backend and nothing else - not the adapter, not whether we were even running
-// under Wine - so the failure was undiagnosable and the only way forward was to
-// route around it onto Vulkan. Everything here is read-only: adapter properties
-// come from DXGI without creating a device, and Wine is detected by looking for
-// an export that only exists there.
+// Report the graphics environment once, before the emulator starts, so a
+// failure can be diagnosed from the log. Everything here is read-only: adapter
+// properties come from DXGI without creating a device, and Wine is detected by
+// looking for an export that only exists there.
 static void log_graphics_environment(void) {
-    // Under Proton, D3D12 is vkd3d-proton rather than Microsoft's
-    // implementation, which is exactly the case where xenia's D3D12 backend
-    // has been failing.
     const char* wine_version = nullptr;
     if (running_under_wine(&wine_version)) {
         xenia_log(RETRO_LOG_INFO, "Host: Wine/Proton %s\n",
@@ -784,122 +596,8 @@ static void log_graphics_environment(void) {
         adapter->Release();
     }
     factory->Release();
-
-    xenia_log(RETRO_LOG_INFO, "D3D12 Agility runtime present: %s\n",
-              d3d12_runtime_available() ? "yes" : "no");
 }
 
-// True if the primary GPU is AMD. Xenia's D3D12 backend currently fails on
-// AMD (the same breakage standalone xenia has), so AMD users default to the
-// Vulkan backend instead; they can force d3d12 via the core option if it is
-// ever fixed. Uses DXGI directly (already linked) so no device is created.
-static bool primary_gpu_is_amd() {
-    IDXGIFactory1* factory = nullptr;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-        return false;
-    }
-    bool is_amd = false;
-    IDXGIAdapter1* adapter = nullptr;
-    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; i++) {
-        DXGI_ADAPTER_DESC1 desc;
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
-            !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-            is_amd = (desc.VendorId == 0x1002);  // AMD/ATI PCI vendor ID
-            adapter->Release();
-            break;  // first hardware adapter is the primary
-        }
-        adapter->Release();
-    }
-    factory->Release();
-    return is_amd;
-}
-
-// Why the automatic backend choice must steer away from D3D12 on this host, or
-// nullptr when it needn't. This is for defects that cannot be detected by
-// probing the D3D12 runtime itself - anything that CAN be probed belongs in the
-// backend probe further down, which is causal rather than correlational and so
-// stops being wrong the moment the host is fixed. An explicit
-// xenia_gpu_backend=d3d12 still overrides this: it is a default, not a ban.
-//
-// The core ships into four deployment contexts, and the backend default has to
-// be right in all of them:
-//
-//   1. Linux, native build, upstream frontend  - no D3D12 code is compiled at
-//      all (everything here is under _WIN32), so Vulkan is the only option.
-//      Decided at compile time; nothing below runs.
-//   2. Windows, native build, upstream frontend - D3D12.
-//   3. Windows, native, under RetroArch 1.7.5   - D3D12.
-//   4. Linux, under Wine/Proton, under RA 1.7.5 - must be Vulkan.
-//
-// Cases 3 and 4 are the awkward pair: they are the *same Windows DLL* on the
-// *same frontend*, so nothing at compile time or in the frontend handshake can
-// separate them. A host-side check is the only thing that can, which is why one
-// exists below despite describing the environment rather than the defect.
-//
-// A capability probe would be preferable and is not possible here. The Wine
-// blocker is not a missing feature that init can test - measured 2026-07-29,
-// supply a real dxilconv.dll and the probe reports "available", D3D12
-// initialises fully (SM 6.6, ROV, binding tier 3, tiled tier 4, swap chain with
-// tearing), and the title still never renders. vkd3d-proton's dxil-spirv cannot
-// digest the DXIL dxilconv produces from xenia's hand-built DXBC transfer pixel
-// shaders: Proton 10.0 aborts on assert "arg != 0" (dxil-spirv/ir.hpp:113);
-// Proton Experimental 11.0 has that assert fixed and instead deadlocks at the
-// same shader with every thread at 0% CPU. A deadlock seconds into real draws
-// cannot be probed at init, and cannot be probed safely at all.
-//
-// This is cheap to get wrong in the Vulkan direction and expensive to get wrong
-// in the D3D12 direction: defaulting case 4 to D3D12 hangs the emulator, while
-// defaulting it to Vulkan costs image quality but still runs.
-//
-// CORRECTED 2026-08-02, after the first native-Windows measurements this
-// project has ever had. Two earlier claims here were wrong:
-//
-//   "D3D12 is ~2x Vulkan on demanding titles" - FALSE. Measured on Halo Reach,
-//   RTX 3060, native Windows, both backends warm: Vulkan 30.0 fps mean with 0%
-//   of samples dipping, D3D12 29.5 with 4%. Fable II, Viva Pinata and Zuma
-//   agree - every title sits at its own native rate on both backends. There is
-//   no performance argument for D3D12 at all.
-//
-//   "Defaulting case 4 to Vulkan costs approximately nothing" - FALSE, and it
-//   was measured with the wrong instrument. Frame rate was never the axis.
-//   D3D12 renders geometry and effects that Vulkan consistently DROPS, across
-//   every title tested and on upstream standalone xenia with this core removed
-//   entirely. The two backends run different render-target emulation paths
-//   (Vulkan fbo/fsi, D3D12 rtv/rov) and the Vulkan one loses render-to-texture
-//   work. It fails silently: nothing is logged, the frame rate is unaffected,
-//   the picture is just missing pieces.
-//
-// So the preference for D3D12 on Windows stands, but for correctness rather
-// than speed - which is the stronger reason. And case 4 is a real quality
-// penalty for Wine/Proton users, not the free choice this comment used to
-// claim. That does not reopen the D3D12-under-Proton track: the blocker is
-// still downstream in vkd3d-proton and still not ours to fix. It does mean the
-// cost of that closure is higher than recorded, and it belongs in the docs.
-//
-// UPDATE 2026-09-25: upstream xenia-edge now generates the transfer and EDRAM
-// shaders from SPIR-V and no longer uses dxilconv or DXBC at all, so the exact
-// shaders that broke vkd3d-proton are gone. Until D3D12 is re-tested under
-// Proton the default stays Vulkan; if it renders, this gate can go.
-//
-// Not permanent, and not a ban: the bug is upstream in vkd3d-proton and already
-// partly fixed between Proton 10 and 11. xenia_gpu_backend=d3d12 still forces
-// it, which is how this gets re-tested as vkd3d improves. When it is fixed,
-// the right replacement is a vkd3d-proton version check rather than a host
-// check, so the default self-unlocks.
-static const char* d3d12_auto_unusable_reason() {
-    if (primary_gpu_is_amd()) {
-        return "xenia's D3D12 backend is broken on AMD (standalone xenia has "
-               "the same breakage)";
-    }
-    // Context 4. Keyed on the host because cases 3 and 4 are indistinguishable
-    // any other way, not because Wine is unsupported.
-    if (running_under_wine()) {
-        return "D3D12 under Wine/Proton is not yet validated (the old DXBC "
-               "transfer shaders hung vkd3d-proton); Vulkan runs at full "
-               "speed on Linux";
-    }
-    return nullptr;
-}
 #endif
 
 static void apply_core_options(void) {
@@ -909,13 +607,9 @@ static void apply_core_options(void) {
     // Graphics
     // =================================================================
 
-    // Render target path. "auto" leaves the cvar alone so the base config and
-    // any per-title config decide - see opt_is_auto().
-    if ((v = opt_get(XENIA_OPT_RENDER_TARGET_PATH)) && !opt_is_auto(v)) {
-        cvars::render_target_path = v;
-    }
-
-    // Draw resolution scale (uniform X+Y, restart required)
+    // Draw resolution scale (uniform X+Y, restart required). "auto" leaves the
+    // cvar alone so the base config and any per-title config decide - see
+    // opt_is_auto().
     if ((v = opt_get(XENIA_OPT_DRAW_RESOLUTION_SCALE)) && !opt_is_auto(v)) {
         int scale = atoi(v);
         if (scale >= 1 && scale <= 8) {
@@ -1073,16 +767,6 @@ static void apply_core_options(void) {
         cvars::use_dedicated_xma_thread = (strcmp(v, "enabled") == 0);
     }
 
-    // Enable XMP (music player)
-    if ((v = opt_get(XENIA_OPT_ENABLE_XMP)) && !opt_is_auto(v)) {
-        cvars::enable_xmp = (strcmp(v, "enabled") == 0);
-    }
-
-    // XMP default volume
-    if ((v = opt_get(XENIA_OPT_XMP_DEFAULT_VOLUME)) && !opt_is_auto(v)) {
-        cvars::xmp_default_volume = atoi(v);
-    }
-
     // =================================================================
     // Emulation
     // =================================================================
@@ -1125,6 +809,21 @@ static void apply_core_options(void) {
         const bool whole_file = (strcmp(v, "whole_file") == 0);
         cvars::apply_patches = whole_file || (strcmp(v, "enabled") == 0);
         cvars::patch_all_in_file = whole_file;
+    }
+
+    // Online play. Upstream's default puts Live sessions on the internet: they
+    // are listed on public relays, other players see this machine's address,
+    // and the router is asked to forward ports. Its app explains that at
+    // startup; the core has nowhere to, so it stays local until asked.
+    if ((v = opt_get(XENIA_OPT_ONLINE_PLAY)) && !opt_is_auto(v)) {
+        if (strcmp(v, "off") == 0) {
+            cvars::network_transport = "off";
+        } else {
+            if (cvars::network_transport == "off") {
+                cvars::network_transport = "tunnel";
+            }
+            cvars::network_live_local_only = strcmp(v, "internet") != 0;
+        }
     }
 
     // License mask (0=None, 1=Full, -1=All)
@@ -1181,21 +880,6 @@ static void apply_core_options(void) {
         cvars::disable_context_promotion = (strcmp(v, "enabled") == 0);
     }
 
-    // Mount cache partition
-    if ((v = opt_get(XENIA_OPT_MOUNT_CACHE)) && !opt_is_auto(v)) {
-        cvars::mount_cache = (strcmp(v, "enabled") == 0);
-    }
-
-    // Mount scratch partition
-    if ((v = opt_get(XENIA_OPT_MOUNT_SCRATCH)) && !opt_is_auto(v)) {
-        cvars::mount_scratch = (strcmp(v, "enabled") == 0);
-    }
-
-    // Allow a title update whose signature does not match the game
-    if ((v = opt_get(XENIA_OPT_INCOMPATIBLE_TU)) && !opt_is_auto(v)) {
-        cvars::allow_incompatible_title_update = (strcmp(v, "enabled") == 0);
-    }
-
 
     // =================================================================
     // Backend tuning
@@ -1213,12 +897,6 @@ static void apply_core_options(void) {
     if ((v = opt_get(XENIA_OPT_TILED_SHARED_MEMORY)) && !opt_is_auto(v)) {
         cvars::tiled_shared_memory = (strcmp(v, "enabled") == 0);
     }
-
-#ifdef _WIN32
-    if ((v = opt_get(XENIA_OPT_D3D12_BINDLESS)) && !opt_is_auto(v)) {
-        cvars::d3d12_bindless = (strcmp(v, "enabled") == 0);
-    }
-#endif
 
     // =================================================================
     // Debug
@@ -1248,18 +926,41 @@ static void update_audio(void) {
     const bool deliver =
         core_state.audio_enabled && core_state.audio_batch_cb != nullptr;
 
-    // Drain audio, capped at 2?? real-time (3200 samples max for 48kHz@60fps).
-    constexpr size_t kChunkSamples = 1600;
-    constexpr size_t kMaxDrain     = 3200;  // 2?? real-time
-    size_t total = 0;
+    // One video frame's worth per call; the rest stays in the ring as the
+    // lead the audio worker keeps there. Emptying the ring instead makes the
+    // worker refill its whole lead (32 ms) at once, every call then hands over
+    // 32 ms, and a frontend that syncs to audio settles at 30 calls a second.
+    //
+    // A frontend that calls less often than the declared rate gets up to two
+    // frames' worth, so its sound does not run dry. Time spent blocked in the
+    // audio callback does not count towards that: it is the frontend pacing
+    // us, and counting it would lock in the slow rate described above.
+    using clock = std::chrono::steady_clock;
+    static clock::time_point last_call;
+    static clock::duration blocked{};
+    const size_t frame_samples = (48000 / (core_state.pal_mode ? 50 : 60)) * 2;
+    const auto now = clock::now();
+    const double own_seconds =
+        std::chrono::duration<double>(now - last_call - blocked).count();
+    last_call = now;
+    blocked = {};
+    const size_t elapsed_samples =
+        own_seconds > 0.0 && own_seconds < 1.0
+            ? static_cast<size_t>(own_seconds * 48000.0) * 2
+            : 0;
+    const size_t quota =
+        std::clamp(elapsed_samples, frame_samples, frame_samples * 2);
 
-    while (total < kMaxDrain) {
-        size_t want = kMaxDrain - total;
-        if (want > kChunkSamples) want = kChunkSamples;
+    constexpr size_t kChunkSamples = 1600;
+    size_t total = 0;
+    while (total < quota) {
+        const size_t want = std::min(quota - total, kChunkSamples);
         size_t got = audio_mixer->Pop(core_state.audio_buffer, want);
         if (got == 0) break;
         if (deliver) {
+            const auto before = clock::now();
             core_state.audio_batch_cb(core_state.audio_buffer, got / 2);
+            blocked += clock::now() - before;
         }
         total += got;
     }
@@ -1684,16 +1385,8 @@ static void update_video(void) {
     bool got = false;
     bool is_bgra = false;
     if (lr_graphics && lr_graphics->presenter()) {
-        if (strcmp(core_state.graphics_backend, "vulkan") == 0) {
-            got = libretro_vk_capture_gpu_blit(lr_graphics->presenter(),
-                                               blit_data, w, h, is_bgra);
-        }
-#ifdef _WIN32
-        else {
-            got = libretro_d3d12_capture_gpu_blit(lr_graphics->presenter(),
-                                                  blit_data, w, h, is_bgra);
-        }
-#endif
+        got = libretro_vk_capture_gpu_blit(lr_graphics->presenter(), blit_data,
+                                           w, h, is_bgra);
     }
 
     if (got && blit_data && w > 0 && h > 0) {
@@ -1857,131 +1550,6 @@ static void update_video_vulkan(void) {
     core_state.video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
 }
 
-#ifdef _WIN32
-static void update_video_d3d12(void) {
-    if (!d3d12_hw_render_active || !d3d12_hw) {
-        update_video();
-        return;
-    }
-
-    // Step 1: Capture with persistent resources (no per-frame alloc)
-    const void* blit_data = nullptr;
-    uint32_t w = 0, h = 0;
-    bool is_bgra = false;
-    if (!lr_graphics || !lr_graphics->presenter() ||
-        !libretro_d3d12_capture_gpu_blit(lr_graphics->presenter(),
-                                          blit_data, w, h, is_bgra) ||
-        !blit_data || w == 0 || h == 0) {
-        core_state.video_cb(RETRO_HW_FRAME_BUFFER_VALID, 0, 0, 0);
-        return;
-    }
-    report_geometry(w, h);
-
-    // Step 2: Upload to frontend D3D12 texture
-    ID3D12Device *device = d3d12_hw->device;
-
-    // Pick next frame slot (double-buffered, avoid CPU-GPU stalls)
-    D3D12FrameResources &f = d3d12_frames[d3d12_frame_idx];
-    d3d12_frame_idx = (d3d12_frame_idx + 1) % D3D12_NUM_FRAMES;
-
-    // Recreate resources if dimensions changed
-    if (f.width != w || f.height != h) {
-        // Wait for slot's prior work before destroying
-        if (f.fence && f.fence_value > 0) {
-            if (f.fence->GetCompletedValue() < f.fence_value) {
-                f.fence->SetEventOnCompletion(f.fence_value, f.fence_event);
-                WaitForSingleObject(f.fence_event, INFINITE);
-            }
-        }
-        d3d12_destroy_frame(f);
-        if (!d3d12_create_frame(f, device, w, h)) {
-            xenia_log(RETRO_LOG_ERROR,
-                      "Failed to create D3D12 frame resources %ux%u\n", w, h);
-            d3d12_hw_render_active = false;
-            update_video();
-            return;
-        }
-    }
-
-    // Wait for slot's prior GPU work (2 frames ago, usually done)
-    if (f.fence_value > 0) {
-        if (f.fence->GetCompletedValue() < f.fence_value) {
-            f.fence->SetEventOnCompletion(f.fence_value, f.fence_event);
-            WaitForSingleObject(f.fence_event, INFINITE);
-        }
-    }
-
-    // Copy pixels to upload buffer (row-pitch aligned)
-    D3D12_RESOURCE_DESC tex_desc = f.texture->GetDesc();
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = {};
-    device->GetCopyableFootprints(&tex_desc, 0, 1, 0, &layout, nullptr, nullptr, nullptr);
-
-    uint8_t *dst = (uint8_t *)f.upload_mapped + layout.Offset;
-    const uint8_t *src =
-        (const uint8_t *)keyboard_frame(blit_data, w, h, is_bgra);
-    uint32_t src_pitch = w * 4;
-    uint32_t dst_pitch = layout.Footprint.RowPitch;
-    for (uint32_t row = 0; row < h; row++) {
-        memcpy(dst + row * dst_pitch, src + row * src_pitch, src_pitch);
-    }
-
-    // Record commands
-    f.cmd_alloc->Reset();
-    f.cmd_list->Reset(f.cmd_alloc, nullptr);
-
-    // Transition: COPY_SOURCE ??? COPY_DEST (after first frame)
-    if (f.fence_value > 0) {
-        D3D12_RESOURCE_BARRIER barrier = {};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = f.texture;
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        f.cmd_list->ResourceBarrier(1, &barrier);
-    }
-
-    // Copy upload buffer ??? texture
-    D3D12_TEXTURE_COPY_LOCATION dst_loc = {};
-    dst_loc.pResource = f.texture;
-    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dst_loc.SubresourceIndex = 0;
-
-    D3D12_TEXTURE_COPY_LOCATION src_loc = {};
-    src_loc.pResource = f.upload_buffer;
-    src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src_loc.PlacedFootprint = layout;
-
-    f.cmd_list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
-
-    // Transition: COPY_DEST ??? COPY_SOURCE (required)
-    {
-        D3D12_RESOURCE_BARRIER barrier = {};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = f.texture;
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        f.cmd_list->ResourceBarrier(1, &barrier);
-    }
-
-    f.cmd_list->Close();
-
-    // Execute on the frontend's command queue
-    ID3D12CommandList *lists[] = { f.cmd_list };
-    d3d12_hw->queue->ExecuteCommandLists(1, lists);
-
-    // Signal fence
-    f.fence_value++;
-    d3d12_hw->queue->Signal(f.fence, f.fence_value);
-
-    // Pass the texture to the frontend
-    d3d12_hw->set_texture(d3d12_hw->handle, f.texture, DXGI_FORMAT_R8G8B8A8_UNORM);
-
-    // Signal to RetroArch that a HW frame is ready
-    core_state.video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
-}
-#endif /* _WIN32 */
-
 /* ================================================================== */
 /*  Xenia lifecycle (C++ internal)                                     */
 /* ================================================================== */
@@ -2091,19 +1659,8 @@ static bool xenia_setup_and_launch(const char *path) {
             },
             /*graphics_system_factory=*/
             []() -> std::unique_ptr<xe::gpu::GraphicsSystem> {
-                std::unique_ptr<xe::gpu::GraphicsSystem> gs;
-                if (strcmp(core_state.graphics_backend, "vulkan") == 0) {
-                    gs = std::make_unique<xe::gpu::vulkan::VulkanGraphicsSystem>();
-                }
-#ifdef _WIN32
-                else {
-                    gs = std::make_unique<xe::gpu::d3d12::D3D12GraphicsSystem>();
-                }
-#endif
-                if (!gs) {
-                    // Fallback to Vulkan if D3D12 unavailable
-                    gs = std::make_unique<xe::gpu::vulkan::VulkanGraphicsSystem>();
-                }
+                std::unique_ptr<xe::gpu::GraphicsSystem> gs =
+                    std::make_unique<xe::gpu::vulkan::VulkanGraphicsSystem>();
                 lr_graphics = gs.get();
                 return gs;
             },
@@ -2240,13 +1797,6 @@ static void xenia_shutdown(void) {
     vk_hw = nullptr;
     vulkan_hw_render_active = false;
     memset(&vk_current_image, 0, sizeof(vk_current_image));
-
-    // Clean up D3D12 HW render resources
-#ifdef _WIN32
-    d3d12_destroy_all_frames();
-    d3d12_hw = nullptr;
-#endif
-    d3d12_hw_render_active = false;
 }
 
 /* ================================================================== */
@@ -2606,11 +2156,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info *info) {
     // that was never read, and a setting that changed nothing looks identical
     // to one that was ignored. Printing the resolved values once removes the
     // guesswork from every future "did that take effect?".
-    // The graphics backend is deliberately absent here: it is not chosen until
-    // after this point, and is logged by the selection code itself.
     xenia_log(RETRO_LOG_INFO, "Effective settings:\n");
-    xenia_log(RETRO_LOG_INFO, "  render_target_path = %s\n",
-              cvars::render_target_path.c_str());
     xenia_log(RETRO_LOG_INFO, "  readback_resolve = %s\n",
               cvars::readback_resolve ? "true" : "false");
     xenia_log(RETRO_LOG_INFO, "  draw_resolution_scale = %dx%d\n",
@@ -2629,14 +2175,6 @@ RETRO_API bool retro_load_game(const struct retro_game_info *info) {
               cvars::half_pixel_offset ? "on" : "off",
               cvars::gpu_allow_invalid_fetch_constants ? "on" : "off",
               cvars::use_fuzzy_alpha_epsilon ? "on" : "off");
-    xenia_log(RETRO_LOG_INFO,
-              "  cpu: elide_e0=%s inline_loadclock=%s rmw_merge=%s "
-              "align_blocks=%u ignore_thread_prio=%s\n",
-              cvars::elide_e0_check ? "on" : "off",
-              cvars::inline_loadclock ? "on" : "off",
-              cvars::enable_rmw_context_merging ? "on" : "off",
-              cvars::align_all_basic_blocks,
-              cvars::ignore_thread_priorities ? "on" : "off");
     xenia_log(RETRO_LOG_INFO, "  apply_patches = %s, framerate_limit = %u\n",
               cvars::apply_patches ? "on" : "off", cvars::framerate_limit);
 
@@ -2646,140 +2184,15 @@ RETRO_API bool retro_load_game(const struct retro_game_info *info) {
     log_graphics_environment();
 #endif
 
-    // Pick graphics backend based on frontend's preferred HW context.
+    // Vulkan is the only backend: upstream removed Direct3D 12 in December
+    // 2026. The frontend's preferred context only decides how frames are
+    // handed over - on its own Vulkan device when it prefers Vulkan, in memory
+    // otherwise (RetroArch 1.7.5 / EmuVR cannot state a preference at all).
     unsigned preferred_hw = RETRO_HW_CONTEXT_NONE;
-    bool have_preferred_hw = core_state.environ_cb(
-        RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred_hw);
-    if (preferred_hw == RETRO_HW_CONTEXT_VULKAN) {
-        strncpy(core_state.graphics_backend, XENIA_GRAPHICS_VULKAN,
-                sizeof(core_state.graphics_backend) - 1);
-    } else if (!have_preferred_hw) {
-        // Frontend predates GET_PREFERRED_HW_RENDER (e.g. RetroArch 1.7.5 /
-        // EmuVR): no HW render negotiation is possible. Prefer the D3D12
-        // backend (markedly faster on demanding titles) when its Agility
-        // runtime is shipped alongside the frontend; otherwise use the
-        // self-contained Vulkan backend (no extra DLLs, works under Wine too).
-#ifdef _WIN32
-        const char* no_d3d12 =
-            d3d12_runtime_available() ? d3d12_auto_unusable_reason() : nullptr;
-        if (no_d3d12) {
-            xenia_log(RETRO_LOG_INFO,
-                      "Defaulting to the Vulkan backend: %s\n", no_d3d12);
-        }
-        if (d3d12_runtime_available() && !no_d3d12) {
-            strncpy(core_state.graphics_backend, XENIA_GRAPHICS_D3D12,
-                    sizeof(core_state.graphics_backend) - 1);
-        } else
-#endif
-        {
-            strncpy(core_state.graphics_backend, XENIA_GRAPHICS_VULKAN,
-                    sizeof(core_state.graphics_backend) - 1);
-        }
-    } else {
-        // D3D12, D3D11, OpenGL, or anything else -> use D3D12 backend, except
-        // on hosts whose D3D12 implementation can't run it (AMD drivers,
-        // vkd3d-proton), where Vulkan is the working choice.
-#ifdef _WIN32
-        const char* no_d3d12 = d3d12_auto_unusable_reason();
-        if (no_d3d12) {
-            xenia_log(RETRO_LOG_INFO,
-                      "Defaulting to the Vulkan backend: %s\n", no_d3d12);
-            strncpy(core_state.graphics_backend, XENIA_GRAPHICS_VULKAN,
-                    sizeof(core_state.graphics_backend) - 1);
-        } else {
-            strncpy(core_state.graphics_backend, XENIA_GRAPHICS_D3D12,
-                    sizeof(core_state.graphics_backend) - 1);
-        }
-#else
-        // Vulkan is the only backend that exists off Windows - there is no
-        // D3D12 to fall back to. A frontend preferring OpenGL (RetroArch's
-        // usual Linux default) must not steer us into a backend that cannot
-        // be built here.
-        strncpy(core_state.graphics_backend, XENIA_GRAPHICS_VULKAN,
-                sizeof(core_state.graphics_backend) - 1);
-#endif
-    }
-    // Explicit backend option overrides the frontend-derived choice. The
-    // frontend's HW render interface is only negotiated when its preferred
-    // context matches, so a forced backend simply renders internally and
-    // delivers software frames (the Wine/Proton-friendly path: Vulkan there
-    // avoids the D3D12 Agility SDK requirement entirely).
-    {
-        const char* bopt = opt_get(XENIA_OPT_GPU_BACKEND);
-#ifndef _WIN32
-        // The d3d12 value is not offered in the option list off Windows, but a
-        // stale options file (copied from a Windows install, or a frontend
-        // core-override) can still carry it. There is no D3D12 here and the
-        // safety net below is Windows-only, so refuse it rather than fail hard.
-        if (bopt && strcmp(bopt, XENIA_GRAPHICS_D3D12) == 0) {
-            xenia_log(RETRO_LOG_WARN,
-                      "GPU Backend 'd3d12' is not available on this platform; "
-                      "using Vulkan\n");
-            bopt = XENIA_GRAPHICS_VULKAN;
-        }
-#endif
-        if (bopt && strcmp(bopt, "auto") != 0) {
-            strncpy(core_state.graphics_backend, bopt,
-                    sizeof(core_state.graphics_backend) - 1);
-            if (strcmp(bopt, XENIA_GRAPHICS_VULKAN) != 0)
-                preferred_hw = RETRO_HW_CONTEXT_NONE;
-        }
-    }
-#ifdef _WIN32
-    // Safety net: D3D12 needs its Agility runtime next to the frontend AND an
-    // OS/driver combination that actually delivers Shader Model 6.6. Probe the
-    // full provider initialization once here; on any failure fall back to the
-    // self-contained Vulkan backend so the core still works instead of dying
-    // with a fatal error dialog.
-    if (strcmp(core_state.graphics_backend, XENIA_GRAPHICS_D3D12) == 0) {
-        const char* d3d12_fail_reason = nullptr;
-        std::unique_ptr<xe::ui::d3d12::D3D12Provider> d3d12_probe;
-        if (!d3d12_runtime_available()) {
-            d3d12_fail_reason = "D3D12/D3D12Core.dll was not found next to the "
-                                "frontend";
-        } else {
-            d3d12_probe =
-                xe::ui::d3d12::D3D12Provider::Create(/*fatal_on_failure=*/false);
-            if (!d3d12_probe) {
-                d3d12_fail_reason =
-                    "the Direct3D 12 graphics subsystem failed to "
-                    "initialize (see the xenia log for details)";
-            } else {
-                // Report the capabilities the provider actually came back with.
-                // Initialization succeeding tells us very little on its own -
-                // under Proton it succeeds and the title still dies at launch.
-                // These are the properties xenia's D3D12 backend depends on, so
-                // comparing this line between native Windows and vkd3d-proton
-                // localises the difference instead of guessing at it.
-                const uint16_t sm = d3d12_probe->GetHighestShaderModel();
-                xenia_log(RETRO_LOG_INFO,
-                          "D3D12 probe OK: %s, shader model %u.%u%s\n",
-                          d3d12_probe->GetAdapterDescription().c_str(),
-                          unsigned(sm >> 4), unsigned(sm & 0xF),
-                          sm >= 0x66 ? "" : " (below the 6.6 xenia wants)");
-                xenia_log(RETRO_LOG_INFO,
-                          "D3D12 caps: ROV=%s, PS stencil ref=%s, "
-                          "barycentrics=%s, tiled tier=%d, binding tier=%d\n",
-                          d3d12_probe->AreRasterizerOrderedViewsSupported()
-                              ? "yes" : "no",
-                          d3d12_probe->IsPSSpecifiedStencilReferenceSupported()
-                              ? "yes" : "no",
-                          d3d12_probe->AreBarycentricsSupported() ? "yes" : "no",
-                          int(d3d12_probe->GetTiledResourcesTier()),
-                          int(d3d12_probe->GetResourceBindingTier()));
-
-            }
-        }
-        if (d3d12_fail_reason) {
-            xenia_log(RETRO_LOG_WARN,
-                      "D3D12 selected but %s; falling back to Vulkan\n",
-                      d3d12_fail_reason);
-            strncpy(core_state.graphics_backend, XENIA_GRAPHICS_VULKAN,
-                    sizeof(core_state.graphics_backend) - 1);
-            preferred_hw = RETRO_HW_CONTEXT_NONE;
-        }
-    }
-#endif
+    core_state.environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER,
+                          &preferred_hw);
+    strncpy(core_state.graphics_backend, XENIA_GRAPHICS_VULKAN,
+            sizeof(core_state.graphics_backend) - 1);
     // Also update the gpu cvar so internal Xenia code stays consistent, and
     // name the audio system we actually install, since the emulator reports
     // both cvars as the active backends.
@@ -2807,21 +2220,8 @@ RETRO_API bool retro_load_game(const struct retro_game_info *info) {
             vulkan_hw_render_active = false;
         }
     }
-#ifdef _WIN32
-    else if (preferred_hw == RETRO_HW_CONTEXT_D3D12) {
-        hw_render_cb.context_type = RETRO_HW_CONTEXT_D3D12;
-        hw_render_cb.context_reset = d3d12_context_reset;
-        hw_render_cb.context_destroy = d3d12_context_destroy;
 
-        if (!core_state.environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render_cb)) {
-            xenia_log(RETRO_LOG_WARN,
-                      "Frontend rejected D3D12 HW render ??? falling back to software\n");
-            d3d12_hw_render_active = false;
-        }
-    }
-#endif
-
-    // Set pixel format (needed for software fallback and D3D12).
+    // Set pixel format (needed for software fallback).
     enum retro_pixel_format fmt = RETRO_PIXEL_FORMAT_XRGB8888;
     if (!core_state.environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &fmt)) {
         xenia_log(RETRO_LOG_ERROR, "XRGB8888 not supported\n");
@@ -3019,10 +2419,7 @@ RETRO_API void retro_run(void) {
 
     // Boot splash replaces game A/V while it plays (software mode only:
     // HW-render frontends ignore memory frames).
-    bool hw_active = vulkan_hw_render_active;
-#ifdef _WIN32
-    hw_active = hw_active || d3d12_hw_render_active;
-#endif
+    const bool hw_active = vulkan_hw_render_active;
     if (splash_plm && hw_active) splash_stop();
 
     if (!splash_run_frame()) {
@@ -3056,10 +2453,6 @@ RETRO_API void retro_run(void) {
         update_audio();
         if (vulkan_hw_render_active)
             update_video_vulkan();
-#ifdef _WIN32
-        else if (d3d12_hw_render_active)
-            update_video_d3d12();
-#endif
         else {
             pace_software_frame();
             update_video();

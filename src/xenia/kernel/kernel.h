@@ -18,6 +18,7 @@ namespace xe {
 namespace kernel {
 
 // IOCTL_, used by NtDeviceIoControlFile
+constexpr uint32_t X_IOCTL_CDROM_AUTHENTICATE_DISC = 0x24080;
 constexpr uint32_t X_IOCTL_DISK_GET_DRIVE_GEOMETRY = 0x70000;
 constexpr uint32_t X_IOCTL_DISK_UNK =
     0x70042;  // used when accessing storage in dash
@@ -51,7 +52,8 @@ enum X_PAGE : uint32_t {
   X_PAGE_EXECUTE_WRITECOPY = 0x00000080,
   X_PAGE_GUARD = 0x00000100,
   X_PAGE_NOCACHE = 0x00000200,
-  X_PAGE_WRITECOMBINE = 0x00000400
+  X_PAGE_WRITECOMBINE = 0x00000400,
+  X_PAGE_USER_READONLY = 0x00001000
 };
 
 // Known as XOVERLAPPED to 360 code.
@@ -81,10 +83,6 @@ inline uint32_t XOverlappedGetLength(void* ptr) {
 inline void XOverlappedSetLength(void* ptr, uint32_t value) {
   auto p = reinterpret_cast<uint32_t*>(ptr);
   xe::store_and_swap<uint32_t>(&p[1], value);
-}
-inline uint32_t XOverlappedGetContext(void* ptr) {
-  auto p = reinterpret_cast<uint32_t*>(ptr);
-  return xe::load_and_swap<uint32_t>(&p[2]);
 }
 inline void XOverlappedSetContext(void* ptr, uint32_t value) {
   auto p = reinterpret_cast<uint32_t*>(ptr);

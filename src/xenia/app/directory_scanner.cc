@@ -17,9 +17,11 @@
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/stb/stb_image.h"
-#include "xenia/app/game_title_db.h"
+#include "xenia/app/game_library.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
+#include "xenia/kernel/title_id_utils.h"
+#include "xenia/kernel/xam/indie_game.h"
 #include "xenia/vfs/iso_metadata.h"
 #include "xenia/vfs/stfs_metadata.h"
 #include "xenia/vfs/xbe_metadata.h"
@@ -109,11 +111,35 @@ void ApplyXbe(DiscoveredGame& g, const vfs::XbeMetadata& m) {
   g.title_id_hex = fmt::format("{:08X}", m.title_id);
   g.media_id = 0;
   g.title_name = m.title_name;
+  g.content_type = uint32_t(XContentType::kXboxTitle);
   g.version = vfs::XexVersion::FromValue(m.version).ToString();
   g.disc_number = static_cast<uint8_t>(m.disc_number);
   g.disc_count = 0;
   if (!m.icon_png.empty()) {
     SetIcon(g, m.icon_png);
+  }
+}
+
+// An indie game is what its GameInfo.xml says it is, not the XNA title
+// launcher's content it installs as.
+void ApplyIndieGame(DiscoveredGame& g, kernel::xam::IndieGame game) {
+  g.title_id = game.title_id;
+  g.title_id_hex = fmt::format("{:08X}", game.title_id);
+  g.media_id = 0;
+  g.disc_number = 0;
+  g.disc_count = 0;
+  g.title_name = game.name;
+  if (!game.name.empty()) {
+    g.display_name = std::move(game.name);
+  }
+  g.content_type_name = "Indie Game";
+  // The header's art is the launcher's.
+  g.icon_png.clear();
+  g.icon_rgba.clear();
+  g.icon_width = 0;
+  g.icon_height = 0;
+  if (!game.icon.empty()) {
+    SetIcon(g, std::move(game.icon));
   }
 }
 
@@ -150,19 +176,15 @@ DiscoveredGame MakeFromStfs(const std::filesystem::path& path,
 }  // namespace
 
 std::string ResolveImportName(const DiscoveredGame& g) {
-  // STFS header title is authoritative.
-  if (g.format == "stfs") {
-    const std::string& stfs_name = PreferredName(g);
-    if (!stfs_name.empty()) {
-      return stfs_name;
-    }
+  // A disc image or bare executable has no type of its own and keeps the
+  // title type GameFileInfo starts with.
+  GameFileInfo info;
+  if (g.content_type) {
+    info.content_type = XContentType(g.content_type);
   }
-  // Otherwise prefer the x360db title, which also resolves alternative ids.
-  if (const GameTitleInfo* info = GetGameTitleInfo(g.title_id);
-      info && !info->name.empty()) {
-    return info->name;
-  }
-  return PreferredName(g);
+  info.title_name = g.title_name;
+  info.display_name = g.display_name;
+  return NameNewRelease(g.title_id, &info, {}, {}, g.path);
 }
 
 DirectoryScanner::DirectoryScanner() = default;
@@ -217,10 +239,12 @@ size_t DirectoryScanner::CountResultsWithTitleId(
 }
 
 void DirectoryScanner::Run(std::filesystem::path root) {
-  XELOGI("DirectoryScanner: scan start, root='{}'", xe::path_to_utf8(root));
+  XELOGI("DirectoryScanner: scan start, root='{}'",
+         xe::strip_pii(xe::path_to_utf8(root)));
   std::error_code ec;
   if (!std::filesystem::is_directory(root, ec) || ec) {
-    XELOGW("DirectoryScanner: not a directory: {} ({})", xe::path_to_utf8(root),
+    XELOGW("DirectoryScanner: not a directory: {} ({})",
+           xe::strip_pii(xe::path_to_utf8(root)),
            ec ? ec.message() : "is_directory=false");
     std::lock_guard<std::mutex> lock(mu_);
     progress_.done = true;
@@ -289,10 +313,10 @@ void DirectoryScanner::WorkerLoop() {
       ScanDirectory(dir);
     } catch (const std::exception& e) {
       XELOGE("DirectoryScanner: worker exception in '{}': {}",
-             xe::path_to_utf8(dir), e.what());
+             xe::strip_pii(xe::path_to_utf8(dir)), xe::strip_pii(e.what()));
     } catch (...) {
       XELOGE("DirectoryScanner: worker unknown exception in '{}'",
-             xe::path_to_utf8(dir));
+             xe::strip_pii(xe::path_to_utf8(dir)));
     }
 
     {
@@ -336,7 +360,7 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
     return;
   }
   SetCurrentDirectory(dir);
-  XELOGD("DirectoryScanner: enter '{}'", xe::path_to_utf8(dir));
+  XELOGD("DirectoryScanner: enter '{}'", xe::strip_pii(xe::path_to_utf8(dir)));
 
   std::vector<std::filesystem::path> files;
   std::vector<std::filesystem::path> subdirs;
@@ -346,8 +370,8 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
     auto opts = std::filesystem::directory_options::skip_permission_denied;
     auto it = std::filesystem::directory_iterator(dir, opts, ec);
     if (ec) {
-      XELOGW("DirectoryScanner: cannot open '{}': {}", xe::path_to_utf8(dir),
-             ec.message());
+      XELOGW("DirectoryScanner: cannot open '{}': {}",
+             xe::strip_pii(xe::path_to_utf8(dir)), ec.message());
       return;
     }
     auto end = std::filesystem::directory_iterator();
@@ -360,7 +384,7 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
       bool is_file = entry.is_regular_file(ftec);
       if (ftec) {
         XELOGW("DirectoryScanner: is_regular_file failed on '{}': {}",
-               xe::path_to_utf8(entry.path()), ftec.message());
+               xe::strip_pii(xe::path_to_utf8(entry.path())), ftec.message());
         ftec.clear();
         entries_skipped++;
       } else if (is_file) {
@@ -369,13 +393,13 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
         bool is_dir = entry.is_directory(ftec);
         if (ftec) {
           XELOGW("DirectoryScanner: is_directory failed on '{}': {}",
-                 xe::path_to_utf8(entry.path()), ftec.message());
+                 xe::strip_pii(xe::path_to_utf8(entry.path())), ftec.message());
           ftec.clear();
           entries_skipped++;
         } else if (is_dir) {
           if (IsGodDataDirectory(entry.path())) {
             XELOGD("DirectoryScanner:   skip god data dir '{}'",
-                   xe::path_to_utf8(entry.path()));
+                   xe::strip_pii(xe::path_to_utf8(entry.path())));
           } else {
             subdirs.push_back(entry.path());
           }
@@ -387,14 +411,15 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
       it.increment(ec);
       if (ec) {
         XELOGW("DirectoryScanner: increment failed in '{}': {}",
-               xe::path_to_utf8(dir), ec.message());
+               xe::strip_pii(xe::path_to_utf8(dir)), ec.message());
         ec.clear();
       }
     }
   }
 
   XELOGD("DirectoryScanner: '{}' contains {} files, {} subdirs ({} skipped)",
-         xe::path_to_utf8(dir), files.size(), subdirs.size(), entries_skipped);
+         xe::strip_pii(xe::path_to_utf8(dir)), files.size(), subdirs.size(),
+         entries_skipped);
 
   std::sort(files.begin(), files.end());
   std::sort(subdirs.begin(), subdirs.end());
@@ -416,14 +441,20 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
     if ((ext == ".xex" || ext == ".xbe") &&
         ToLowerAscii(xe::path_to_utf8(path.stem())) != "default") {
       XELOGD("DirectoryScanner:   skip non-default {} '{}'", ext,
-             xe::path_to_utf8(path));
+             xe::strip_pii(xe::path_to_utf8(path)));
+      continue;
+    }
+    // A default executable makes the directory a game, but a disc for both
+    // consoles holds a default.xbe and a default.xex, one game each.
+    if (found_xex && ext != ".xex" && ext != ".xbe") {
       continue;
     }
     {
       std::lock_guard<std::mutex> lock(mu_);
       progress_.files_probed++;
     }
-    XELOGD("DirectoryScanner:   probe {} '{}'", ext, xe::path_to_utf8(path));
+    XELOGD("DirectoryScanner:   probe {} '{}'", ext,
+           xe::strip_pii(xe::path_to_utf8(path)));
     try {
       if (ext == ".xex") {
         if (auto m = vfs::ExtractXexMetadata(path)) {
@@ -432,7 +463,7 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
           RecordGame(MakeFromXex(path, "xex", *m));
           found_xex = true;
           phase1_hits++;
-          break;  // default.xex terminates current directory.
+          continue;
         }
         XELOGD("DirectoryScanner:     -> xex miss");
       } else if (ext == ".xbe") {
@@ -442,7 +473,7 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
           RecordGame(MakeFromXbe(path, "xbe", *m));
           found_xex = true;
           phase1_hits++;
-          break;  // default.xbe terminates current directory.
+          continue;
         }
         XELOGD("DirectoryScanner:     -> xbe miss");
       } else if (ext == ".iso") {
@@ -473,10 +504,10 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
       }
     } catch (const std::exception& e) {
       XELOGW("DirectoryScanner: extractor threw on '{}': {}",
-             xe::path_to_utf8(path), e.what());
+             xe::strip_pii(xe::path_to_utf8(path)), xe::strip_pii(e.what()));
     } catch (...) {
       XELOGW("DirectoryScanner: extractor threw on '{}' (unknown)",
-             xe::path_to_utf8(path));
+             xe::strip_pii(xe::path_to_utf8(path)));
     }
   }
 
@@ -505,7 +536,8 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
               XELOGD(
                   "DirectoryScanner:   original Xbox stfs hit '{}' — "
                   "title_id={:08X}, name='{}'",
-                  xe::path_to_utf8(path), xbe->title_id, xbe->title_name);
+                  xe::strip_pii(xe::path_to_utf8(path)), xbe->title_id,
+                  xbe->title_name);
               DiscoveredGame g = MakeFromStfs(path, *m);
               ApplyXbe(g, *xbe);
               RecordGame(std::move(g));
@@ -513,30 +545,53 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
               continue;
             }
           }
+          if (m->content_type == uint32_t(XContentType::kMarketplaceContent) &&
+              m->title_id == kernel::kXN_2002) {
+            if (auto game = kernel::xam::ReadIndieGame(path)) {
+              XELOGD(
+                  "DirectoryScanner:   indie stfs hit '{}' — title_id={:08X}, "
+                  "name='{}'",
+                  xe::strip_pii(xe::path_to_utf8(path)), game->title_id,
+                  game->name);
+              DiscoveredGame g = MakeFromStfs(path, *m);
+              ApplyIndieGame(g, std::move(*game));
+              RecordGame(std::move(g));
+              phase2_hits++;
+              continue;
+            }
+          }
+          // The XNA title launcher's content isn't a game of its own.
+          if (m->title_id == kernel::kXN_2002) {
+            XELOGD(
+                "DirectoryScanner:   stfs filtered '{}' — XNA title launcher",
+                xe::strip_pii(xe::path_to_utf8(path)));
+            continue;
+          }
           if (!IsLaunchableContentType(m->content_type)) {
             XELOGD(
                 "DirectoryScanner:   stfs filtered '{}' — content_type="
                 "0x{:08X} ({}), name='{}'",
-                xe::path_to_utf8(path), m->content_type,
+                xe::strip_pii(xe::path_to_utf8(path)), m->content_type,
                 ResolveContentTypeName(m->content_type), m->display_name);
             continue;
           }
           XELOGD(
               "DirectoryScanner:   stfs hit '{}' — title_id={:08X}, "
               "content_type=0x{:08X}, name='{}'",
-              xe::path_to_utf8(path), m->title_id, m->content_type,
-              m->display_name);
+              xe::strip_pii(xe::path_to_utf8(path)), m->title_id,
+              m->content_type, m->display_name);
           RecordGame(MakeFromStfs(path, *m));
           phase2_hits++;
         } else {
-          XELOGD("DirectoryScanner:   stfs miss '{}'", xe::path_to_utf8(path));
+          XELOGD("DirectoryScanner:   stfs miss '{}'",
+                 xe::strip_pii(xe::path_to_utf8(path)));
         }
       } catch (const std::exception& e) {
         XELOGW("DirectoryScanner: stfs probe threw on '{}': {}",
-               xe::path_to_utf8(path), e.what());
+               xe::strip_pii(xe::path_to_utf8(path)), xe::strip_pii(e.what()));
       } catch (...) {
         XELOGW("DirectoryScanner: stfs probe threw on '{}' (unknown)",
-               xe::path_to_utf8(path));
+               xe::strip_pii(xe::path_to_utf8(path)));
       }
     }
   }
@@ -544,8 +599,8 @@ void DirectoryScanner::ScanDirectory(const std::filesystem::path& dir) {
   XELOGD(
       "DirectoryScanner: leave '{}' — found_xex={}, phase1_hits={}, "
       "phase2_probed={}, phase2_hits={}, recurse={}",
-      xe::path_to_utf8(dir), found_xex, phase1_hits, phase2_probed, phase2_hits,
-      !found_xex);
+      xe::strip_pii(xe::path_to_utf8(dir)), found_xex, phase1_hits,
+      phase2_probed, phase2_hits, !found_xex);
 
   // Phase 3: recurse only when no XEX found in this directory.
   if (!found_xex && !cancel_requested_.load()) {

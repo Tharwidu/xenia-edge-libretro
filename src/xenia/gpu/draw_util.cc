@@ -9,6 +9,9 @@
 
 #include "xenia/gpu/draw_util.h"
 
+#include <algorithm>
+#include <cfloat>
+
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -31,12 +34,16 @@ DEFINE_bool(log_resolves, false,
             "GPU.Debug");
 
 DEFINE_bool(
-    resolve_resolution_scale_fill_half_pixel_offset, true,
+    resolve_resolution_scale_fill_half_pixel_offset, false,
     "When using resolution scaling, apply the hack that stretches the first "
     "surely covered host pixel in the left and top sides of render target "
-    "resolve areas to eliminate the gap caused by the half-pixel offset (this "
-    "is necessary for certain games to display the scene graphics).",
+    "resolve areas to eliminate the gap caused by the half-pixel offset. "
+    "Full-screen passes drawn as rectangles or single quads cover whole guest "
+    "pixels without it. It overwrites the resolved contents there, such as "
+    "saved depth.",
     "GPU");
+UPDATE_from_bool(resolve_resolution_scale_fill_half_pixel_offset, 2026, 12, 8,
+                 5, true);
 
 DEFINE_bool(
     depth_bias_shader_offset, false,
@@ -45,19 +52,6 @@ DEFINE_bool(
     "values that host fixed function depth bias cannot reproduce reliably."
     "This likely causes some minor performance penalty, but the cost should "
     "be minimal if only a small portion of the scene is affected.",
-    "GPU");
-
-DEFINE_bool(
-    window_offset_in_edram, true,
-    "Renders every tile of a predicated tiling frame at the same position as "
-    "the depth prepass by applying the window offset in EDRAM rather than "
-    "the viewport.\n"
-    "Fixes depth artifacts in the bottom tile of the screen. Disable this if "
-    "tiles start shifting or banding.\n"
-    "Works on every render target path. ROV and FSI apply it to every tile "
-    "since their pixel shaders directly address EDRAM and can offset sideways "
-    "or past the end of EDRAM, RTV and FBO keep sideways offsets, and tiles "
-    "that would run past the target, in the viewport.",
     "GPU");
 
 namespace xe {
@@ -85,6 +79,12 @@ bool IsRasterizationPotentiallyDone(const RegisterFile& regs,
   // have to rasterize so the extents can come back empty.
   if (regs.Get<reg::PA_SC_VIZ_QUERY>().kill_pix_post_hi_z &&
       !IsVIZSurveyDraw(regs)) {
+    return false;
+  }
+  // Quantization modes past 1 pixel (5, 6 and 7, at every rounding mode)
+  // rasterize nothing.
+  if (regs.Get<reg::PA_SU_VTX_CNTL>().quant_mode >
+      xenos::VertexQuantization::k_1) {
     return false;
   }
   if (primitive_polygonal) {
@@ -129,8 +129,32 @@ reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs) {
       depthcontrol.zfunc == xenos::CompareFunction::kAlways) {
     depthcontrol.z_enable = 0;
   }
-  // Stencil is more complex and is expected to be usually enabled explicitly
-  // when needed.
+  // Same for stencil that always passes and writes nothing on either face.
+  // 425307D9 binds such a stencil buffer at 0 for its upscale to a 1280x720
+  // target at 630, and as a used render target it clamped the color range to
+  // the 630 tiles between the bases.
+  if (depthcontrol.stencil_enable) {
+    auto stencil_inert = [&depthcontrol](xenos::CompareFunction func,
+                                         xenos::StencilOp zpass,
+                                         xenos::StencilOp zfail,
+                                         reg::RB_STENCILREFMASK ref_mask) {
+      return func == xenos::CompareFunction::kAlways &&
+             (!ref_mask.stencilwritemask ||
+              (zpass == xenos::StencilOp::kKeep &&
+               (!depthcontrol.z_enable || zfail == xenos::StencilOp::kKeep)));
+    };
+    if (stencil_inert(depthcontrol.stencilfunc, depthcontrol.stencilzpass,
+                      depthcontrol.stencilzfail,
+                      regs.Get<reg::RB_STENCILREFMASK>()) &&
+        (!depthcontrol.backface_enable ||
+         stencil_inert(depthcontrol.stencilfunc_bf,
+                       depthcontrol.stencilzpass_bf,
+                       depthcontrol.stencilzfail_bf,
+                       regs.Get<reg::RB_STENCILREFMASK>(
+                           XE_GPU_REG_RB_STENCILREFMASK_BF)))) {
+      depthcontrol.stencil_enable = 0;
+    }
+  }
   return depthcontrol;
 }
 
@@ -191,7 +215,7 @@ constexpr int8_t kD3D10StandardSamplePositions4x[4][2] = {
     {-2, -6}, {6, -2}, {-6, 2}, {2, 6}};
 
 uint32_t GetHostSampleXenosPositions(xenos::MsaaSamples msaa_samples,
-                                     bool native_2x, bool interlock,
+                                     bool native_2x,
                                      int8_t (*positions_out)[2]) {
   assert_true(msaa_samples == xenos::MsaaSamples::k2X ||
               msaa_samples == xenos::MsaaSamples::k4X);
@@ -199,7 +223,6 @@ uint32_t GetHostSampleXenosPositions(xenos::MsaaSamples msaa_samples,
   static constexpr uint32_t kSampleRemap2x[2] = {1, 0};
   static constexpr uint32_t kSampleRemap2xAs4x[4] = {0, 1, 0, 1};
   static constexpr uint32_t kSampleRemap4x[4] = {0, 1, 2, 3};
-  static constexpr uint32_t kSampleRemap4xInterlock[4] = {0, 3, 2, 1};
 
   const int8_t (*xenos_positions)[2];
   const uint32_t* sample_remap;
@@ -207,7 +230,7 @@ uint32_t GetHostSampleXenosPositions(xenos::MsaaSamples msaa_samples,
 
   if (msaa_samples == xenos::MsaaSamples::k4X) {
     xenos_positions = kXenosSamplePositions4x;
-    sample_remap = interlock ? kSampleRemap4xInterlock : kSampleRemap4x;
+    sample_remap = kSampleRemap4x;
     host_sample_count = 4;
   } else {
     xenos_positions = kXenosSamplePositions2x;
@@ -308,9 +331,51 @@ bool IsPixelShaderNeededWithRasterization(const Shader& shader,
   return false;
 }
 
-static float ViewportRecip2_0(float f) {
-  float f1 = ArchReciprocalRefined(f);
-  return f1 + f1;
+bool IsFetch2DFrom3D(const Shader& shader, const RegisterFile& regs) {
+  for (const Shader::TextureBinding& binding : shader.texture_bindings()) {
+    const ParsedTextureFetchInstruction& fetch_instr = binding.fetch_instr;
+    if (fetch_instr.dimension != xenos::FetchOpDimension::k2D ||
+        (fetch_instr.opcode != ucode::FetchOpcode::kTextureFetch &&
+         fetch_instr.opcode != ucode::FetchOpcode::kGetTextureComputedLod)) {
+      continue;
+    }
+    xenos::xe_gpu_texture_fetch_t fetch =
+        regs.GetTextureFetch(binding.fetch_constant);
+    if (fetch.dimension == xenos::DataDimension::k3D ||
+        (fetch.dimension == xenos::DataDimension::k2DOrStacked &&
+         fetch.stacked && fetch.size_2d.stack_depth)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsFloat16ByteFilterUsed(const Shader& shader, const RegisterFile& regs) {
+  for (const Shader::TextureBinding& binding : shader.texture_bindings()) {
+    const ParsedTextureFetchInstruction& fetch_instr = binding.fetch_instr;
+    if (fetch_instr.opcode != ucode::FetchOpcode::kTextureFetch ||
+        fetch_instr.dimension != xenos::FetchOpDimension::k2D) {
+      continue;
+    }
+    xenos::xe_gpu_texture_fetch_t fetch =
+        regs.GetTextureFetch(binding.fetch_constant);
+    xenos::TextureFilter mag_filter =
+        fetch_instr.attributes.mag_filter ==
+                xenos::TextureFilter::kUseFetchConst
+            ? fetch.mag_filter
+            : fetch_instr.attributes.mag_filter;
+    xenos::TextureFilter min_filter =
+        fetch_instr.attributes.min_filter ==
+                xenos::TextureFilter::kUseFetchConst
+            ? fetch.min_filter
+            : fetch_instr.attributes.min_filter;
+    if (mag_filter == xenos::TextureFilter::kLinear &&
+        min_filter == xenos::TextureFilter::kLinear &&
+        texture_util::IsFloat16ByteFiltered(fetch)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // chrispy: todo, the int/float divides and the nan-checked mins show up
@@ -340,47 +405,30 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
   //
   // - Clipping is enabled:
   //
-  //   Drawing "as normal", primarily for the game world. Draws are clipped to
-  //   the (-w, -w, 0) ... (w, w, w) or (-w, -w, -w) ... (w, w, w) clip space.
+  //   Drawing "as normal", primarily for the game world. Draws are clipped in
+  //   Z to 0 <= z <= w or -w <= z <= w. In X and Y they're clipped to the
+  //   guard band (|x| <= PA_CL_GB_HORZ_CLIP_ADJ * w,
+  //   |y| <= PA_CL_GB_VERT_CLIP_ADJ * w) rather than to the viewport.
   //
   //   Ideally all offsets in pixels (window offset, half-pixel offset) are
   //   post-clip, and thus they would need to be applied via the host viewport
   //   (also the Direct3D 11.3 specification defines this as the correct way of
   //   reproducing the original Direct3D 9 half-pixel offset behavior).
   //
-  //   However, in reality, only WARP actually truly clips to -W...W, with the
-  //   viewport fractional offset actually accurately making samples outside the
-  //   fractional rectangle unable to be covered. AMD, Intel and Nvidia, in
-  //   Direct3D 12, all don't truly clip even a really huge primitive to -W...W.
-  //   Instead, primitives still overflow the fractional rectangle and cover
-  //   samples outside of it. The actual viewport scissor is floor(TopLeftX,
-  //   TopLeftY) ... floor(TopLeftX + Width, TopLeftY + Height), with flooring
-  //   and addition in float32 (with 0x3F7FFFFF TopLeftXY, or 1.0f - ULP, all
-  //   the samples in the top row / left column can be covered, while with
-  //   0x3F800000, or 1.0f, none of them can be).
-  //
-  //   We are reproducing the same behavior here - what would happen if we'd be
-  //   passing the guest values directly to Direct3D 12. Also, for consistency
-  //   across hardware and APIs (especially Vulkan with viewportSubPixelBits
-  //   being 0 rather than at least 8 on some devices - Arm Mali, Imagination
-  //   PowerVR), and for simplicity of math, and also for exact calculations in
-  //   bounds checking in validation layers of the host APIs, we are returning
-  //   integer viewport coordinates, handling the fractional offset in the
+  //   The host viewport covers the guard band, rounded to the guest pixels
+  //   whose centers are inside it, or 8192 guest pixels each way where X and
+  //   Y aren't clipped. For consistency across hardware and APIs
+  //   (especially Vulkan with viewportSubPixelBits being 0 rather than at
+  //   least 8 on some devices - Arm Mali, Imagination PowerVR), and for
+  //   simplicity of math, and also for exact calculations in bounds checking
+  //   in validation layers of the host APIs, we are returning integer
+  //   viewport coordinates, handling the fractional offset in the
   //   vertex shaders instead, via ndc_scale and ndc_offset - it shouldn't
   //   significantly affect precision that we will be doing the offsetting in
   //   W-scaled rather than W-divided units, the ratios of exponents involved in
   //   the calculations stay the same, and everything ends up being 16.8 anyway
   //   on most hardware, so small precision differences are very unlikely to
   //   affect coverage.
-  //
-  // FIXME(Triang3l): Overestimate or more properly round the viewport scissor
-  // boundaries if this flooring causes gaps on the bottom / right side in real
-  // games if any are found using fractional viewport coordinates. Viewport
-  // scissoring is not an inherent result of the viewport scale / offset, these
-  // are used merely for transformation of coordinates; rather, it's done by
-  // intersecting the viewport and scissor rectangles in the guest driver and
-  // writing the common portion to PA_SC_WINDOW_SCISSOR, so how the scissor is
-  // computed for a fractional viewport is entirely up to the guest.
   //
   //   Even though Xbox 360 games are designed for Direct3D, with 0...W range of
   //   Z in clip space, the GPU also allows -W...W. Since Xenia is not targeting
@@ -478,6 +526,8 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
     offset_add_xy[0] += 0.5f;
     offset_add_xy[1] += 0.5f;
   }
+  // The guard band is around the offset in guest pixels.
+  float clip_offset_add_xy[] = {offset_add_xy[0], offset_add_xy[1]};
   // Only scale the whole pixel part of the viewport offset. Keep the Xenos
   // sample offset in host pixels since programmed sample positions don't scale
   // (see kXenosSamplePositions2x).
@@ -534,6 +584,7 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
     // XY.
     for (uint32_t i = 0; i < 2; ++i) {
       viewport_info_out.xy_offset[i] = 0;
+      viewport_info_out.xy_offset_fraction[i] = 0.0f;
       uint32_t extent_axis_unscaled =
           std::min(xenos::kTexture2DCubeMaxWidthHeight, xy_max_unscaled[i]);
       viewport_info_out.xy_extent[i] =
@@ -541,12 +592,10 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
           (i ? args->draw_resolution_scale_y : args->draw_resolution_scale_x);
       float extent_axis_unscaled_float = float(extent_axis_unscaled);
 
-      float pixels_to_ndc_axis = ViewportRecip2_0(extent_axis_unscaled_float);
-
-      ndc_scale[i] = scale_xy[i] * pixels_to_ndc_axis;
+      ndc_scale[i] = scale_xy[i] * 2.0f / extent_axis_unscaled_float;
       ndc_offset[i] = (offset_base_xy[i] - extent_axis_unscaled_float * 0.5f +
                        offset_add_xy[i]) *
-                      pixels_to_ndc_axis;
+                      2.0f / extent_axis_unscaled_float;
     }
 
     // Z.
@@ -560,10 +609,10 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
 
     // XY.
     for (uint32_t i = 0; i < 2; ++i) {
-      // With resolution scaling, do all viewport XY scissoring in guest pixels
-      // if fractional and for the half-pixel offset - we treat guest pixels as
-      // a whole, and also the half-pixel offset would be irreversible in guest
-      // vertices if we did flooring in host pixels.
+      // With resolution scaling, do all XY clipping in guest pixels if
+      // fractional and for the half-pixel offset - we treat guest pixels as a
+      // whole and the half-pixel offset would also be irreversible in guest
+      // vertices if we rounded in host pixels.
       //
       // The start may be negative, down to -max, instead of being cropped at
       // 0. With a window offset (predicated tiling in 4D5307DF draws its
@@ -578,19 +627,32 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
       float scale_axis = scale_xy[i];
       float scale_axis_abs = std::abs(scale_xy[i]);
       float axis_max_unscaled_float = float(xy_max_unscaled[i]);
-      int32_t axis_1_int = int32_t(std::floor(xe::clamp_float(
-          offset_axis + scale_axis_abs, 0.0f, axis_max_unscaled_float)));
-      int32_t axis_0_int = int32_t(std::floor(
-          xe::clamp_float(offset_axis - scale_axis_abs,
-                          float(axis_1_int) - axis_max_unscaled_float,
-                          axis_max_unscaled_float)));
+      // X and Y are clipped at the guard band, not at the viewport. Keep the
+      // guest pixels whose centers are inside it.
+      float clip_offset_axis = offset_base_xy[i] + clip_offset_add_xy[i];
+      float clip_axis_abs = float(xenos::kTexture2DCubeMaxWidthHeight);
+      if (!args->xy_unclipped) {
+        float guard_band_axis =
+            i ? args->PA_CL_GB_VERT_CLIP_ADJ : args->PA_CL_GB_HORZ_CLIP_ADJ;
+        clip_axis_abs =
+            xe::clamp_float(scale_axis_abs * guard_band_axis, 0.0f,
+                            float(xenos::kTexture2DCubeMaxWidthHeight));
+      }
+      int32_t axis_1_int = int32_t(
+          std::ceil(xe::clamp_float(clip_offset_axis + clip_axis_abs - 0.5f,
+                                    0.0f, axis_max_unscaled_float)));
+      int32_t axis_0_int = int32_t(
+          std::ceil(xe::clamp_float(clip_offset_axis - clip_axis_abs - 0.5f,
+                                    float(axis_1_int) - axis_max_unscaled_float,
+                                    axis_max_unscaled_float)));
       uint32_t axis_extent_int =
           axis_1_int > 0 ? uint32_t(axis_1_int - axis_0_int) : 0;
       viewport_info_out.xy_offset[i] =
           axis_0_int * int32_t(axis_resolution_scale);
       viewport_info_out.xy_extent[i] = axis_extent_int * axis_resolution_scale;
       float ndc_scale_axis;
-      float ndc_offset_axis;
+      float ndc_offset_axis = 0.0f;
+      float offset_fraction_axis = 0.0f;
       if (axis_extent_int) {
         // Rescale from the old bounds to the new ones, and also apply the sign.
         // If the new bounds are smaller than the old, for instance, we're
@@ -600,19 +662,26 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
         // space, a region previously outside -W...W should end up within it, so
         // the scale should be < 1.
         float axis_extent_rounded = float(axis_extent_int);
-        float inv_axis_extent_rounded =
-            ArchReciprocalRefined(axis_extent_rounded);
-
-        ndc_scale_axis = scale_axis * 2.0f * inv_axis_extent_rounded;
+        // Exact division keeps matching guest and host bounds an identity.
+        ndc_scale_axis = scale_axis * 2.0f / axis_extent_rounded;
         // Move the origin of the snapped coordinates back to the original one.
-        ndc_offset_axis = (float(offset_axis) -
-                           (float(axis_0_int) + axis_extent_rounded * 0.5f)) *
-                          2.0f * inv_axis_extent_rounded;
+        float origin_delta = float(offset_axis) -
+                             (float(axis_0_int) + axis_extent_rounded * 0.5f);
+        // In the host viewport, draws differing only in the viewport offset get
+        // exactly shifted positions, which multipass rendering at sample
+        // offsets relies on. Rounding in the vertex shader breaks that. The
+        // delta is within half a pixel unless the bounds were cropped.
+        if (args->fractional_viewport_origin &&
+            std::abs(origin_delta) <= 0.5f) {
+          offset_fraction_axis = origin_delta * float(axis_resolution_scale);
+        } else {
+          ndc_offset_axis = origin_delta * 2.0f / axis_extent_rounded;
+        }
       } else {
-        // Empty viewport (everything outside the viewport scissor).
+        // Empty viewport (nothing inside the guard band).
         ndc_scale_axis = 1.0f;
-        ndc_offset_axis = 0.0f;
       }
+      viewport_info_out.xy_offset_fraction[i] = offset_fraction_axis;
       ndc_scale[i] = ndc_scale_axis;
       ndc_offset[i] = ndc_offset_axis;
     }
@@ -702,6 +771,14 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
         ndc_offset[2] = 1.0f - ndc_offset[2];
       }
     }
+    if (args->depth_clamped) {
+      // The depth is clamped to 0...1 after the viewport transform, not to the
+      // viewport's Z range.
+      z_min = 0.0f;
+      z_max = 1.0f;
+      ndc_scale[2] = scale_z;
+      ndc_offset[2] = offset_z;
+    }
   }
 
   if (args->normalized_depth_control.z_enable &&
@@ -717,13 +794,11 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
       z_min = xenos::Float20e4To32(xenos::Float32To20e4(z_min, true));
       z_max = xenos::Float20e4To32(xenos::Float32To20e4(z_max, true));
     }
-    if (args->full_float24_in_0_to_1) {
-      // Remap the full [0...2) float24 range to [0...1) support data round-trip
-      // during render target ownership transfer of EDRAM tiles through depth
-      // input without unrestricted depth range.
-      z_min *= 0.5f;
-      z_max *= 0.5f;
-    }
+    // Remap the full [0...2) float24 range to [0...1) support data round-trip
+    // during render target ownership transfer of EDRAM tiles through depth
+    // input without unrestricted depth range.
+    z_min *= 0.5f;
+    z_max *= 0.5f;
   }
   viewport_info_out.z_min = z_min;
   viewport_info_out.z_max = z_max;
@@ -737,6 +812,68 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
     viewport_info_out.ndc_offset[i] = ndc_offset[i];
   }
 }
+
+bool IsDiscardBandCulledWithCullDistances(const RegisterFile& regs,
+                                          bool cull_distances_supported) {
+  auto pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
+  if (!cull_distances_supported || !ArePrimitivesClipped(regs) ||
+      pa_cl_vte_cntl.vtx_xy_fmt || !pa_cl_vte_cntl.vtx_w0_fmt ||
+      xe::bit_count(regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena) + 1 + 4 > 8) {
+    return false;
+  }
+  auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  if (!IsPrimitivePolygonal(regs) ||
+      (pa_su_sc_mode_cntl.poly_mode == xenos::PolygonModeEnable::kDualMode &&
+       (pa_su_sc_mode_cntl.polymode_front_ptype !=
+            xenos::PolygonType::kTriangles ||
+        pa_su_sc_mode_cntl.polymode_back_ptype !=
+            xenos::PolygonType::kTriangles))) {
+    // Point sprites and lines, also polygons drawn as them, reach past their
+    // vertices.
+    return true;
+  }
+  // The band is a window rectangle. Nothing with every vertex past it covers a
+  // pixel center in the scissor if it covers the scissor.
+  Scissor scissor;
+  GetScissor(regs, scissor, false);
+  if (!scissor.extent[0] || !scissor.extent[1]) {
+    return false;
+  }
+  auto pa_sc_window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+  bool window_offset = pa_su_sc_mode_cntl.vtx_window_offset_enable;
+  float scale[] = {
+      pa_cl_vte_cntl.vport_x_scale_ena
+          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE)
+          : 1.0f,
+      pa_cl_vte_cntl.vport_y_scale_ena
+          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE)
+          : 1.0f,
+  };
+  float offset[] = {
+      (pa_cl_vte_cntl.vport_x_offset_ena
+           ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET)
+           : 0.0f) +
+          (window_offset ? float(pa_sc_window_offset.window_x_offset) : 0.0f),
+      (pa_cl_vte_cntl.vport_y_offset_ena
+           ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET)
+           : 0.0f) +
+          (window_offset ? float(pa_sc_window_offset.window_y_offset) : 0.0f),
+  };
+  float discard_adj[] = {
+      regs.Get<float>(XE_GPU_REG_PA_CL_GB_HORZ_DISC_ADJ),
+      regs.Get<float>(XE_GPU_REG_PA_CL_GB_VERT_DISC_ADJ),
+  };
+  for (uint32_t i = 0; i < 2; ++i) {
+    float extent = std::abs(scale[i]) * discard_adj[i];
+    // Written to be true for NaN.
+    if (!(float(scissor.offset[i]) >= offset[i] - extent &&
+          float(scissor.offset[i] + scissor.extent[i]) <= offset[i] + extent)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 template <bool clamp_to_surface_pitch>
 static inline void GetScissorTmpl(const RegisterFile& XE_RESTRICT regs,
                                   Scissor& XE_RESTRICT scissor_out,
@@ -812,10 +949,7 @@ static inline void GetScissorTmpl(const RegisterFile& XE_RESTRICT regs,
     // Clamp the horizontal scissor to surface_pitch for safety, in case that's
     // not done by the guest for some reason (it's not when doing draws without
     // clipping in Direct3D 9, for instance), to prevent overflow - this is
-    // important for host implementations, both based on target-indepedent
-    // rasterization without render target width at all (pixel shader
-    // interlock-based custom RB implementations) and using conventional render
-    // targets, but padded to EDRAM tiles.
+    // important for host render targets padded to EDRAM tiles.
     tmp1 = _mm_blend_epi16(
         tmp1, _mm_min_epi32(tmp1, _mm_set1_epi32(surface_pitch)), 0b00110011);
   }
@@ -892,10 +1026,7 @@ static inline void GetScissorTmpl(const RegisterFile& XE_RESTRICT regs,
     // Clamp the horizontal scissor to surface_pitch for safety, in case that's
     // not done by the guest for some reason (it's not when doing draws without
     // clipping in Direct3D 9, for instance), to prevent overflow - this is
-    // important for host implementations, both based on target-indepedent
-    // rasterization without render target width at all (pixel shader
-    // interlock-based custom RB implementations) and using conventional render
-    // targets, but padded to EDRAM tiles.
+    // important for host render targets padded to EDRAM tiles.
 
     tl_x = std::min(tl_x, int32_t(surface_pitch));
     br_x = std::min(br_x, int32_t(surface_pitch));
@@ -936,12 +1067,9 @@ void GetScissor(const RegisterFile& XE_RESTRICT regs,
 int32_t GetWindowOffsetTiles(const RegisterFile& XE_RESTRICT regs,
                              reg::RB_DEPTHCONTROL normalized_depth_control,
                              uint32_t normalized_color_mask,
-                             bool host_render_targets_used,
+                             uint32_t edram_tile_count,
                              bool& kept_in_viewport_out) {
   kept_in_viewport_out = false;
-  if (!cvars::window_offset_in_edram) {
-    return 0;
-  }
 
   auto pa_sc_window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
   int32_t window_x_offset = pa_sc_window_offset.window_x_offset;
@@ -963,9 +1091,9 @@ int32_t GetWindowOffsetTiles(const RegisterFile& XE_RESTRICT regs,
   // From here on a 0 keeps the window offset in the viewport.
   kept_in_viewport_out = true;
 
-  // Keep x offsets in the viewport on the host render target path since the
-  // render target is only the pitch wide.
-  if (window_x_offset && host_render_targets_used) {
+  // Keep x offsets in the viewport since the render target is only the pitch
+  // wide.
+  if (window_x_offset) {
     return 0;
   }
 
@@ -985,12 +1113,9 @@ int32_t GetWindowOffsetTiles(const RegisterFile& XE_RESTRICT regs,
       uint32_t(rb_surface_info.msaa_samples >= xenos::MsaaSamples::k4X);
   uint32_t msaa_samples_y_log2 =
       uint32_t(rb_surface_info.msaa_samples >= xenos::MsaaSamples::k2X);
-  int32_t tile_width_pixels =
-      int32_t(xenos::kEdramTileWidthSamples >> msaa_samples_x_log2);
   int32_t tile_height_pixels =
       int32_t(xenos::kEdramTileHeightSamples >> msaa_samples_y_log2);
-  if (window_x_offset % tile_width_pixels ||
-      window_y_offset % tile_height_pixels) {
+  if (window_y_offset % tile_height_pixels) {
     return 0;
   }
 
@@ -998,46 +1123,41 @@ int32_t GetWindowOffsetTiles(const RegisterFile& XE_RESTRICT regs,
                                    (xenos::kEdramTileWidthSamples - 1)) /
                                   xenos::kEdramTileWidthSamples;
   int32_t window_offset_tiles =
-      (window_y_offset / tile_height_pixels) * int32_t(pitch_tiles_at_32bpp) +
-      window_x_offset / tile_width_pixels;
-  if (host_render_targets_used) {
-    // Keep the offset in the viewport when the rows at offset 0 reach past the
-    // host render target, it holds one EDRAM addressing period of rows past
-    // its base and a wrapped base can put them there.
-    int32_t scissor_bottom =
-        std::min(int32_t(regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>().br_y),
-                 int32_t(regs.Get<reg::PA_SC_SCREEN_SCISSOR_BR>().br_y) -
-                     window_y_offset);
-    uint32_t rows_end_tiles_at_32bpp =
-        uint32_t((scissor_bottom + tile_height_pixels - 1) /
-                 tile_height_pixels) *
-        pitch_tiles_at_32bpp;
-    if (rows_end_tiles_at_32bpp > xenos::kEdramTileCount) {
-      return 0;
-    }
+      (window_y_offset / tile_height_pixels) * int32_t(pitch_tiles_at_32bpp);
+  // Keep the offset in the viewport when the rows at offset 0 reach past the
+  // host render target, it holds one EDRAM addressing period of rows past
+  // its base and a wrapped base can put them there.
+  int32_t scissor_bottom = std::min(
+      int32_t(regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>().br_y),
+      int32_t(regs.Get<reg::PA_SC_SCREEN_SCISSOR_BR>().br_y) - window_y_offset);
+  uint32_t rows_end_tiles_at_32bpp =
+      uint32_t((scissor_bottom + tile_height_pixels - 1) / tile_height_pixels) *
+      pitch_tiles_at_32bpp;
+  if (rows_end_tiles_at_32bpp > edram_tile_count) {
+    return 0;
+  }
 
-    // Keep the offset in the viewport when 64bpp rows cross into the next
-    // period, the draw is bound to the period its scissor top is in.
-    uint32_t rows_end_tiles_at_64bpp = rows_end_tiles_at_32bpp * 2;
-    if (rows_end_tiles_at_64bpp > xenos::kEdramTileCount) {
-      int32_t scissor_top =
-          std::max(int32_t(regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>().tl_y),
-                   int32_t(regs.Get<reg::PA_SC_SCREEN_SCISSOR_TL>().tl_y) -
-                       window_y_offset);
-      uint32_t rows_start_tiles_at_64bpp =
-          uint32_t(scissor_top / tile_height_pixels) * pitch_tiles_at_32bpp * 2;
-      if (rows_end_tiles_at_64bpp > xenos::kEdramTileCount * 2 ||
-          rows_start_tiles_at_64bpp < xenos::kEdramTileCount) {
-        for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
-          if (!(normalized_color_mask & (uint32_t(0b1111) << (4 * i)))) {
-            continue;
-          }
-          if (xenos::IsColorRenderTargetFormat64bpp(
-                  regs.Get<reg::RB_COLOR_INFO>(
-                          reg::RB_COLOR_INFO::rt_register_indices[i])
-                      .color_format)) {
-            return 0;
-          }
+  // Keep the offset in the viewport when 64bpp rows cross into the next
+  // period, the draw is bound to the period its scissor top is in.
+  uint32_t rows_end_tiles_at_64bpp = rows_end_tiles_at_32bpp * 2;
+  if (rows_end_tiles_at_64bpp > edram_tile_count) {
+    int32_t scissor_top =
+        std::max(int32_t(regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>().tl_y),
+                 int32_t(regs.Get<reg::PA_SC_SCREEN_SCISSOR_TL>().tl_y) -
+                     window_y_offset);
+    uint32_t rows_start_tiles_at_64bpp =
+        uint32_t(scissor_top / tile_height_pixels) * pitch_tiles_at_32bpp * 2;
+    if (rows_end_tiles_at_64bpp > edram_tile_count * 2 ||
+        rows_start_tiles_at_64bpp < edram_tile_count) {
+      for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+        if (!(normalized_color_mask & (uint32_t(0b1111) << (4 * i)))) {
+          continue;
+        }
+        if (xenos::IsColorRenderTargetFormat64bpp(
+                regs.Get<reg::RB_COLOR_INFO>(
+                        reg::RB_COLOR_INFO::rt_register_indices[i])
+                    .color_format)) {
+          return 0;
         }
       }
     }
@@ -1045,6 +1165,24 @@ int32_t GetWindowOffsetTiles(const RegisterFile& XE_RESTRICT regs,
 
   kept_in_viewport_out = false;
   return window_offset_tiles;
+}
+
+bool IsOpaqueColorOnlyDraw(const RegisterFile& regs,
+                           reg::RB_DEPTHCONTROL normalized_depth_control,
+                           uint32_t normalized_color_mask) {
+  if (!normalized_color_mask || normalized_depth_control.z_enable ||
+      normalized_depth_control.stencil_enable ||
+      DoesCoverageDependOnAlpha(regs.Get<reg::RB_COLORCONTROL>())) {
+    return false;
+  }
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if ((normalized_color_mask & (uint32_t(0b1111) << (4 * i))) &&
+        (regs[reg::RB_BLENDCONTROL::rt_register_indices[i]] & 0x1FFF1FFF) !=
+            0x00010001) {
+      return false;
+    }
+  }
+  return true;
 }
 
 uint32_t GetNormalizedColorMask(const RegisterFile& regs,
@@ -1091,71 +1229,640 @@ uint32_t GetNormalizedColorMask(const RegisterFile& regs,
   return normalized_color_mask;
 }
 
+namespace {
+
+// The range of the vertex index that a host vertex shader starts with in r0.x
+// unless it's used for tessellation. Returns whether the draw has every index
+// of the range.
+bool GetVertexIndexRange(const RegisterFile& regs, uint32_t& index_min_out,
+                         uint32_t& index_max_out) {
+  // The index is min(max((index + offset) & 0xFFFFFF, min), max), so the
+  // maximum wins if it's below the minimum.
+  int64_t clamp_min = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  int64_t clamp_max = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  auto clamp_index = [clamp_min, clamp_max](int64_t index) {
+    return std::min(std::max(index, clamp_min), clamp_max);
+  };
+  int64_t index_min = std::min(clamp_min, clamp_max);
+  int64_t index_max = clamp_max;
+  bool is_every_index_drawn = false;
+  // Auto-generated indices are 0 to the count - 1, and where they don't wrap
+  // with the offset, the clamp keeps their order.
+  auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  if (vgt_draw_initiator.source_select == xenos::SourceSelect::kAutoIndex &&
+      vgt_draw_initiator.num_indices) {
+    int64_t first_index = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+    int64_t last_index = first_index + vgt_draw_initiator.num_indices - 1;
+    if (last_index <= 0xFFFFFF) {
+      index_min = clamp_index(first_index);
+      index_max = clamp_index(last_index);
+      is_every_index_drawn = true;
+    }
+  }
+  index_min_out = uint32_t(index_min);
+  index_max_out = uint32_t(index_max);
+  return is_every_index_drawn;
+}
+
+}  // namespace
+
+void GetVertexFetchReadRange(
+    const RegisterFile& regs, const Shader& vertex_shader,
+    Shader::HostVertexShaderType host_vertex_shader_type,
+    uint32_t fetch_constant_index, uint32_t& start, uint32_t& length) {
+  // Only where the host shader starts with r0.x = the clamped vertex index.
+  if (!length ||
+      (host_vertex_shader_type != Shader::HostVertexShaderType::kVertex &&
+       host_vertex_shader_type !=
+           Shader::HostVertexShaderType::kPointListAsTriangleStrip &&
+       host_vertex_shader_type !=
+           Shader::HostVertexShaderType::kRectangleListAsTriangleStrip)) {
+    return;
+  }
+  const Shader::VertexBinding* binding = nullptr;
+  for (const Shader::VertexBinding& vertex_binding :
+       vertex_shader.vertex_bindings()) {
+    if (vertex_binding.fetch_constant == fetch_constant_index) {
+      binding = &vertex_binding;
+      break;
+    }
+  }
+  if (!binding || binding->attributes.empty()) {
+    return;
+  }
+  uint32_t index_min_unsigned, index_max_unsigned;
+  GetVertexIndexRange(regs, index_min_unsigned, index_max_unsigned);
+  int64_t index_min = index_min_unsigned, index_max = index_max_unsigned;
+  int64_t first_word = INT64_MAX, end_word = INT64_MIN;
+  for (const Shader::VertexBinding::Attribute& attribute :
+       binding->attributes) {
+    if (!attribute.fetched_with_initial_r0_x) {
+      return;
+    }
+    const ParsedVertexFetchInstruction& fetch_instr = attribute.fetch_instr;
+    int64_t stride = fetch_instr.attributes.stride;
+    int64_t offset = fetch_instr.attributes.offset;
+    first_word = std::min(first_word, index_min * stride + offset);
+    // An element is up to 4 words.
+    end_word = std::max(end_word, index_max * stride + offset + 4);
+  }
+  int64_t buffer_start = start;
+  int64_t buffer_end = buffer_start + length;
+  int64_t read_start =
+      std::clamp(buffer_start + first_word * 4, buffer_start, buffer_end);
+  int64_t read_end =
+      std::clamp(buffer_start + end_word * 4, read_start, buffer_end);
+  start = uint32_t(read_start);
+  length = uint32_t(read_end - read_start);
+}
+
+namespace {
+
+// Both ends of the values a register component may have in the host shader. A
+// value that isn't known is infinite.
+struct ShaderValueRange {
+  float low = -INFINITY;
+  float high = INFINITY;
+  // Whether the value is index_factor * the vertex index + index_offset in
+  // every invocation, with the host shader rounding nothing on the way.
+  bool is_index_linear = false;
+  double index_factor = 0.0;
+  double index_offset = 0.0;
+  bool is_known() const { return std::isfinite(low) && std::isfinite(high); }
+};
+
+// For a range that has the lowest and the highest value of a linear function of
+// the vertex index as its ends. Only integers that floats hold exactly are
+// followed, as operations on them are exact.
+void SetShaderValueRangeLinear(ShaderValueRange& range, double index_factor,
+                               double index_offset) {
+  range.is_index_linear = range.is_known() && std::abs(range.low) <= 0x1p24f &&
+                          std::abs(range.high) <= 0x1p24f &&
+                          std::trunc(index_factor) == index_factor &&
+                          std::trunc(index_offset) == index_offset;
+  range.index_factor = index_factor;
+  range.index_offset = index_offset;
+}
+
+// Whether adding two floats as doubles doesn't round.
+bool IsDoubleSumExact(float a, float b) {
+  double a_abs = std::abs(double(a));
+  double b_abs = std::abs(double(b));
+  return a_abs == 0.0 || b_abs == 0.0 ||
+         std::max(a_abs, b_abs) < std::min(a_abs, b_abs) * 0x1p28;
+}
+
+// What the host shader may have for a result between two bounds, as it may
+// round to the nearest or toward zero and flush denormals.
+ShaderValueRange RoundShaderValueRange(double low, bool is_low_exact,
+                                       double high, bool is_high_exact) {
+  if (!(low <= high) || !(low >= -FLT_MAX) || !(high <= FLT_MAX)) {
+    return ShaderValueRange();
+  }
+  ShaderValueRange range;
+  range.low = float(low);
+  if (!is_low_exact || double(range.low) != low) {
+    range.low = std::nextafter(range.low, -INFINITY);
+  }
+  if (range.low > 0.0f && range.low < FLT_MIN) {
+    range.low = 0.0f;
+  }
+  range.high = float(high);
+  if (!is_high_exact || double(range.high) != high) {
+    range.high = std::nextafter(range.high, INFINITY);
+  }
+  if (range.high < 0.0f && range.high > -FLT_MIN) {
+    range.high = 0.0f;
+  }
+  return range;
+}
+
+ShaderValueRange NegateShaderValueRange(const ShaderValueRange& a) {
+  ShaderValueRange range;
+  range.low = -a.high;
+  range.high = -a.low;
+  range.is_index_linear = a.is_index_linear;
+  range.index_factor = -a.index_factor;
+  range.index_offset = -a.index_offset;
+  return range;
+}
+
+ShaderValueRange AddShaderValueRanges(const ShaderValueRange& a,
+                                      const ShaderValueRange& b) {
+  if (!a.is_known() || !b.is_known()) {
+    return ShaderValueRange();
+  }
+  ShaderValueRange range = RoundShaderValueRange(
+      double(a.low) + double(b.low), IsDoubleSumExact(a.low, b.low),
+      double(a.high) + double(b.high), IsDoubleSumExact(a.high, b.high));
+  if (a.is_index_linear && b.is_index_linear) {
+    SetShaderValueRangeLinear(range, a.index_factor + b.index_factor,
+                              a.index_offset + b.index_offset);
+  }
+  return range;
+}
+
+ShaderValueRange MultiplyShaderValueRanges(const ShaderValueRange& a,
+                                           const ShaderValueRange& b) {
+  if (!a.is_known() || !b.is_known()) {
+    return ShaderValueRange();
+  }
+  // Products of two floats are exact as doubles.
+  double products[] = {
+      double(a.low) * double(b.low), double(a.low) * double(b.high),
+      double(a.high) * double(b.low), double(a.high) * double(b.high)};
+  auto bounds = std::minmax_element(std::begin(products), std::end(products));
+  ShaderValueRange range =
+      RoundShaderValueRange(*bounds.first, true, *bounds.second, true);
+  // Linear if one of the two is a constant.
+  if (a.is_index_linear && b.is_index_linear &&
+      (a.index_factor == 0.0 || b.index_factor == 0.0)) {
+    SetShaderValueRangeLinear(
+        range,
+        a.index_factor * b.index_offset + b.index_factor * a.index_offset,
+        a.index_offset * b.index_offset);
+  }
+  return range;
+}
+
+// For the operations that keep the order of the values, don't round and leave
+// integers as they are.
+template <typename Operation>
+ShaderValueRange MapShaderValueRange(const ShaderValueRange& a,
+                                     Operation operation) {
+  ShaderValueRange range;
+  if (a.is_known()) {
+    range.low = operation(a.low);
+    range.high = operation(a.high);
+    range.is_index_linear = a.is_index_linear;
+    range.index_factor = a.index_factor;
+    range.index_offset = a.index_offset;
+  }
+  return range;
+}
+// For choosing one of two values in a way that keeps their order.
+template <typename Operation>
+ShaderValueRange MapShaderValueRanges(const ShaderValueRange& a,
+                                      const ShaderValueRange& b,
+                                      Operation operation) {
+  ShaderValueRange range;
+  if (a.is_known() && b.is_known()) {
+    range.low = operation(a.low, b.low);
+    range.high = operation(a.high, b.high);
+    if (a.is_index_linear && b.is_index_linear &&
+        a.index_factor == b.index_factor && a.index_offset == b.index_offset) {
+      range.is_index_linear = true;
+      range.index_factor = a.index_factor;
+      range.index_offset = a.index_offset;
+    }
+  }
+  return range;
+}
+
+ShaderValueRange FractionShaderValueRange(const ShaderValueRange& a) {
+  ShaderValueRange range;
+  if (a.is_known()) {
+    range.low = 0.0f;
+    range.high = 1.0f;
+  }
+  return range;
+}
+
+struct MemExportAddressState {
+  ShaderValueRange registers[xenos::kMaxShaderTempRegisters][4];
+  ShaderValueRange ps;
+};
+
+ShaderValueRange GetOperandValueRange(const RegisterFile& regs,
+                                      uint32_t float_constants_base,
+                                      const MemExportAddressState& state,
+                                      const InstructionOperand& operand,
+                                      uint32_t component_index) {
+  ShaderValueRange range;
+  SwizzleSource component = operand.GetComponent(component_index);
+  if (operand.storage_addressing_mode !=
+          InstructionStorageAddressingMode::kAbsolute ||
+      component > SwizzleSource::kW) {
+    return range;
+  }
+  uint32_t component_offset = uint32_t(component) - uint32_t(SwizzleSource::kX);
+  if (operand.storage_source == InstructionStorageSource::kRegister) {
+    range = state.registers[operand.storage_index][component_offset];
+  } else if (operand.storage_source ==
+             InstructionStorageSource::kConstantFloat) {
+    uint32_t constant_index = float_constants_base + operand.storage_index;
+    if (constant_index >= 512) {
+      return range;
+    }
+    float value = regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_000_X +
+                                  constant_index * 4 + component_offset);
+    // The host may flush a denormal.
+    bool is_denormal = std::abs(value) < FLT_MIN;
+    range.low = is_denormal ? std::min(value, 0.0f) : value;
+    range.high = is_denormal ? std::max(value, 0.0f) : value;
+    SetShaderValueRangeLinear(range, 0.0, value);
+  }
+  if (!range.is_known()) {
+    return ShaderValueRange();
+  }
+  if (operand.is_absolute_value) {
+    if (range.high <= 0.0f) {
+      range = NegateShaderValueRange(range);
+    } else if (range.low < 0.0f) {
+      range.high = std::max(-range.low, range.high);
+      range.low = 0.0f;
+      range.is_index_linear = false;
+    }
+  }
+  if (operand.is_negated) {
+    range = NegateShaderValueRange(range);
+  }
+  return range;
+}
+
+ShaderValueRange GetAluVectorResultRange(const RegisterFile& regs,
+                                         uint32_t float_constants_base,
+                                         const MemExportAddressState& state,
+                                         const ParsedAluInstruction& alu,
+                                         uint32_t component_index) {
+  auto operand = [&](uint32_t operand_index) {
+    return GetOperandValueRange(regs, float_constants_base, state,
+                                alu.vector_operands[operand_index],
+                                component_index);
+  };
+  switch (alu.vector_opcode) {
+    case ucode::AluVectorOpcode::kAdd:
+      return AddShaderValueRanges(operand(0), operand(1));
+    case ucode::AluVectorOpcode::kMul:
+      return MultiplyShaderValueRanges(operand(0), operand(1));
+    case ucode::AluVectorOpcode::kMad:
+      // The host shader rounds the product before adding.
+      return AddShaderValueRanges(
+          MultiplyShaderValueRanges(operand(0), operand(1)), operand(2));
+    case ucode::AluVectorOpcode::kMax:
+      return MapShaderValueRanges(operand(0), operand(1), [](float a, float b) {
+        return std::max(a, b);
+      });
+    case ucode::AluVectorOpcode::kMin:
+      return MapShaderValueRanges(operand(0), operand(1), [](float a, float b) {
+        return std::min(a, b);
+      });
+    case ucode::AluVectorOpcode::kFrc:
+      return FractionShaderValueRange(operand(0));
+    case ucode::AluVectorOpcode::kTrunc:
+      return MapShaderValueRange(operand(0),
+                                 [](float a) { return std::trunc(a); });
+    case ucode::AluVectorOpcode::kFloor:
+      return MapShaderValueRange(operand(0),
+                                 [](float a) { return std::floor(a); });
+    default:
+      return ShaderValueRange();
+  }
+}
+
+ShaderValueRange GetAluScalarResultRange(const RegisterFile& regs,
+                                         uint32_t float_constants_base,
+                                         const MemExportAddressState& state,
+                                         const ParsedAluInstruction& alu) {
+  auto operand = [&](uint32_t operand_index, uint32_t component_index) {
+    return GetOperandValueRange(regs, float_constants_base, state,
+                                alu.scalar_operands[operand_index],
+                                component_index);
+  };
+  switch (alu.scalar_opcode) {
+    case ucode::AluScalarOpcode::kAdds:
+      return AddShaderValueRanges(operand(0, 0), operand(0, 1));
+    case ucode::AluScalarOpcode::kSubs:
+      return AddShaderValueRanges(operand(0, 0),
+                                  NegateShaderValueRange(operand(0, 1)));
+    case ucode::AluScalarOpcode::kMuls:
+      return MultiplyShaderValueRanges(operand(0, 0), operand(0, 1));
+    case ucode::AluScalarOpcode::kMaxs:
+      return MapShaderValueRanges(
+          operand(0, 0), operand(0, 1),
+          [](float a, float b) { return std::max(a, b); });
+    case ucode::AluScalarOpcode::kMins:
+      return MapShaderValueRanges(
+          operand(0, 0), operand(0, 1),
+          [](float a, float b) { return std::min(a, b); });
+    case ucode::AluScalarOpcode::kFrcs:
+      return FractionShaderValueRange(operand(0, 0));
+    case ucode::AluScalarOpcode::kTruncs:
+      return MapShaderValueRange(operand(0, 0),
+                                 [](float a) { return std::trunc(a); });
+    case ucode::AluScalarOpcode::kFloors:
+      return MapShaderValueRange(operand(0, 0),
+                                 [](float a) { return std::floor(a); });
+    case ucode::AluScalarOpcode::kMulsc0:
+    case ucode::AluScalarOpcode::kMulsc1:
+      return MultiplyShaderValueRanges(operand(0, 0), operand(1, 0));
+    case ucode::AluScalarOpcode::kAddsc0:
+    case ucode::AluScalarOpcode::kAddsc1:
+      return AddShaderValueRanges(operand(0, 0), operand(1, 0));
+    case ucode::AluScalarOpcode::kSubsc0:
+    case ucode::AluScalarOpcode::kSubsc1:
+      return AddShaderValueRanges(operand(0, 0),
+                                  NegateShaderValueRange(operand(1, 0)));
+    case ucode::AluScalarOpcode::kRetainPrev:
+      return state.ps;
+    default:
+      return ShaderValueRange();
+  }
+}
+
+ShaderValueRange SaturateShaderValueRange(const ShaderValueRange& a) {
+  ShaderValueRange range;
+  range.low = a.is_known() ? std::clamp(a.low, 0.0f, 1.0f) : 0.0f;
+  range.high = a.is_known() ? std::clamp(a.high, 0.0f, 1.0f) : 1.0f;
+  return range;
+}
+
+// Adds the elements first_element to last_element of the stream in a float
+// constant, as far as the stream has them. Returns the size of an element in
+// bytes, or 0 if nothing was added.
+uint32_t AddMemExportStreamRange(const RegisterFile& regs,
+                                 uint32_t float_constant_index,
+                                 uint32_t first_element, uint32_t last_element,
+                                 std::vector<MemExportRange>& ranges_out) {
+  xenos::xe_gpu_memexport_stream_t stream =
+      regs.GetMemExportStream(float_constant_index);
+  // Safety checks for stream constants potentially not set up if the export
+  // isn't done on the control flow path taken by the shader (not checking the
+  // Y component because the index is more likely to be constructed
+  // arbitrarily).
+  // The hardware validates the upper bits of eA according to the
+  // IPR2015-00325 sequencer specification.
+  if (stream.const_0x1 != 0x1 || stream.const_0x4b0 != 0x4B0 ||
+      stream.const_0x96 != 0x96 || !stream.index_count) {
+    return 0;
+  }
+  const FormatInfo& format_info =
+      *FormatInfo::Get(xenos::TextureFormat(stream.format));
+  if (format_info.type != FormatType::kResolvable) {
+    XELOGE("Unsupported memexport format {}",
+           FormatInfo::GetName(format_info.format));
+    // Translated shaders shouldn't be performing exports with an unknown
+    // format, the draw can still be performed.
+    return 0;
+  }
+  last_element = std::min(last_element, uint32_t(stream.index_count) - 1);
+  if (first_element > last_element) {
+    return 0;
+  }
+  uint32_t element_size_bytes = format_info.bits_per_pixel >> 3;
+  // Mask to physical like the shader - the guest may use a mirror window.
+  uint32_t stream_base_address =
+      xenos::CpuToGpu(uint32_t(stream.base_address) << 2);
+  uint32_t range_start =
+      (stream_base_address + first_element * element_size_bytes) & ~uint32_t(3);
+  uint32_t range_end =
+      stream_base_address + (last_element + 1) * element_size_bytes;
+  // Try to reduce the number of shared memory operations when writing
+  // different elements into the same buffer through different exports
+  // (happens in 4D5307E6).
+  for (MemExportRange& range : ranges_out) {
+    uint32_t other_start = range.base_address_dwords << 2;
+    uint32_t other_end = other_start + range.size_bytes;
+    if (range_start > other_end || other_start > range_end) {
+      continue;
+    }
+    uint32_t merged_start = std::min(range_start, other_start);
+    range.base_address_dwords = merged_start >> 2;
+    range.size_bytes = std::max(range_end, other_end) - merged_start;
+    return element_size_bytes;
+  }
+  ranges_out.emplace_back(range_start >> 2, range_end - range_start);
+  return element_size_bytes;
+}
+
+}  // namespace
+
 void AddMemExportRanges(const RegisterFile& regs, const Shader& shader,
-                        std::vector<MemExportRange>& ranges_out) {
-  if (!shader.memexport_eM_written()) {
+                        std::vector<MemExportRange>& ranges_out,
+                        bool is_r0_x_vertex_index,
+                        bool* is_range_fully_written_out) {
+  if (is_range_fully_written_out) {
+    *is_range_fully_written_out = false;
+  }
+  bool is_only_range = ranges_out.empty();
+  uint32_t eM_written = shader.memexport_eM_written();
+  if (!eM_written) {
     // The shader has eA writes, but no real exports.
     return;
   }
   uint32_t float_constants_base = shader.type() == xenos::ShaderType::kVertex
                                       ? regs.Get<reg::SQ_VS_CONST>().base
                                       : regs.Get<reg::SQ_PS_CONST>().base;
-  for (uint32_t constant_index : shader.memexport_stream_constants()) {
-    xenos::xe_gpu_memexport_stream_t stream =
-        regs.GetMemExportStream(float_constants_base + constant_index);
-    // Safety checks for stream constants potentially not set up if the export
-    // isn't done on the control flow path taken by the shader (not checking the
-    // Y component because the index is more likely to be constructed
-    // arbitrarily).
-    // The hardware validates the upper bits of eA according to the
-    // IPR2015-00325 sequencer specification.
-    if (stream.const_0x1 != 0x1 || stream.const_0x4b0 != 0x4B0 ||
-        stream.const_0x96 != 0x96 || !stream.index_count) {
+  const std::vector<Shader::MemExportAddressStep>& steps =
+      shader.memexport_address_steps();
+  if (!is_r0_x_vertex_index || steps.empty()) {
+    for (uint32_t constant_index : shader.memexport_stream_constants()) {
+      AddMemExportStreamRange(regs, float_constants_base + constant_index, 0,
+                              UINT32_MAX, ranges_out);
+    }
+    return;
+  }
+
+  // Follow the eA calculations with the vertex indices of the draw as a range.
+  MemExportAddressState state;
+  uint32_t vertex_index_min, vertex_index_max;
+  bool is_every_vertex_index_drawn =
+      GetVertexIndexRange(regs, vertex_index_min, vertex_index_max);
+  state.registers[0][0].low = float(vertex_index_min);
+  state.registers[0][0].high = float(vertex_index_max);
+  if (is_every_vertex_index_drawn) {
+    SetShaderValueRangeLinear(state.registers[0][0], 1.0, 0.0);
+  }
+  // eM# is written to the element # after the one at the index.
+  uint32_t eM_first;
+  xe::bit_scan_forward(eM_written, &eM_first);
+  uint32_t eM_last = xe::log2_floor(eM_written);
+  for (const Shader::MemExportAddressStep& step : steps) {
+    if (!step.is_alu) {
+      int32_t unknown_register_first = int32_t(step.unknown_register);
+      int32_t unknown_register_last = unknown_register_first;
+      xenos::LoopConstant loop_constant;
+      loop_constant.value = 0;
+      uint32_t iteration_count = 1;
+      if (step.unknown_loop_constant != UINT32_MAX) {
+        loop_constant.value = regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00 +
+                                   step.unknown_loop_constant];
+        iteration_count = loop_constant.count;
+      }
+      int32_t loop_address = int32_t(loop_constant.start);
+      for (uint32_t i = 0; i < iteration_count;
+           ++i, loop_address += loop_constant.step) {
+        if (step.unknown_loop_constant != UINT32_MAX) {
+          // The host clamps to the registers it has, which may be more than
+          // the shader addresses statically.
+          int32_t register_bound =
+              int32_t(shader.register_static_address_bound());
+          int32_t relative_register =
+              int32_t(step.unknown_register) + loop_address;
+          unknown_register_last =
+              std::clamp(relative_register, int32_t(0),
+                         int32_t(xenos::kMaxShaderTempRegisters) - 1);
+          unknown_register_first =
+              relative_register < register_bound
+                  ? unknown_register_last
+                  : std::max(register_bound - 1, int32_t(0));
+        }
+        for (int32_t j = unknown_register_first; j <= unknown_register_last;
+             ++j) {
+          for (uint32_t k = 0; k < 4; ++k) {
+            if (step.unknown_components & (1 << k)) {
+              state.registers[j][k] = ShaderValueRange();
+            }
+          }
+        }
+      }
       continue;
     }
-    const FormatInfo& format_info =
-        *FormatInfo::Get(xenos::TextureFormat(stream.format));
-    if (format_info.type != FormatType::kResolvable) {
-      XELOGE("Unsupported memexport format {}",
-             FormatInfo::GetName(format_info.format));
-      // Translated shaders shouldn't be performing exports with an unknown
-      // format, the draw can still be performed.
-      continue;
-    }
-    // TODO(Triang3l): Remove the unresearched format logging when it's known
-    // how exactly these formats need to be handled (most importantly what
-    // components need to be stored and in which order).
-    switch (stream.format) {
-      case xenos::ColorFormat::k_8_A:
-      case xenos::ColorFormat::k_8_B:
-      case xenos::ColorFormat::k_8_8_8_8_A:
-        XELOGW(
-            "Memexport done to an unresearched format {}, report the game to "
-            "Xenia developers!",
-            FormatInfo::GetName(format_info.format));
-        break;
-      default:
-        break;
-    }
-    uint32_t stream_size_bytes =
-        stream.index_count * (format_info.bits_per_pixel >> 3);
-    // Mask to physical like the shader - the guest may use a mirror window.
-    uint32_t stream_base_address_dwords =
-        xenos::CpuToGpu(uint32_t(stream.base_address) << 2) >> 2;
-    // Try to reduce the number of shared memory operations when writing
-    // different elements into the same buffer through different exports
-    // (happens in 4D5307E6).
-    bool range_reused = false;
-    for (MemExportRange& range : ranges_out) {
-      if (range.base_address_dwords == stream_base_address_dwords) {
-        range.size_bytes = std::max(range.size_bytes, stream_size_bytes);
-        range_reused = true;
-        break;
+    // Both operations read the operands before either result is written.
+    const ParsedAluInstruction& alu = step.alu;
+    const InstructionResult& vector_result = alu.vector_and_constant_result;
+    ShaderValueRange vector_values[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (!(step.alu_vector_components & (1 << i))) {
+        continue;
+      }
+      ShaderValueRange& value = vector_values[i];
+      if (vector_result.components[i] > SwizzleSource::kW) {
+        value.low = value.high =
+            vector_result.components[i] == SwizzleSource::k1 ? 1.0f : 0.0f;
+        SetShaderValueRangeLinear(value, 0.0, value.low);
+        continue;
+      }
+      value =
+          GetAluVectorResultRange(regs, float_constants_base, state, alu, i);
+      if (vector_result.is_clamped) {
+        value = SaturateShaderValueRange(value);
       }
     }
-    // Add a new range if haven't expanded an existing one.
-    if (!range_reused) {
-      ranges_out.emplace_back(stream_base_address_dwords, stream_size_bytes);
+    ShaderValueRange scalar_value;
+    if (step.alu_scalar) {
+      scalar_value =
+          GetAluScalarResultRange(regs, float_constants_base, state, alu);
+    }
+
+    if (step.stream_constant != UINT32_MAX) {
+      // An export is done for an index in Y that is 2^23 plus a 23-bit integer.
+      const ShaderValueRange& index_value = vector_values[1];
+      float first_value = 0x1p23f, last_value = 0x1p24f - 1.0f;
+      if (index_value.is_known()) {
+        first_value = std::max(std::ceil(index_value.low), first_value);
+        last_value = std::min(std::floor(index_value.high), last_value);
+      }
+      if (first_value <= last_value) {
+        uint32_t stream_constant_index =
+            float_constants_base + step.stream_constant;
+        uint32_t element_size_bytes = AddMemExportStreamRange(
+            regs, stream_constant_index,
+            uint32_t(first_value) - (UINT32_C(1) << 23) + eM_first,
+            uint32_t(last_value) - (UINT32_C(1) << 23) + eM_last, ranges_out);
+        // Every byte of the range is written if this is the only export, each
+        // vertex index does it for the stream as it is in the constant and the
+        // elements of one index reach those of the next. The elements also
+        // have to be whole dwords, as smaller ones are stored into the dwords
+        // read around them. The shader wraps addresses past the end of the
+        // physical memory.
+        uint32_t eM_count = eM_last - eM_first + 1;
+        auto is_range_in_physical_memory = [&]() {
+          const MemExportRange& range = ranges_out.back();
+          uint32_t range_last =
+              (range.base_address_dwords << 2) + range.size_bytes - 1;
+          return xenos::CpuToGpu(range_last) == range_last;
+        };
+        auto is_stream_component = [&](uint32_t component) {
+          const ShaderValueRange& value = vector_values[component];
+          return value.low == value.high &&
+                 value.low ==
+                     regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_000_X +
+                                     stream_constant_index * 4 + component);
+        };
+        // The ends of the range may be beyond what the linear function has.
+        double index_at_min = index_value.index_factor * vertex_index_min +
+                              index_value.index_offset;
+        double index_at_max = index_value.index_factor * vertex_index_max +
+                              index_value.index_offset;
+        if (is_range_fully_written_out && is_only_range &&
+            shader.is_memexport_unconditional() && element_size_bytes &&
+            !(element_size_bytes & 3) && is_range_in_physical_memory() &&
+            eM_written == ((UINT32_C(1) << eM_count) - 1) << eM_first &&
+            index_value.is_index_linear &&
+            std::abs(index_value.index_factor) <= double(eM_count) &&
+            double(index_value.low) == std::min(index_at_min, index_at_max) &&
+            double(index_value.high) == std::max(index_at_min, index_at_max) &&
+            index_value.low >= 0x1p23f && index_value.high < 0x1p24f &&
+            is_stream_component(0) && is_stream_component(2) &&
+            is_stream_component(3)) {
+          *is_range_fully_written_out = true;
+        }
+      }
+    } else if (vector_result.storage_target ==
+               InstructionStorageTarget::kRegister) {
+      for (uint32_t i = 0; i < 4; ++i) {
+        if (step.alu_vector_components & (1 << i)) {
+          state.registers[vector_result.storage_index][i] = vector_values[i];
+        }
+      }
+    }
+    if (step.alu_scalar) {
+      if (alu.scalar_opcode != ucode::AluScalarOpcode::kRetainPrev) {
+        state.ps = scalar_value;
+      }
+      const InstructionResult& scalar_result = alu.scalar_result;
+      if (scalar_result.storage_target == InstructionStorageTarget::kRegister) {
+        if (scalar_result.is_clamped) {
+          scalar_value = SaturateShaderValueRange(scalar_value);
+        }
+        uint32_t scalar_write_mask = scalar_result.GetUsedWriteMask();
+        for (uint32_t i = 0; i < 4; ++i) {
+          if (scalar_write_mask & (1 << i)) {
+            state.registers[scalar_result.storage_index][i] = scalar_value;
+          }
+        }
+      }
     }
   }
 }
@@ -1253,7 +1960,7 @@ constexpr ResolveCopyShaderInfo
 XE_MSVC_OPTIMIZE_SMALL()
 bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
                     TraceWriter& trace_writer, uint32_t draw_resolution_scale_x,
-                    uint32_t draw_resolution_scale_y,
+                    uint32_t draw_resolution_scale_y, uint32_t edram_tile_count,
                     bool fixed_rg16_truncated_to_minus_1_to_1,
                     bool fixed_rgba16_truncated_to_minus_1_to_1,
                     ResolveInfo& info_out) {
@@ -1408,6 +2115,8 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
   assert_true(draw_resolution_scale_y <= 7);
   info_out.coordinate_info.draw_resolution_scale_x = draw_resolution_scale_x;
   info_out.coordinate_info.draw_resolution_scale_y = draw_resolution_scale_y;
+  info_out.coordinate_info.edram_tile_count_log2 =
+      xe::log2_floor(edram_tile_count);
 
   // Handle the destination.
   bool is_depth =
@@ -1437,25 +2146,16 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
     dest_format = DepthRenderTargetToTextureFormat(rb_depth_info.depth_format);
   } else {
     dest_format = xenos::TextureFormat(rb_copy_dest_info.copy_dest_format);
-    // For development feedback - not much known about these formats currently.
-    xenos::TextureFormat dest_closest_format;
     switch (dest_format) {
       case xenos::TextureFormat::k_8_A:
       case xenos::TextureFormat::k_8_B:
-        dest_closest_format = xenos::TextureFormat::k_8;
+        dest_format = xenos::TextureFormat::k_8;
         break;
       case xenos::TextureFormat::k_8_8_8_8_A:
-        dest_closest_format = xenos::TextureFormat::k_8_8_8_8;
+        dest_format = xenos::TextureFormat::k_8_8_8_8;
         break;
       default:
-        dest_closest_format = dest_format;
-    }
-    if (dest_format != dest_closest_format) {
-      XELOGW(
-          "Resolving to format {}, which is untested - treating like {}. "
-          "Report the game to Xenia developers!",
-          FormatInfo::GetName(dest_format),
-          FormatInfo::GetName(dest_closest_format));
+        break;
     }
   }
 
@@ -1631,13 +2331,14 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
   uint32_t edram_base_offset_tiles =
       base_offset_y_tiles * surface_pitch_tiles + base_offset_x_tiles;
 
-  // Write the color/depth EDRAM info.
-  bool fill_half_pixel_offset =
+  info_out.coordinate_info.fill_half_pixel_offset =
       (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) &&
       cvars::resolve_resolution_scale_fill_half_pixel_offset &&
       cvars::half_pixel_offset &&
       regs.Get<reg::PA_SU_VTX_CNTL>().pix_center ==
           xenos::PixelCenter::kD3DZero;
+
+  // Write the color/depth EDRAM info.
   int32_t exp_bias = is_depth ? 0 : rb_copy_dest_info.copy_dest_exp_bias;
   ResolveEdramInfo depth_edram_info;
   depth_edram_info.packed = 0;
@@ -1646,13 +2347,14 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
     depth_edram_info.msaa_samples = rb_surface_info.msaa_samples;
     depth_edram_info.is_depth = 1;
     // If wrapping happens, it's fine, it doesn't matter how many times and
-    // where modulo xenos::kEdramTileCount is applied in this context.
+    // where modulo the tile count is applied in this context.
+    info_out.depth_original_base =
+        rb_depth_info.depth_base & (edram_tile_count - 1);
     depth_edram_info.base_tiles =
-        rb_depth_info.depth_base + edram_base_offset_tiles;
+        (info_out.depth_original_base + edram_base_offset_tiles) &
+        (edram_tile_count - 1);
     depth_edram_info.format = uint32_t(rb_depth_info.depth_format);
     depth_edram_info.format_is_64bpp = 0;
-    depth_edram_info.fill_half_pixel_offset = uint32_t(fill_half_pixel_offset);
-    info_out.depth_original_base = rb_depth_info.depth_base;
   } else {
     info_out.depth_original_base = 0;
   }
@@ -1670,12 +2372,14 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
     color_edram_info.msaa_samples = rb_surface_info.msaa_samples;
     color_edram_info.is_depth = 0;
     // If wrapping happens, it's fine, it doesn't matter how many times and
-    // where modulo xenos::kEdramTileCount is applied in this context.
+    // where modulo the tile count is applied in this context.
+    info_out.color_original_base =
+        color_info.color_base & (edram_tile_count - 1);
     color_edram_info.base_tiles =
-        color_info.color_base + (edram_base_offset_tiles << is_64bpp);
+        (info_out.color_original_base + (edram_base_offset_tiles << is_64bpp)) &
+        (edram_tile_count - 1);
     color_edram_info.format = uint32_t(color_info.color_format);
     color_edram_info.format_is_64bpp = is_64bpp;
-    color_edram_info.fill_half_pixel_offset = uint32_t(fill_half_pixel_offset);
     color_edram_info.decode_pwl_gamma = 1;
     if ((fixed_rg16_truncated_to_minus_1_to_1 &&
          color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16) ||
@@ -1688,7 +2392,6 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
       // to create a new copy info structure with one more bit just for this).
       exp_bias = std::min(exp_bias + int32_t(5), int32_t(31));
     }
-    info_out.color_original_base = color_info.color_base;
   } else {
     info_out.color_original_base = 0;
   }
@@ -1761,12 +2464,19 @@ ResolveCopyShaderIndex ResolveInfo::GetCopyShader(
   bool gamma_decoded_source =
       !is_depth && xenos::ColorRenderTargetFormat(color_edram_info.format) ==
                        xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
+  const FormatInfo& dest_format_info =
+      *FormatInfo::Get(xenos::TextureFormat(copy_dest_info.copy_dest_format));
+  // A raw copy takes the EDRAM bits as they are, like a depth copy, into a
+  // destination of the same size.
+  bool is_raw_copy =
+      rb_copy_control.copy_command == xenos::CopyCommand::kRaw &&
+      dest_format_info.bits_per_pixel == (source_is_64bpp ? 64 : 32);
   if (rb_copy_control.copy_command == xenos::CopyCommand::kConvertTo1111) {
     assert_true(draw_resolution_scale_x == 1 && draw_resolution_scale_y == 1);
     assert_true(xenos::IsSingleCopySampleSelected(
         copy_dest_coordinate_info.copy_sample_select));
     shader = ResolveCopyShaderIndex::kDXT3AAs1111;
-  } else if (is_depth ||
+  } else if (is_depth || is_raw_copy ||
              (!gamma_decoded_source && !copy_dest_info.copy_dest_exp_bias &&
               xenos::IsSingleCopySampleSelected(
                   copy_dest_coordinate_info.copy_sample_select) &&
@@ -1784,8 +2494,6 @@ ResolveCopyShaderIndex ResolveInfo::GetCopyShader(
                                : ResolveCopyShaderIndex::kFast32bpp1x2xMSAA;
     }
   } else {
-    const FormatInfo& dest_format_info =
-        *FormatInfo::Get(xenos::TextureFormat(copy_dest_info.copy_dest_format));
     switch (dest_format_info.bits_per_pixel) {
       case 8:
         shader = ResolveCopyShaderIndex::kFull8bpp;

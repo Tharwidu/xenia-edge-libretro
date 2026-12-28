@@ -22,15 +22,6 @@
 
 #include <Psapi.h>
 
-// DirectX 12 Agility SDK opt-in. d3d12.dll reads these exports and loads
-// D3D12Core.dll from the D3D12 subfolder next to the exe.
-extern "C" {
-__declspec(dllexport) extern const UINT D3D12SDKVersion = 619;
-}
-extern "C" {
-__declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
-}
-
 static uintptr_t g_xenia_exe_base = 0;
 static size_t g_xenia_exe_size = 0;
 
@@ -179,6 +170,10 @@ static bool exception_pointers_handler(HostExceptionReport* report) {
   DWORD except_code = report->ExceptionInfo->ExceptionRecord->ExceptionCode;
 
   std::string build = (
+#ifdef XE_BUILD_VERSION
+      XE_BUILD_VERSION
+      " - "
+#endif
 #ifdef XE_BUILD_IS_PR
       "PR#" XE_BUILD_PR_NUMBER " - "
 #endif
@@ -306,7 +301,10 @@ LONG _UnhandledExceptionFilter(_EXCEPTION_POINTERS* ExceptionInfo) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
   }
-  report.DisplayExceptionMessage();
+  // Unattended, the report in the log is all anyone will see.
+  if (!xe::IsUnattended()) {
+    report.DisplayExceptionMessage();
+  }
 
   return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -316,8 +314,8 @@ LONG _UnhandledExceptionFilter(_EXCEPTION_POINTERS* ExceptionInfo) {
 // supply its positional options.
 wxIMPLEMENT_APP_NO_MAIN(xe::ui::XeniaWxApp);
 
-DEFINE_bool(enable_console, false, "Open a console window with the main window",
-            "Logging");
+DEFINE_transient_bool(enable_console, false,
+                      "Open a console window with the main window", "Logging");
 
 int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE hinstance_prev,
                     LPWSTR command_line, int show_cmd) {

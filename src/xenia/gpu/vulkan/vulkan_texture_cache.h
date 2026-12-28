@@ -220,6 +220,7 @@ class VulkanTextureCache final : public TextureCache {
 
  protected:
   bool IsScaledResolveSupportedForFormat(TextureKey key) const override;
+  bool CanLoadScaledResolvesAt1x() const override { return true; }
   bool IsSignedVersionSeparateForFormat(TextureKey key) const override;
   uint32_t GetHostFormatSwizzle(TextureKey key) const override;
 
@@ -284,10 +285,9 @@ class VulkanTextureCache final : public TextureCache {
     };
 
     // Takes ownership of the image and its memory.
-    // track_usage: if false, texture won't participate in LRU cache eviction.
     explicit VulkanTexture(VulkanTextureCache& texture_cache,
                            const TextureKey& key, VkImage image,
-                           VmaAllocation allocation, bool track_usage = true);
+                           VmaAllocation allocation);
     ~VulkanTexture();
 
     VkImage image() const { return image_; }
@@ -301,10 +301,6 @@ class VulkanTextureCache final : public TextureCache {
 
     VkImageView GetView(bool is_signed, uint32_t host_swizzle,
                         bool is_array = true);
-
-    // For 3D textures sampled as 2D - creates a 2D copy of slice 0.
-    VkImageView GetOrCreate3DAs2DImageView(bool is_signed,
-                                           uint32_t host_swizzle);
 
    private:
     union ViewKey {
@@ -366,12 +362,6 @@ class VulkanTextureCache final : public TextureCache {
     Usage usage_ = Usage::kUndefined;
 
     std::unordered_map<ViewKey, VkImageView, ViewKey::Hasher> views_;
-
-    // For 3D textures sampled as 2D - cached 2D texture loaded from slice 0.
-    // Uses a modified key (depth=1) with 3D tiling to read from guest memory.
-    std::unique_ptr<VulkanTexture> texture_3d_as_2d_;
-    VkImageView image_view_3d_as_2d_unsigned_ = VK_NULL_HANDLE;
-    VkImageView image_view_3d_as_2d_signed_ = VK_NULL_HANDLE;
   };
 
   struct VulkanTextureBinding {
@@ -400,8 +390,7 @@ class VulkanTextureCache final : public TextureCache {
       case xenos::FetchOpDimension::k1D:
       case xenos::FetchOpDimension::k2D:
         return resource_dimension == xenos::DataDimension::k1D ||
-               resource_dimension == xenos::DataDimension::k2DOrStacked ||
-               resource_dimension == xenos::DataDimension::k3D;
+               resource_dimension == xenos::DataDimension::k2DOrStacked;
       case xenos::FetchOpDimension::k3DOrStacked:
         return resource_dimension == xenos::DataDimension::k3D;
       case xenos::FetchOpDimension::kCube:
@@ -458,8 +447,8 @@ class VulkanTextureCache final : public TextureCache {
   // Compute blit moving loaded levels out of the scratch buffer into the
   // image, in place of vkCmdCopyBufferToImage - NVIDIA runs that copy at about
   // an eighth of the rate a shader writing the same bytes reaches. Covers host
-  // blocks of 4, 8 or 16 bytes, colour or block-compressed. 3D and depth keep
-  // the copy. See texture_blit_scratch_*.cs.glsl.
+  // blocks of 4, 8 or 16 bytes, colour or block-compressed. 3D keeps the copy.
+  // See texture_blit_scratch_*.cs.glsl.
   enum ScratchBlitShaderIndex {
     kScratchBlitShaderIndex32bpb,
     kScratchBlitShaderIndex64bpb,
@@ -476,6 +465,8 @@ class VulkanTextureCache final : public TextureCache {
     // Row of the staging image this level starts at - levels are stacked so a
     // whole chain dispatches without barriers between them.
     uint32_t dest_offset_y;
+    // Rows of the staging image between array layers.
+    uint32_t dest_layer_rows;
     // Extent of this level in host blocks.
     uint32_t size_blocks[2];
   };
@@ -489,7 +480,7 @@ class VulkanTextureCache final : public TextureCache {
   // Grown as needed and reused, like the command processor's scratch buffer.
   bool AcquireScratchBlitStagingImage(uint32_t shader_index, VkFormat format,
                                       uint32_t width, uint32_t height,
-                                      uint32_t layers, VkImage& image_out,
+                                      VkImage& image_out,
                                       VkImageView& view_out);
   struct ScratchBlitStagingImage {
     VkImage image = VK_NULL_HANDLE;
@@ -497,7 +488,6 @@ class VulkanTextureCache final : public TextureCache {
     VkImageView view = VK_NULL_HANDLE;
     uint32_t width = 0;
     uint32_t height = 0;
-    uint32_t layers = 0;
     // UNDEFINED until the first upload, GENERAL for the rest of its life.
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     // Size of an allocation that already failed, so it is not retried on every
@@ -513,6 +503,12 @@ class VulkanTextureCache final : public TextureCache {
   VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_{};
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_scaled_{};
+  // Resolution-scaled loads of whole 2D levels writing the blit staging image
+  // directly, without the scratch buffer and the blit. The single set has the
+  // kStorageBufferAndStorageImage layout, source at binding 0, staging image at
+  // binding 1.
+  VkPipelineLayout load_scaled_staging_pipeline_layout_ = VK_NULL_HANDLE;
+  std::array<VkPipeline, kLoadShaderCount> load_pipelines_scaled_staging_{};
 
   // Persistent descriptor binding the whole shared memory buffer
   // (kStorageBuffer layout) for compute load/store, so per-operation

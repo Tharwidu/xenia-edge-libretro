@@ -15,12 +15,15 @@
 #include <ctime>
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <wx/bitmap.h>
 #include <wx/panel.h>
 #include <wx/srchctrl.h>
+#include <wx/timer.h>
 
 #include "xenia/app/game_compat_db.h"
 #include "xenia/app/game_library.h"
@@ -39,19 +42,17 @@ class EmulatorWindow;
 class GameListPanel : public wxPanel {
  public:
   // Card grids have no column headers, so the order comes from a picker.
-  enum class SortKey { kLastPlayed, kTitle, kStatus };
+  enum class SortKey { kLastPlayed, kTitle, kStatus, kPlayersOnline };
 
   using LaunchCallback = std::function<void(const std::filesystem::path&)>;
-  using SelectionChangedCallback = std::function<void()>;
 
   GameListPanel(wxWindow* parent, EmulatorWindow* emulator_window);
   ~GameListPanel() override = default;
 
   void Reload();
+  // Shows what changed in one release since the list read it.
+  void RefreshEntry(const LibraryKey& key);
   void SetLaunchCallback(LaunchCallback cb) { launch_cb_ = std::move(cb); }
-  void SetSelectionChangedCallback(SelectionChangedCallback cb) {
-    selection_changed_cb_ = std::move(cb);
-  }
   // Returns the selected title's path, or empty if nothing selected.
   std::filesystem::path GetSelectedPath() const;
 
@@ -62,10 +63,15 @@ class GameListPanel : public wxPanel {
   // Launches the selected title via the launch callback (if one is wired).
   void ActivateSelected();
   void FocusSearch();
+  // Live sessions over the internet by title ID, none while they aren't
+  // counted.
+  void SetOnline(std::optional<std::map<uint32_t, OnlineCount>> online);
 
  private:
   struct Disc {
     std::filesystem::path path;
+    // Position in the set, 0 when unknown.
+    uint8_t number = 0;
   };
   struct Entry {
     uint32_t title_id = 0;
@@ -76,6 +82,7 @@ class GameListPanel : public wxPanel {
     std::filesystem::path path;
     std::vector<Disc> discs;
     time_t last_run_time = 0;
+    uint32_t peak_players = 0;
     // Art with the compat badge burned in, at card size. Built on demand.
     wxBitmap card;
     uint32_t achievements_total = 0;
@@ -88,6 +95,12 @@ class GameListPanel : public wxPanel {
 
   // Selected entry, or nullptr if none.
   const Entry* SelectedEntry() const;
+  // Raises the library's peak players of the titles that beat theirs.
+  void RecordPeakPlayers();
+  // None while sessions aren't counted.
+  std::optional<OnlineCount> OnlineFor(uint32_t title_id) const;
+  // The player count on a card, empty for a title nobody plays online.
+  wxString OnlineBadge(uint32_t title_id) const;
 
   // Launches `path` if it exists, else offers to browse for a replacement and
   // drops the stale `path` from the release it belonged to.
@@ -107,15 +120,19 @@ class GameListPanel : public wxPanel {
 
   void OnSearch(wxCommandEvent& event);
   void OnItemActivated(int index);
-  void OnSelectionChanged();
+  void OnSelectionChanged(bool clicked);
+  // Writes the sort key and direction to the wx config.
+  void SaveSort();
   void OnSortChanged();
   // Compat DB state for `e`, optimistically upgraded by the user's local
   // achievement progress (10%+ promotes Unknown to Gameplay; 80%+ promotes
   // anything to Playable).
   CompatState GetEntryCompatState(const Entry& e) const;
   void SortEntries();
-  // Card art at icon_size_px_ with the compat badge composited into a corner.
+  // Card art at card_size_ with the compat badge composited into a corner.
   wxBitmap MakeCard(const Entry& entry) const;
+  // Square icon cards, or cards in the covers' shape once a game has one.
+  void SetCardLayout(bool cover_cards);
 
   SortKey sort_key_ = SortKey::kLastPlayed;
   bool sort_descending_ = true;
@@ -123,7 +140,7 @@ class GameListPanel : public wxPanel {
   void Repopulate();
   void LoadTimestampsFromProfiles();
   void StartIconLoad();
-  void ProcessIconChunk(size_t start, int gen);
+  void ProcessIconChunk();
   void UpdateSearchPlaceholder();
 
   EmulatorWindow* emulator_window_;
@@ -146,19 +163,20 @@ class GameListPanel : public wxPanel {
   // Set by the pane's close button. Sorting and filtering leave it shut;
   // picking a game clears it.
   bool info_pane_closed_ = false;
+  wxTimer pane_open_timer_;
   // Survives the entries_ rebuild so sort/filter/reload can restore the row.
   LibraryKey selected_key_;
   std::vector<Entry> entries_;
   std::vector<size_t> visible_indices_;
+  std::optional<std::map<uint32_t, OnlineCount>> online_;
   LaunchCallback launch_cb_;
-  SelectionChangedCallback selection_changed_cb_;
   std::string filter_lower_;
-  // Bumped on each Reload so in-flight icon-load chunks abort.
-  int icon_load_generation_ = 0;
-  // Resolved at construction time from the panel's monitor; used for sizing
-  // bitmaps, column widths, and the row height so the list grows with the
-  // current display's DPI scale.
-  int icon_size_px_ = 0;
+  // The visible row ProcessIconChunk makes the next card for, the row count
+  // once every card is made.
+  size_t icon_load_next_ = 0;
+  // Card art size in device pixels for the panel's monitor.
+  wxSize card_size_;
+  bool cover_cards_ = false;
   wxBitmap not_played_placeholder_;
   std::array<wxBitmap, 5> compat_balls_;
 };

@@ -103,14 +103,13 @@ jobs:
         with:
           submodules: recursive
 
-      # MSVC environment: meson must detect cl for the spirv_to_dxil build,
-      # and clang-cl needs the MSVC headers/libs + Windows SDK.
+      # clang-cl needs the MSVC headers/libs + Windows SDK.
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
       - name: Install build tools
-        run: pip install meson mako ninja pyyaml
+        run: pip install ninja pyyaml
 
       # The runner has no Vulkan SDK; the core only needs an import library
       # for the loader (headers come from third_party/Vulkan-Headers).
@@ -209,22 +208,11 @@ jobs:
           # The .info description points users at this document.
           New-Item -ItemType Directory dist/docs | Out-Null
           Copy-Item docs/libretro-configuration.md dist/docs/
-          # Bundle the DirectX 12 runtime so the (faster) D3D12 backend works
-          # out of the box. Pinned versions must match the D3D12SDKVersion (619)
-          # the code expects; the core auto-falls back to Vulkan if absent.
-          New-Item -ItemType Directory dist/D3D12 | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2602.24/dxc_2026_05_27.zip" -OutFile dxc.zip
-          Expand-Archive dxc.zip -DestinationPath dxc
-          Copy-Item dxc/bin/x64/dxil.dll dist/D3D12/
-          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.619.3" -OutFile agility.zip
-          Expand-Archive agility.zip -DestinationPath agility
-          Copy-Item agility/build/native/bin/x64/D3D12Core.dll dist/D3D12/
           @'
           xenia_edge_libretro.dll  -> RetroArch\cores\
           xenia_edge_libretro.info -> RetroArch\info\
           config\ (folder)         -> merge into RetroArch\config\
           system\ (folder)         -> merge into RetroArch\system\
-          D3D12\ (folder)          -> next to retroarch.exe (RetroArch root)
 
           The config folder holds a per-core override that stops the left stick
           from doubling as the d-pad (which otherwise scrolls menus while you
@@ -236,9 +224,8 @@ jobs:
           one to run (system\xenia\config\<TITLEID>.config.toml; each file says
           why). Merge it in the same way.
 
-          The D3D12 folder enables the faster Direct3D 12 backend and is used
-          automatically when present. Without it, the core falls back to the
-          self-contained Vulkan backend on its own.
+          Rendering is Vulkan only: the GPU driver must support it. A D3D12
+          folder left by an older release is unused and can be deleted.
 
           CONFIGURING
           Three separate mechanisms change how a game runs: core options, the

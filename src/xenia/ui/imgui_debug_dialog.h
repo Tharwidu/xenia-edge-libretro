@@ -55,14 +55,14 @@ class ImGuiDebugDialog : public ImGuiGamepadDialog {
   void ClearGpuCaches();
 
   // Setting change handlers
-  void ApplyBoolSetting(const char* section, const char* cvar_name, bool value,
+  void ApplyBoolSetting(const char* cvar_name, bool value,
                         bool clear_gpu_caches = false);
-  void ApplyInt32Setting(const char* section, const char* cvar_name,
-                         int32_t value, bool clear_gpu_caches = false);
-  void ApplyUint32Setting(const char* section, const char* cvar_name,
-                          uint32_t value, bool clear_gpu_caches = false);
-  void ApplyDoubleSetting(const char* section, const char* cvar_name,
-                          double value, bool clear_gpu_caches = false);
+  void ApplyInt32Setting(const char* cvar_name, int32_t value,
+                         bool clear_gpu_caches = false);
+  void ApplyUint32Setting(const char* cvar_name, uint32_t value,
+                          bool clear_gpu_caches = false);
+  void ApplyDoubleSetting(const char* cvar_name, double value,
+                          bool clear_gpu_caches = false);
 
   void ApplyAnisoOverride(int32_t value);
   void ApplyOQLowerThreshold();
@@ -77,29 +77,29 @@ class ImGuiDebugDialog : public ImGuiGamepadDialog {
   // Cached settings values.
   // Common Overrides
   int32_t anisotropic_override_;
+  bool texture_float16_byte_filter_;
   bool gpu_allow_invalid_fetch_constants_;
-  bool gpu_3d_to_2d_texture_;
   bool half_pixel_offset_;
-  bool force_depth_clamp_;
   bool submit_on_primary_buffer_end_;
   int32_t occlusion_query_fake_lower_threshold_;
   int32_t occlusion_query_fake_upper_threshold_;
+  bool occlusion_query_viz_;
   // Presentation / Display
   bool present_letterbox_;
   // Resolution Scaling / Resolve
   bool readback_resolve_;
   bool draw_resolution_scaled_texture_offsets_;
+  bool draw_resolution_native_distortion_lod_;
+  bool draw_resolution_scale_learn_downsamples_;
   bool readback_resolve_half_pixel_offset_;
   bool resolve_resolution_scale_fill_half_pixel_offset_;
   // Shader / Driver Workarounds
   bool use_fuzzy_alpha_epsilon_;
-  bool precise_interpolation_;
+  bool vulkan_precise_interpolation_;
   // EDRAM / Draw Heuristics
   bool execute_unclipped_draw_vs_on_cpu_;
-  bool execute_unclipped_draw_vs_on_cpu_for_psi_render_backend_;
   bool execute_unclipped_draw_vs_on_cpu_with_scissor_;
   bool mrt_edram_used_range_clamp_to_min_;
-  bool value_convert_7e3_8888_reuse_;
   // Depth / Precision
   bool depth_bias_shader_offset_;
   bool depth_float24_convert_in_pixel_shader_;
@@ -129,6 +129,10 @@ class ImGuiDebugDialog : public ImGuiGamepadDialog {
   bool disassemble_pm4_;
   bool log_guest_driven_gpu_register_written_values_;
   bool log_ringbuffer_kickoff_initiator_bts_;
+
+  // Scale and display size the window geometry was last applied for.
+  float last_font_size_ = 0.0f;
+  ImVec2 last_display_size_;
 
   char filter_buffer_[64] = {};
   char occlusion_query_fake_lower_threshold_buffer_[32] = {};

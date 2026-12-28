@@ -10,6 +10,7 @@
 #ifndef XENIA_KERNEL_XNOTIFYLISTENER_H_
 #define XENIA_KERNEL_XNOTIFYLISTENER_H_
 
+#include <map>
 #include <memory>
 #include <unordered_map>
 
@@ -28,7 +29,8 @@ union XNotificationKey {
     uint32_t local_id : 16;
     uint32_t version : 9;
     uint32_t mask_index : 6;
-    uint32_t : 1;
+    // Only system listeners get these.
+    uint32_t system_only : 1;
   };
 
   constexpr XNotificationKey(
@@ -53,13 +55,12 @@ class XNotifyListener : public XObject {
 
   void Initialize(uint64_t mask, uint32_t is_system, uint32_t max_version);
 
-  void EnqueueNotification(XNotificationID id, uint32_t data);
+  // Queues |id| with |data|. Unless |signal| is false, a wait on the
+  // listener then returns.
+  void EnqueueNotification(XNotificationID id, uint32_t data,
+                           bool signal = true);
   bool DequeueNotification(XNotificationID* out_id, uint32_t* out_data);
   bool DequeueNotification(XNotificationID id, uint32_t* out_data);
-
-  bool Save(ByteStream* stream) override;
-  static object_ref<XNotifyListener> Restore(KernelState* kernel_state,
-                                             ByteStream* stream);
 
  protected:
   xe::threading::WaitHandle* GetWaitHandle() override {
@@ -67,9 +68,16 @@ class XNotifyListener : public XObject {
   }
 
  private:
+  using Notifications =
+      std::map<uint32_t, std::pair<XNotificationID, uint32_t>>;
+
+  void RemoveNotification(Notifications::iterator it);
+
   std::unique_ptr<xe::threading::Event> wait_handle_;
   xe::global_critical_region global_critical_region_;
-  std::vector<std::pair<XNotificationID, uint32_t>> notifications_;
+  // One entry per notification, keyed by its area and number, so the map's
+  // order is the order they're read in.
+  Notifications notifications_;
   uint64_t mask_ = 0;
   uint32_t is_system_ = 0;
   uint32_t max_version_ = 0;

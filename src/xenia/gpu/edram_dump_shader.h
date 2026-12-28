@@ -23,8 +23,7 @@ namespace gpu {
 // Emits the compute shader that copies a host render target's samples into the
 // EDRAM buffer in guest tile layout, the first half of a resolve on the host
 // render target path. Backend-independent: the result is SPIR-V, which Vulkan
-// consumes directly and Metal takes through spirv_to_dxil and Apple's Metal
-// Shader Converter.
+// consumes directly and Metal compiles to AIR with spirv2air.
 //
 // With EdramDumpShaderKey::direct_resolve, the same shader stores into the
 // resolve destination in the guest texture layout instead, doing in one pass
@@ -199,6 +198,9 @@ struct EdramDumpShaderOptions {
   // against.
   uint32_t resolution_scale_x = 1;
   uint32_t resolution_scale_y = 1;
+
+  // The EDRAM tile count the tile addressing wraps at.
+  uint32_t edram_tile_count = xenos::kEdramTileCount;
 
   // Whether the host can give 2x MSAA render targets real 2-sample attachments
   // rather than emulating them on 4-sample ones, which decides where guest 2x

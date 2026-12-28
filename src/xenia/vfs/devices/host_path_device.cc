@@ -9,6 +9,10 @@
 
 #include "xenia/vfs/devices/host_path_device.h"
 
+#include <algorithm>
+#include <limits>
+#include <system_error>
+
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -64,8 +68,8 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
 
 namespace {
 
-// Content-type folders are named with an 8-digit hex value (e.g. 00000001).
-bool IsContentTypeName(const std::string& name) {
+// Title and content-type folders are named with an 8-digit hex value.
+bool IsHexIdName(const std::string& name) {
   if (name.size() != 8) {
     return false;
   }
@@ -77,6 +81,13 @@ bool IsContentTypeName(const std::string& name) {
     }
   }
   return true;
+}
+
+// Whether |entry| is a content-type folder (e.g. 00000001), which only a
+// title's folder holds.
+bool IsContentTypeFolder(const Entry* entry) {
+  return IsHexIdName(entry->name()) && entry->parent() &&
+         IsHexIdName(entry->parent()->name());
 }
 
 // A single-file content package is a directory holding one payload file. The
@@ -127,7 +138,41 @@ uint64_t StfsSingleFileContainerSize(uint64_t payload_size) {
   return kHeaderSize + block * kBlockSize;
 }
 
+// A failed space() reports all ones, which would read as unlimited space.
+std::filesystem::space_info QueryHostSpace(const std::filesystem::path& path) {
+  std::error_code ec;
+  auto space = std::filesystem::space(path, ec);
+  if (ec) {
+    XELOGW("HostPathDevice: unable to query the space of {}: {}",
+           xe::strip_pii(xe::path_to_utf8(path)), ec.message());
+    return {};
+  }
+  return space;
+}
+
+uint32_t BytesToUnits(uintmax_t bytes, const Device& device) {
+  uintmax_t unit_size = uintmax_t(device.sectors_per_allocation_unit()) *
+                        device.bytes_per_sector();
+  return uint32_t(std::min<uintmax_t>(bytes / unit_size,
+                                      std::numeric_limits<uint32_t>::max()));
+}
+
 }  // namespace
+
+uint32_t HostPathDevice::total_allocation_units() const {
+  return BytesToUnits(QueryHostSpace(host_path_).capacity, *this);
+}
+
+uint32_t HostPathDevice::available_allocation_units() const {
+  return BytesToUnits(QueryHostSpace(host_path_).available, *this);
+}
+
+Entry* HostPathDevice::AddEntry(HostPathEntry* parent,
+                                std::unique_ptr<HostPathEntry> entry) {
+  auto global_lock = global_critical_region_.Acquire();
+  parent->children_.push_back(std::move(entry));
+  return parent->children_.back().get();
+}
 
 void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
   std::vector<std::filesystem::path> ancestors;
@@ -146,7 +191,7 @@ void HostPathDevice::PopulateEntry(
         XELOGW(
             "HostPathDevice: {} is already on the path being walked; not "
             "following it again",
-            xe::path_to_utf8(parent_entry->host_path()));
+            xe::strip_pii(xe::path_to_utf8(parent_entry->host_path())));
         return;
       }
     }
@@ -167,7 +212,7 @@ void HostPathDevice::PopulateEntry(
     // sees the save instead of an empty directory.
     if (collapse_content_packages_ &&
         child_info.type == xe::filesystem::FileInfo::Type::kDirectory &&
-        IsContentTypeName(parent_entry->name())) {
+        IsContentTypeFolder(parent_entry)) {
       const auto package_dir = parent_entry->host_path() / child_info.name;
       xe::filesystem::FileInfo payload;
       if (ResolveSinglePackagePayload(package_dir, payload)) {

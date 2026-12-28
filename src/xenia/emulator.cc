@@ -12,12 +12,13 @@
 #include "xenia/emulator.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
+#include <utility>
 #include "config.h"
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
-#include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/debugging.h"
@@ -40,14 +41,27 @@
 #include "xenia/hid/input_system.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/smc.h"
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/voice_devices.h"
 #include "xenia/kernel/xam/achievement_manager.h"
+#include "xenia/kernel/xam/content_manager.h"
+#include "xenia/kernel/xam/indie_game.h"
+#include "xenia/kernel/xam/live_friends.h"
+#include "xenia/kernel/xam/system_manifest.h"
+#include "xenia/kernel/xam/title_image_device.h"
 #include "xenia/kernel/xam/ui/disc_swap_ui.h"
+#include "xenia/kernel/xam/xam_content_device.h"
 #include "xenia/kernel/xam/xam_module.h"
+#include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xam/xdbf/spa_info.h"
 #include "xenia/kernel/xbdm/xbdm_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
+#include "xenia/kernel/xconfig.h"
+#include "xenia/kernel/xfile.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/ui/file_picker.h"
@@ -63,9 +77,13 @@
 #include "xenia/vfs/devices/xcontent_container_device.h"
 #include "xenia/vfs/entry.h"
 #include "xenia/vfs/file.h"
+#include "xenia/vfs/iso_metadata.h"
+#include "xenia/vfs/stfs_metadata.h"
 #include "xenia/vfs/virtual_file_system.h"
 #include "xenia/vfs/xbe_metadata.h"
+#include "xenia/vfs/xbox_original_data.h"
 #include "xenia/vfs/xex_metadata.h"
+#include "xenia/vfs/zar_metadata.h"
 
 #if XE_ARCH_AMD64
 #include "xenia/cpu/backend/x64/x64_backend.h"
@@ -99,6 +117,11 @@ DEFINE_CVar(launch_xbox_disc, "",
             "Used internally for title-to-title launches.",
             "General", true, std::string);
 
+DEFINE_CVar(launch_package, "",
+            "Package on the disc that a title restart request runs from. "
+            "Used internally for title-to-title launches.",
+            "General", true, std::string);
+
 DEFINE_bool(dump_xex, false, "Dump the main XEX to current directory on launch",
             "General");
 
@@ -122,10 +145,12 @@ DEFINE_bool(allow_game_relative_writes, false,
 // Emulator rather than in xenia_main.cc - the trace dumps, trace viewers and
 // demos all host an Emulator without linking the app.
 #if XE_PLATFORM_WIN32
-#define APU_OPTIONS "[xaudio2, sdl, nop]"
-#define GPU_OPTIONS "[d3d12, vulkan, null]"
-DEFINE_string(apu, "xaudio2", "Audio system. Use: " APU_OPTIONS, "APU");
-DEFINE_string(gpu, "d3d12", "Graphics system. Use: " GPU_OPTIONS, "GPU");
+#define APU_OPTIONS "[sdl, nop]"
+#define GPU_OPTIONS "[vulkan, null]"
+DEFINE_string(apu, "sdl", "Audio system. Use: " APU_OPTIONS, "APU");
+UPDATE_from_string(apu, 2026, 12, 24, 17, "xaudio2");
+DEFINE_string(gpu, "vulkan", "Graphics system. Use: " GPU_OPTIONS, "GPU");
+UPDATE_from_string(gpu, 2026, 11, 30, 1, "d3d12");
 #elif XE_PLATFORM_MAC
 #define APU_OPTIONS "[sdl, nop]"
 #define GPU_OPTIONS "[metal, vulkan, null]"
@@ -139,14 +164,7 @@ DEFINE_string(gpu, "vulkan", "Graphics system. Use: " GPU_OPTIONS, "GPU");
 #endif
 
 DECLARE_bool(allow_plugins);
-
-DEFINE_bool(mount_scratch, false, "Enable scratch mount", "Storage");
-
-DEFINE_bool(mount_cache, true, "Enable cache mount", "Storage");
-UPDATE_from_bool(mount_cache, 2024, 8, 31, 20, false);
-
-DEFINE_bool(mount_memory_unit, false, "Enable memory unit (MU) mount",
-            "Storage");
+DECLARE_bool(in_process_title_relaunch);
 
 DEFINE_path(xefu_path, "",
             "Folder with XeFu, the Xbox 360's original Xbox emulator: xbox.xex "
@@ -164,7 +182,7 @@ DEFINE_string(xefu_launcher, "xbox.xex",
               "game.",
               "General");
 
-DECLARE_bool(force_mount_devkit);
+DEFINE_bool(force_mount_devkit, false, "Force devkit mount", "Storage");
 
 DEFINE_int32(priority_class, 0,
              "Forces Xenia to use different process priority than default one. "
@@ -196,15 +214,14 @@ Emulator::Emulator(const std::filesystem::path& command_line,
       audio_media_player_(),
       graphics_system_(),
       input_system_(),
+      voice_devices_(std::make_unique<kernel::VoiceDevices>(this)),
       export_resolver_(),
       file_system_(),
       kernel_state_(),
       main_thread_(),
       title_id_(std::nullopt),
       game_info_database_(),
-      paused_(false),
-      restoring_(false),
-      restore_fence_() {
+      live_friends_(std::make_unique<kernel::xam::LiveFriends>()) {
   if (cvars::priority_class != 0) {
     if (SetProcessPriorityClass(cvars::priority_class)) {
       XELOGI("Higher priority class request: Successful. New priority: {}",
@@ -216,7 +233,9 @@ Emulator::Emulator(const std::filesystem::path& command_line,
   // Show a disclaimer that links to the quickstart
   // guide the first time they ever open the emulator
   uint64_t persistent_flags = GetPersistentEmulatorFlags();
-  if (!(persistent_flags & EmulatorFlagDisclaimerAcknowledged)) {
+  // Unattended, it waits for a later run with someone there to read it.
+  if (!(persistent_flags & EmulatorFlagDisclaimerAcknowledged) &&
+      !xe::IsUnattended()) {
     if ((MessageBoxW(
              nullptr,
              L"DISCLAIMER: Xenia is not for enabling illegal activity, and "
@@ -263,11 +282,12 @@ void Emulator::Shutdown() {
   // Keep input_system_ alive across relaunch — it's bound to the persistent
   // window and SDL requires init/quit on the same thread.
   if (!relaunching_) {
+    voice_devices_.reset();
     input_system_.reset();
   }
   graphics_system_.reset();
-  audio_system_.reset();
   audio_media_player_.reset();
+  audio_system_.reset();
 
   kernel_state_.reset();
   file_system_.reset();
@@ -284,7 +304,7 @@ void Emulator::Shutdown() {
   title_name_.clear();
   title_version_.clear();
   game_info_database_.reset();
-  paused_ = false;
+  boot_animation_requested_ = false;
 
   XELOGI("Emulator::Shutdown: teardown complete");
 }
@@ -328,10 +348,6 @@ X_STATUS Emulator::Setup(
   Clock::SetGuestSystemTime(Clock::QueryHostSystemTime());
   // This can be adjusted dynamically, as well.
   Clock::set_guest_time_scalar(cvars::time_scalar);
-
-  // Before we can set thread affinity we must enable the process to use all
-  // logical processors.
-  xe::threading::EnableAffinityConfiguration();
 
   XELOGI("{}: Initializing Memory...", __func__);
   // Create memory system first, as it is required for other systems.
@@ -397,6 +413,10 @@ X_STATUS Emulator::Setup(
     }
   }
 
+  if (!host_media_session_) {
+    host_media_session_ = apu::HostMediaSession::Create();
+  }
+
   // Add inputSystem to UI (if imgui is enabled)
   if (imgui_drawer_) {
     imgui_drawer_->LoadInputSystem(input_system_.get());
@@ -406,11 +426,13 @@ X_STATUS Emulator::Setup(
   // Bring up the virtual filesystem used by the kernel.
   file_system_ = std::make_unique<xe::vfs::VirtualFileSystem>();
 
-  patcher_ = std::make_unique<xe::patcher::Patcher>(storage_root_ / "patches");
+  patcher_ = std::make_unique<xe::patcher::Patcher>(patches_path());
 
   XELOGI("{}: Initializing Kernel...", __func__);
   // Shared kernel state.
   kernel_state_ = std::make_unique<xe::kernel::KernelState>(this);
+  // Its profile manager signed in the configured profiles without notifying.
+  on_signin_changed();
 #define LOAD_KERNEL_MODULE(t) \
   static_cast<void>(kernel_state_->LoadKernelModule<kernel::t>())
   // HLE kernel modules.
@@ -475,7 +497,7 @@ X_STATUS Emulator::SetupSubsystems() {
       return result;
     }
     audio_media_player_ = std::make_unique<apu::AudioMediaPlayer>(
-        audio_system_.get(), kernel_state_.get());
+        audio_system_.get(), kernel_state_.get(), host_media_session_.get());
     audio_media_player_->Setup();
   }
 
@@ -603,6 +625,11 @@ void Emulator::SetPersistentEmulatorFlags(uint64_t new_flags) {
 X_STATUS Emulator::MountPath(const std::filesystem::path& path,
                              const std::string_view mount_path) {
   auto device = CreateVfsDevice(path, mount_path);
+  return MountDevice(std::move(device), mount_path);
+}
+
+X_STATUS Emulator::MountDevice(std::unique_ptr<vfs::Device> device,
+                               const std::string_view mount_path) {
   if (!device || !device->Initialize()) {
     XELOGE(
         "Unable to mount the selected file, it is an unsupported format or "
@@ -706,7 +733,8 @@ Emulator::FileSignatureType Emulator::GetFileSignature(
     return FileSignatureType::XISO;
   }
 
-  XELOGE("{}: {} ({:08X})", __func__, path.extension(), magic_value);
+  XELOGE("{}: {} ({:08X})", __func__,
+         xe::strip_pii(xe::path_to_utf8(path.extension())), magic_value);
   return FileSignatureType::Unknown;
 }
 
@@ -718,18 +746,36 @@ static bool IsXboxOriginalDisc(const std::filesystem::path& path) {
          vfs::FindXboxOriginalXbe(mmap->data(), mmap->size()).has_value();
 }
 
-X_STATUS Emulator::LaunchPath(const std::filesystem::path& path) {
+X_STATUS Emulator::LaunchPath(const std::filesystem::path& path,
+                              std::string_view package_path) {
   // A relaunch must not tear down what this mounts into and loads from.
   std::lock_guard<std::recursive_mutex> launch_lock(launch_mutex_);
   // Remember for relaunch fallback
   if (!path.empty()) {
     last_launch_path_ = path;
+    last_launch_package_ = package_path;
   }
   if (!KeepsXboxGame(path)) {
     EjectXboxGame();
   }
   // A file an earlier launch missed says nothing about this one.
   missing_xefu_file_.clear();
+  indie_package_.reset();
+  // The drive starts empty.
+  {
+    std::lock_guard<std::mutex> lock(inserted_disc_mutex_);
+    inserted_disc_.reset();
+  }
+
+  if (!package_path.empty()) {
+    return LaunchDiscPackage(path, package_path);
+  }
+
+  // A folder is an indie game's extracted package.
+  std::error_code ec;
+  if (std::filesystem::is_directory(path, ec)) {
+    return LaunchIndieGame(path);
+  }
 
   X_STATUS mount_result = X_STATUS_SUCCESS;
 
@@ -751,6 +797,13 @@ X_STATUS Emulator::LaunchPath(const std::filesystem::path& path) {
       if (header && header->content_metadata.content_type.get() ==
                         XContentType::kXboxTitle) {
         return LaunchXboxOriginal(path, "default.xbe");
+      }
+      if (header &&
+          header->content_metadata.content_type.get() ==
+              XContentType::kMarketplaceContent &&
+          header->content_metadata.execution_info.title_id.get() ==
+              kernel::kXN_2002) {
+        return LaunchIndieGame(path);
       }
       mount_result = MountPath(path, "\\Device\\Package_0");
       return mount_result ? mount_result : LaunchStfsContainer(path);
@@ -809,6 +862,16 @@ X_STATUS Emulator::LaunchXexFile(const std::filesystem::path& path) {
   // Launch the game.
   auto fs_path = fmt::format("{}\\", kDefaultGameSymbolicLink) +
                  xe::path_to_utf8(file_name);
+  // A folder holding its own xam is the title's flash even with system files
+  // installed.
+  std::string package_root;
+  if (file_system_->FindSymbolicLink(kDefaultGameSymbolicLink, package_root) &&
+      (file_system_->ResolvePath(
+           fmt::format("{}\\xam.xex", kDefaultGameSymbolicLink)) ||
+       file_system_->ResolvePath(
+           fmt::format("{}\\$flash_xam.xex", kDefaultGameSymbolicLink)))) {
+    file_system_->RegisterSymbolicLink("\\SystemRoot", package_root);
+  }
   X_STATUS result = CompleteLaunch(path, fs_path);
 
   if (XFAILED(result)) {
@@ -816,34 +879,7 @@ X_STATUS Emulator::LaunchXexFile(const std::filesystem::path& path) {
   }
 
   SetDeploymentType(XDeploymentType::kInstalledToHDD);
-
-  if (!kernel::IsSystemTitle(kernel_state_->title_id())) {
-    return result;
-  }
-
-  const std::string mount_path =
-      utf8::find_base_guest_path(kernel_state_->GetExecutableModule()->path());
-
-  // System related symlinks. This should point to dashboard location in the
-  // future.
-  file_system_->RegisterSymbolicLink("\\SystemRoot", mount_path);
-
-  auto module = kernel_state_->LoadUserModule("xam.xex");
-
-  if (!module) {
-    module = kernel_state_->LoadUserModule("$flash_xam.xex");
-  }
-
-  // The title is running by now, so a failure here doesn't fail the launch.
-  if (module) {
-    const X_STATUS xam_result =
-        kernel_state_->FinishLoadingUserModule(module, false);
-    if (XFAILED(xam_result)) {
-      XELOGE("Failed to load the system xam module: {:08X}", xam_result);
-    }
-  }
-
-  return X_STATUS_SUCCESS;
+  return result;
 }
 
 X_STATUS Emulator::LaunchDiscImage(const std::filesystem::path& path) {
@@ -866,6 +902,151 @@ void Emulator::InsertXboxGame(const std::filesystem::path& path) {
   xbox_game_ = vfs::ExtractXbeMetadata(path);
 }
 
+// The drive's device.
+constexpr std::string_view kDiscDrivePath = "\\Device\\Cdrom0";
+
+std::optional<Emulator::InsertedDisc> Emulator::inserted_disc() const {
+  std::lock_guard<std::mutex> lock(inserted_disc_mutex_);
+  return inserted_disc_;
+}
+
+bool Emulator::UsesEmulatedDrive() const {
+  if (!kernel::IsSystemTitle(kernel_state_->title_id())) {
+    return false;
+  }
+  // A system title launched from a disc keeps that disc.
+  const bool drive_empty = !file_system_->GetDevice(kDiscDrivePath);
+  std::lock_guard<std::mutex> lock(inserted_disc_mutex_);
+  return inserted_disc_ || drive_empty;
+}
+
+void Emulator::ChangeDisc() {
+  // The tray is open already, waiting on the disc being picked.
+  if (picking_disc_.exchange(true)) {
+    return;
+  }
+  EjectDisc();
+  // The title runs on while the app picks, so it sees the drive go empty
+  // between the two discs.
+  const uint64_t launch = relaunch_requests_.load();
+  const auto close_tray = [this]() {
+    kernel_state_->smc()->SetTrayState(X_DVD_TRAY_STATE::CLOSED);
+    picking_disc_ = false;
+  };
+  if (!disc_picker_ || !display_window_ ||
+      !display_window_->app_context().CallInUIThread(
+          [this, close_tray, launch]() {
+            const std::filesystem::path path = disc_picker_();
+            // The pick is dropped for a title launched meanwhile. A launch
+            // under way holds the lock while it waits on this thread.
+            std::unique_lock<std::recursive_mutex> lock(launch_mutex_,
+                                                        std::try_to_lock);
+            if (!lock.owns_lock() || relaunch_requests_.load() != launch) {
+              picking_disc_ = false;
+              return;
+            }
+            if (!path.empty()) {
+              InsertDisc(path);
+            }
+            close_tray();
+          })) {
+    close_tray();
+  }
+}
+
+void Emulator::EjectDisc() {
+  {
+    std::lock_guard<std::mutex> lock(inserted_disc_mutex_);
+    inserted_disc_.reset();
+  }
+  // So nothing opens or mounts from the disc while it goes away.
+  auto global_lock = global_critical_region::AcquireDirect();
+  const vfs::Device* device = file_system_->GetDevice(kDiscDrivePath);
+  if (!device) {
+    return;
+  }
+  for (const auto& file :
+       kernel_state_->object_table()->GetObjectsByType<kernel::XFile>(
+           kernel::XObject::Type::File)) {
+    if (file->entry()->device() == device) {
+      file->ReleaseHandle();
+    }
+  }
+  kernel_state_->content_manager()->ClosePackagesMountedFrom(device);
+  file_system_->UnregisterDevice(kDiscDrivePath);
+}
+
+bool Emulator::InsertDisc(const std::filesystem::path& path) {
+  auto device = CreateVfsDevice(path, kDiscDrivePath);
+  if (!device || !device->Initialize()) {
+    XELOGE("Unable to put {} in the drive, it is an unsupported format",
+           xe::strip_pii(xe::path_to_utf8(path)));
+    return false;
+  }
+  InsertedDisc disc{path};
+  std::optional<vfs::XbeMetadata> xbe;
+  switch (GetFileSignature(path)) {
+    case FileSignatureType::XISO:
+      if (auto xex = vfs::ExtractIsoMetadata(path)) {
+        disc.title_id = xex->title_id;
+      } else {
+        xbe = vfs::ExtractXbeMetadata(path);
+      }
+      break;
+    case FileSignatureType::ZAR:
+      if (auto xex = vfs::ExtractZarMetadata(path)) {
+        disc.title_id = xex->title_id;
+      }
+      break;
+    case FileSignatureType::LIVE:
+    case FileSignatureType::CON:
+    case FileSignatureType::PIRS:
+      if (auto stfs = vfs::ExtractStfsMetadata(path)) {
+        disc.title_id = stfs->title_id;
+        // An original Xbox package names the game its executable is.
+        if (stfs->content_type == uint32_t(XContentType::kXboxTitle)) {
+          xbe = vfs::ExtractXbeMetadata(path);
+        }
+      }
+      break;
+    case FileSignatureType::XBE:
+      xbe = vfs::ExtractXbeMetadata(path);
+      break;
+    default:
+      if (auto xex = vfs::ExtractXexMetadata(path)) {
+        disc.title_id = xex->title_id;
+      }
+      break;
+  }
+  if (xbe) {
+    disc.title_id = xbe->title_id;
+    disc.xbox_original = true;
+  }
+  file_system_->RegisterDevice(std::move(device));
+  XELOGI("Put {:08X} in the drive", disc.title_id);
+  std::lock_guard<std::mutex> lock(inserted_disc_mutex_);
+  inserted_disc_ = std::move(disc);
+  return true;
+}
+
+std::optional<vfs::XbeMetadata> Emulator::running_xbe() const {
+  std::lock_guard<std::mutex> lock(running_xbe_mutex_);
+  return running_xbe_;
+}
+
+void Emulator::SetRunningXbe(vfs::XbeMetadata xbe) {
+  {
+    std::lock_guard<std::mutex> lock(running_xbe_mutex_);
+    // A title opens its data folder more than once as it starts.
+    if (running_xbe_ && running_xbe_->title_id == xbe.title_id &&
+        running_xbe_->version == xbe.version) {
+      return;
+    }
+    running_xbe_ = std::move(xbe);
+  }
+  on_title_name_change();
+}
+
 bool Emulator::KeepsXboxGame(const std::filesystem::path& path) const {
   // XeFu launches from its own folder.
   std::error_code error;
@@ -873,9 +1054,13 @@ bool Emulator::KeepsXboxGame(const std::filesystem::path& path) const {
 }
 
 // Whether an executable is xbox.xex, which picks the XeFu build for a game.
-// The builds share its title ID but not its original PE name.
+// The builds share its title ID but not its bounding path, and older xbox.xex
+// releases have no original PE name.
 static bool IsXeFuDispatcher(const std::optional<vfs::XexMetadata>& xex) {
-  return xex && xe::utf8::equal_case(xex->module_name, "xboxc.exe");
+  return xex &&
+         xe::utf8::equal_case(
+             xex->bounding_path,
+             "\\Device\\Harddisk0\\SystemPartition\\Compatibility\\xbox.xex");
 }
 
 X_STATUS Emulator::LaunchXboxOriginal(const std::filesystem::path& path,
@@ -885,7 +1070,7 @@ X_STATUS Emulator::LaunchXboxOriginal(const std::filesystem::path& path,
   const std::filesystem::path launcher = xefu_path() / cvars::xefu_launcher;
   if (!std::filesystem::is_regular_file(launcher)) {
     XELOGE("Original Xbox games run through XeFu, which needs {} in {}",
-           cvars::xefu_launcher, xe::path_to_utf8(xefu_path()));
+           cvars::xefu_launcher, xe::strip_pii(xe::path_to_utf8(xefu_path())));
     // Somewhere for the user to copy XeFu to.
     std::error_code create_error;
     std::filesystem::create_directories(xefu_path(), create_error);
@@ -920,6 +1105,74 @@ X_STATUS Emulator::LaunchXboxOriginal(const std::filesystem::path& path,
   return result ? result : LaunchXexFile(launcher);
 }
 
+X_STATUS Emulator::LaunchIndieGame(const std::filesystem::path& path) {
+  // The XNA title launcher runs the package its launch data names. One outside
+  // the launcher's content, or with a name it can't take, goes by a game
+  // library name.
+  const auto package = path.has_filename() ? path : path.parent_path();
+  auto game = kernel::xam::ReadIndieGame(package);
+  if (!game) {
+    XELOGE("{} isn't an indie game", xe::strip_pii(xe::path_to_utf8(package)));
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  std::error_code ec;
+  const bool installed = std::filesystem::equivalent(
+      package.parent_path(), kernel_state_->content_manager()->IndieGamesPath(),
+      ec);
+  // An extracted package's license is in the header file its install wrote.
+  if (!installed && std::filesystem::is_directory(package, ec)) {
+    XELOGE("The indie game folder {} only runs from where it was installed",
+           xe::strip_pii(xe::path_to_utf8(package)));
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  constexpr uint32_t kDeviceId =
+      static_cast<uint32_t>(kernel::xam::DummyDeviceId::HDD);
+  const std::string file_name = xe::path_to_utf8(package.filename());
+  std::vector<uint8_t> launch_data;
+  if (installed &&
+      kernel::xam::ContentManager::IsValidPackageFileName(file_name)) {
+    launch_data = kernel::xam::MakeIndieGameLaunchData(file_name, kDeviceId);
+  }
+  const bool library_name = launch_data.empty();
+  if (library_name) {
+    launch_data = kernel::xam::MakeIndieGameLaunchData(
+        kernel::xam::ContentManager::LibraryContentFileName(game->title_id, 0),
+        kDeviceId);
+  }
+  constexpr std::string_view kLauncherName = "xna_titlelauncher.xex";
+  const auto sysext = system_files_path() / "sysext";
+  const auto version = kernel::xam::FindSystemManifestFile(
+      xe::filesystem::ReadAllBytes(sysext / kernel::xam::kSystemManifestName),
+      kLauncherName);
+  const std::filesystem::path launcher =
+      version ? xe::filesystem::FindChildIgnoringCase(
+                    sysext / kernel::xam::SystemExtFolderName(*version),
+                    kLauncherName)
+              : std::filesystem::path();
+  if (launcher.empty()) {
+    XELOGE("Indie games run through {}, which comes with the system files",
+           kLauncherName);
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  auto xam = kernel_state_->GetKernelModule<kernel::xam::XamModule>("xam.xex");
+  if (!xam) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  auto& loader_data = xam->loader_data();
+  // Launch data the title set for its relaunch, such as the error a game
+  // exited with, is kept.
+  if (loader_data.launch_data.empty()) {
+    loader_data.launch_data = std::move(launch_data);
+  }
+  loader_data.launch_data_present = true;
+  if (library_name) {
+    indie_package_ = std::move(game);
+  }
+
+  X_STATUS result = MountPath(launcher, "\\Device\\Package_0");
+  return result ? result : LaunchXexFile(launcher);
+}
+
 X_STATUS Emulator::LaunchDiscArchive(const std::filesystem::path& path) {
   std::string module_path = FindLaunchModule();
   X_STATUS result = CompleteLaunch(path, module_path);
@@ -933,6 +1186,10 @@ X_STATUS Emulator::LaunchDiscArchive(const std::filesystem::path& path) {
 
 X_STATUS Emulator::LaunchStfsContainer(const std::filesystem::path& path) {
   std::string module_path = FindLaunchModule();
+  // Read ahead of the launch, which starts the title.
+  vfs::Entry* module_entry = file_system_->ResolvePath(module_path);
+  const auto xex =
+      module_entry ? vfs::ExtractXexMetadata(module_entry) : std::nullopt;
   X_STATUS result = CompleteLaunch(path, module_path);
 
   if (result == X_STATUS_NOT_FOUND && !cvars::launch_module.empty()) {
@@ -942,14 +1199,44 @@ X_STATUS Emulator::LaunchStfsContainer(const std::filesystem::path& path) {
   auto* container = dynamic_cast<vfs::XContentContainerDevice*>(
       file_system_->GetDevice("\\Device\\Package_0"));
   const uint32_t content_type = container ? container->content_type() : 0;
-  // A disc rip installed to the HDD still runs as a disc title.
+  // A disc rip installed to the HDD still runs as a disc title, and so does one
+  // converted to Games on Demand.
   const bool is_disc_content =
-      content_type == static_cast<uint32_t>(XContentType::kInstalledGame);
+      content_type == static_cast<uint32_t>(XContentType::kInstalledGame) ||
+      (xex && xex->RunsFromDiscOnly());
   SetDeploymentType(is_disc_content ? XDeploymentType::kOpticalDisc
                                     : XDeploymentType::kDownload);
   XELOGI("LaunchStfsContainer: content type {:08X}, running as {}",
          content_type, is_disc_content ? "optical disc" : "download");
   return result;
+}
+
+X_STATUS Emulator::LaunchDiscPackage(const std::filesystem::path& path,
+                                     std::string_view package_path) {
+  constexpr std::string_view kDiscMountPath = "\\Device\\Cdrom0";
+  if (const X_STATUS result = MountPath(path, kDiscMountPath);
+      XFAILED(result)) {
+    return result;
+  }
+
+  vfs::Entry* entry = file_system_->ResolvePath(
+      xe::utf8::join_guest_paths(kDiscMountPath, package_path));
+  if (!entry) {
+    XELOGE("Package {} is not on the disc.", package_path);
+    return X_STATUS_NO_SUCH_FILE;
+  }
+  constexpr std::string_view kPackageMountPath = "\\Device\\Package_0";
+  auto package = vfs::XContentContainerDevice::CreateContentDevice(
+      kPackageMountPath, entry);
+  if (package) {
+    package->drive_timing().Configure();
+  }
+  if (const X_STATUS result =
+          MountDevice(std::move(package), kPackageMountPath);
+      XFAILED(result)) {
+    return result;
+  }
+  return LaunchStfsContainer(path);
 }
 
 X_STATUS Emulator::LaunchDefaultModule(const std::filesystem::path& path) {
@@ -1014,8 +1301,9 @@ uint32_t Emulator::DataMigration(const uint64_t xuid) {
       if (ec) {
         failure_count++;
         XELOGW("{}: Moving from: {} to: {} failed! Error message: {} ({:08X})",
-               __func__, previous_path, path / content_type.name, ec.message(),
-               ec.value());
+               __func__, xe::strip_pii(xe::path_to_utf8(previous_path)),
+               xe::strip_pii(xe::path_to_utf8(path / content_type.name)),
+               ec.message(), ec.value());
       }
     }
     // Other directories:
@@ -1040,7 +1328,8 @@ uint32_t Emulator::DataMigration(const uint64_t xuid) {
           failure_count++;
           XELOGW(
               "{}: Copying from: {} to: {} failed! Error message: {} ({:08X})",
-              func, headers_path, path, ec.message(), ec.value());
+              func, xe::strip_pii(xe::path_to_utf8(headers_path)),
+              xe::strip_pii(xe::path_to_utf8(path)), ec.message(), ec.value());
           return false;
         }
         return true;
@@ -1092,9 +1381,11 @@ uint32_t Emulator::DataMigration(const uint64_t xuid) {
       std::filesystem::rename(path_from, path_to_profile_data / title.name, ec);
       if (ec) {
         failure_count++;
-        XELOGW("{}: Moving from: {} to: {} failed! Error message: {} ({:08X})",
-               __func__, path_from, path_to_profile_data / title.name,
-               ec.message(), ec.value());
+        XELOGW(
+            "{}: Moving from: {} to: {} failed! Error message: {} ({:08X})",
+            __func__, xe::strip_pii(xe::path_to_utf8(path_from)),
+            xe::strip_pii(xe::path_to_utf8(path_to_profile_data / title.name)),
+            ec.message(), ec.value());
       } else {
         std::error_code ec;
         std::filesystem::remove_all(title.path / title.name / "profile", ec);
@@ -1117,7 +1408,7 @@ X_STATUS Emulator::ProcessContentPackageHeader(
     const std::filesystem::path& path, ContentInstallEntry& installation_info) {
   installation_info.name_ = "Invalid Content Package!";
   installation_info.content_type_ = XContentType::kInvalid;
-  installation_info.data_installation_path_ = xe::path_to_utf8(path.filename());
+  installation_info.data_installation_path_ = path.filename();
 
   const auto header = vfs::XContentContainerDevice::ReadContainerHeader(path);
 
@@ -1250,8 +1541,8 @@ X_STATUS Emulator::InstallContentPackage(
 
   vfs::VirtualFileSystem::ExtractContentHeader(device.get(), header_path);
 
-  // Lambda to handle cleanup - defined once, used in both cancellation paths
-  auto cleanup_and_fail = [&]() {
+  // Removes the partial install and reports the failure.
+  auto cleanup_and_fail = [&](X_STATUS result, std::string_view message) {
     std::error_code ec;
     bool cleanup_failed = false;
 
@@ -1271,16 +1562,16 @@ X_STATUS Emulator::InstallContentPackage(
 
     // Set state AFTER cleanup is done, so dialog doesn't pop up prematurely
     std::lock_guard<std::mutex> lock(*installation_info.mutex_);
-    installation_info.installation_result_ = X_ERROR_CANCELLED;
+    installation_info.installation_result_ = result;
     installation_info.installation_error_message_ =
-        cleanup_failed ? "Installation cancelled (cleanup failed)"
-                       : "Installation cancelled";
+        cleanup_failed ? fmt::format("{} (cleanup failed)", message)
+                       : std::string(message);
     installation_info.installation_state_ = InstallState::failed;
   };
 
   // Check for cancellation before extracting files
   if (installation_info.cancelled_.load()) {
-    cleanup_and_fail();
+    cleanup_and_fail(X_ERROR_CANCELLED, "Installation cancelled");
     return X_ERROR_CANCELLED;
   }
 
@@ -1291,13 +1582,15 @@ X_STATUS Emulator::InstallContentPackage(
 
   // Check for cancellation after extraction
   if (installation_info.cancelled_.load() || error_code == X_ERROR_CANCELLED) {
-    cleanup_and_fail();
+    cleanup_and_fail(X_ERROR_CANCELLED, "Installation cancelled");
     return X_ERROR_CANCELLED;
   }
 
+  // A partial install can't be used.
   if (error_code != X_ERROR_SUCCESS) {
-    std::lock_guard<std::mutex> lock(*installation_info.mutex_);
-    installation_info.installation_state_ = InstallState::failed;
+    cleanup_and_fail(error_code, error_code == X_STATUS_END_OF_FILE
+                                     ? "Package is damaged!"
+                                     : "Failed to extract package!");
     return error_code;
   }
 
@@ -1316,169 +1609,12 @@ X_STATUS Emulator::InstallContentPackage(
   return error_code;
 }
 
-void Emulator::Pause() {
-  if (paused_) {
-    return;
-  }
-  paused_ = true;
-
-  // Don't hold the lock on this (so any waits follow through)
-  graphics_system_->Pause();
-  audio_system_->Pause();
-
-  auto lock = global_critical_region::AcquireDirect();
-  auto threads =
-      kernel_state()->object_table()->GetObjectsByType<kernel::XThread>(
-          kernel::XObject::Type::Thread);
-  auto current_thread = kernel::XThread::IsInThread()
-                            ? kernel::XThread::GetCurrentThread()
-                            : nullptr;
-  for (auto thread : threads) {
-    // Don't pause ourself or host threads.
-    if (thread == current_thread || !thread->can_debugger_suspend()) {
-      continue;
-    }
-
-    if (thread->is_running()) {
-      thread->thread()->Suspend(nullptr);
-    }
-  }
-
-  XELOGD("! EMULATOR PAUSED !");
-}
-
-void Emulator::Resume() {
-  if (!paused_) {
-    return;
-  }
-  paused_ = false;
-  XELOGD("! EMULATOR RESUMED !");
-
-  graphics_system_->Resume();
-  audio_system_->Resume();
-
-  auto threads =
-      kernel_state()->object_table()->GetObjectsByType<kernel::XThread>(
-          kernel::XObject::Type::Thread);
-  for (auto thread : threads) {
-    if (!thread->can_debugger_suspend()) {
-      // Don't pause host threads.
-      continue;
-    }
-
-    if (!thread->is_running()) {
-      thread->thread()->Resume(nullptr);
-    }
-  }
-}
-
-bool Emulator::SaveToFile(const std::filesystem::path& path) {
-  Pause();
-
-  filesystem::CreateEmptyFile(path);
-  auto map = MappedMemory::Open(path, MappedMemory::Mode::kReadWrite, 0, 2_GiB);
-  if (!map) {
-    return false;
-  }
-
-  // Save the emulator state to a file
-  ByteStream stream(map->data(), map->size());
-  stream.Write(kEmulatorSaveSignature);
-  stream.Write(title_id_.has_value());
-  if (title_id_.has_value()) {
-    stream.Write(title_id_.value());
-  }
-
-  // It's important we don't hold the global lock here! XThreads need to step
-  // forward (possibly through guarded regions) without worry!
-  processor_->Save(&stream);
-  graphics_system_->Save(&stream);
-  audio_system_->Save(&stream);
-  kernel_state_->Save(&stream);
-  memory_->Save(&stream);
-  map->Close(stream.offset());
-
-  Resume();
-  return true;
-}
-
-bool Emulator::RestoreFromFile(const std::filesystem::path& path) {
-  // Restore the emulator state from a file
-  auto map = MappedMemory::Open(path, MappedMemory::Mode::kReadWrite);
-  if (!map) {
-    return false;
-  }
-
-  restoring_ = true;
-
-  // Terminate any loaded titles.
-  Pause();
-  kernel_state_->TerminateTitle();
-
-  auto lock = global_critical_region::AcquireDirect();
-  ByteStream stream(map->data(), map->size());
-  if (stream.Read<uint32_t>() != kEmulatorSaveSignature) {
-    return false;
-  }
-
-  auto has_title_id = stream.Read<bool>();
-  std::optional<uint32_t> title_id;
-  if (!has_title_id) {
-    title_id = {};
-  } else {
-    title_id = stream.Read<uint32_t>();
-  }
-  if (title_id_.has_value() != title_id.has_value() ||
-      title_id_.value() != title_id.value()) {
-    // Swapping between titles is unsupported at the moment.
-    assert_always();
-    return false;
-  }
-
-  if (!processor_->Restore(&stream)) {
-    XELOGE("Could not restore processor!");
-    return false;
-  }
-  if (!graphics_system_->Restore(&stream)) {
-    XELOGE("Could not restore graphics system!");
-    return false;
-  }
-  if (!audio_system_->Restore(&stream)) {
-    XELOGE("Could not restore audio system!");
-    return false;
-  }
-  if (!kernel_state_->Restore(&stream)) {
-    XELOGE("Could not restore kernel state!");
-    return false;
-  }
-  if (!memory_->Restore(&stream)) {
-    XELOGE("Could not restore memory!");
-    return false;
-  }
-
-  // Update the main thread.
-  auto threads =
-      kernel_state_->object_table()->GetObjectsByType<kernel::XThread>();
-  for (auto thread : threads) {
-    if (thread->main_thread()) {
-      main_thread_ = thread;
-      break;
-    }
-  }
-
-  Resume();
-
-  restore_fence_.Signal();
-  restoring_ = false;
-
-  return true;
-}
-
 void Emulator::RelaunchTitle(const std::string& host_path,
                              const std::string& launch_module,
                              uint32_t launch_flags,
                              std::vector<uint8_t> launch_data,
-                             bool keep_xbox_game) {
+                             bool keep_xbox_game,
+                             const std::string& package_path) {
   // Each UI launch and guest launch request relaunches on its own thread, so a
   // burst of them queues here. One a newer request replaced while it waited is
   // dropped.
@@ -1486,12 +1622,13 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   std::lock_guard<std::recursive_mutex> launch_lock(launch_mutex_);
   if (request != relaunch_requests_.load()) {
     XELOGI("RelaunchTitle: skipping {}, a newer request replaces it",
-           host_path);
+           xe::strip_pii(host_path));
     return;
   }
   XELOGI(
-      "RelaunchTitle: starting full in-process relaunch, target={}, module={}",
-      host_path, launch_module);
+      "RelaunchTitle: starting full in-process relaunch, target={}, module={}, "
+      "package={}",
+      xe::strip_pii(host_path), launch_module, package_path);
 
   // Tell WaitUntilExit not to fire on_exit when main thread dies.
   relaunching_ = true;
@@ -1555,6 +1692,9 @@ void Emulator::RelaunchTitle(const std::string& host_path,
     return;
   }
 
+  const std::string launch_package =
+      host_path.empty() ? last_launch_package_ : package_path;
+
   // Populate launch data on the fresh xam module.
   auto xam_new =
       kernel_state_->GetKernelModule<kernel::xam::XamModule>("xam.xex");
@@ -1562,6 +1702,7 @@ void Emulator::RelaunchTitle(const std::string& host_path,
     auto& ld = xam_new->loader_data();
     ld.host_path =
         host_path.empty() ? xe::path_to_utf8(command_line_) : host_path;
+    ld.package_path = launch_package;
     ld.launch_flags = launch_flags;
     ld.launch_data = std::move(launch_data);
     ld.launch_data_present = !ld.launch_data.empty();
@@ -1574,10 +1715,12 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   // launch rather than loader_data-driven).
   auto launch_target =
       host_path.empty() ? last_launch_path_ : xe::to_path(host_path);
-  XELOGI("RelaunchTitle: launching '{}'", xe::path_to_utf8(launch_target));
-  if (const X_STATUS result = LaunchPath(launch_target); XFAILED(result)) {
+  XELOGI("RelaunchTitle: launching '{}'",
+         xe::strip_pii(xe::path_to_utf8(launch_target)));
+  if (const X_STATUS result = LaunchPath(launch_target, launch_package);
+      XFAILED(result)) {
     XELOGE("RelaunchTitle: launching '{}' failed: {:08X}",
-           xe::path_to_utf8(launch_target), result);
+           xe::strip_pii(xe::path_to_utf8(launch_target)), result);
     fail();
     return;
   }
@@ -1586,11 +1729,17 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   XELOGI("RelaunchTitle: relaunch complete");
 }
 
+bool Emulator::CanRelaunchInProcess() {
+  return cvars::in_process_title_relaunch;
+}
+
 void Emulator::ResetTitle() {
   // Drops relaunches requested before the reset.
   ++relaunch_requests_;
   std::lock_guard<std::recursive_mutex> launch_lock(launch_mutex_);
   XELOGI("ResetTitle: stopping title and resetting kernel");
+  // Before anything is torn down, so it is the state the title was left in.
+  kernel_state_->guest_scheduler()->ReportStateOnStop();
 
   relaunching_ = true;
   on_title_closing();
@@ -1641,89 +1790,42 @@ void Emulator::ResetTitle() {
 }
 
 void Emulator::MountStandardDrives() {
-  auto fs = file_system_.get();
-
-  if (cvars::mount_scratch) {
-    auto scratch_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\SCRATCH", storage_root_ / "scratch", false);
-    if (!scratch_device->Initialize()) {
-      XELOGE("Unable to scan scratch path");
-    } else {
-      if (!fs->RegisterDevice(std::move(scratch_device))) {
-        XELOGE("Unable to register scratch path");
-      } else {
-        fs->RegisterSymbolicLink("scratch:", "\\SCRATCH");
-      }
-    }
-  }
-
-  if (cvars::mount_cache) {
-    auto cache0_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\CACHE0", storage_root_ / "cache0", false);
-    if (!cache0_device->Initialize()) {
-      XELOGE("Unable to scan cache0 path");
-    } else {
-      if (!fs->RegisterDevice(std::move(cache0_device))) {
-        XELOGE("Unable to register cache0 path");
-      } else {
-        fs->RegisterSymbolicLink("cache0:", "\\CACHE0");
-      }
-    }
-
-    auto cache1_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\CACHE1", storage_root_ / "cache1", false);
-    if (!cache1_device->Initialize()) {
-      XELOGE("Unable to scan cache1 path");
-    } else {
-      if (!fs->RegisterDevice(std::move(cache1_device))) {
-        XELOGE("Unable to register cache1 path");
-      } else {
-        fs->RegisterSymbolicLink("cache1:", "\\CACHE1");
-      }
-    }
-
-    // Some (older?) games try accessing cache:\ too
-    auto cache_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\CACHE", storage_root_ / "cache", false);
-    if (!cache_device->Initialize()) {
-      XELOGE("Unable to scan cache path");
-    } else {
-      if (!fs->RegisterDevice(std::move(cache_device))) {
-        XELOGE("Unable to register cache path");
-      } else {
-        fs->RegisterSymbolicLink("cache:", "\\CACHE");
-      }
-    }
-  }
-
-  if (cvars::mount_memory_unit) {
-    auto mu_device = std::make_unique<xe::vfs::HostPathDevice>(
-        "\\MU", storage_root_ / "mu", false);
-    if (!mu_device->Initialize()) {
-      XELOGE("Unable to scan MU path");
-    } else {
-      if (!fs->RegisterDevice(std::move(mu_device))) {
-        XELOGE("Unable to register MU path");
-      } else {
-        fs->RegisterSymbolicLink("MU:", "\\MU");
-      }
-    }
-  }
-
   if (cvars::force_mount_devkit) {
-    auto devkit_device =
-        std::make_unique<xe::vfs::HostPathDevice>("\\DEVKIT", "devkit", false);
+    MountDevkitDrive();
+  }
+}
 
-    if (!devkit_device->Initialize()) {
-      XELOGE("Unable to scan devkit path");
+bool Emulator::MountDevkitDrive() {
+  if (file_system_->GetDevice("\\DEVKIT")) {
+    return true;
+  }
+  auto devkit_device = std::make_unique<vfs::HostPathDevice>(
+      "\\DEVKIT", storage_root_ / "devkit", false);
+  if (!devkit_device->Initialize()) {
+    XELOGE("Unable to scan devkit path");
+    return false;
+  }
+  file_system_->RegisterDevice(std::move(devkit_device));
+  file_system_->RegisterSymbolicLink("DEVKIT:", "\\DEVKIT");
+  file_system_->RegisterSymbolicLink("e:", "\\DEVKIT");
+  return true;
+}
+
+void Emulator::EmptyTitleCache() {
+  auto global_lock = global_critical_region::AcquireDirect();
+  vfs::Entry* root = file_system_->ResolvePath("\\CACHE");
+  if (!root) {
+    return;
+  }
+  std::vector<vfs::Entry*> children;
+  for (const auto& child : root->children()) {
+    children.push_back(child.get());
+  }
+  // Entries the title still has open stay.
+  for (vfs::Entry* child : children) {
+    if (!root->Delete(child)) {
+      XELOGW("Unable to delete cache:\\{} on format", child->name());
     }
-
-    if (!fs->RegisterDevice(std::move(devkit_device))) {
-      XELOGE("Unable to register devkit path");
-    }
-
-    fs->RegisterSymbolicLink("DEVKIT:", "\\DEVKIT");
-    fs->RegisterSymbolicLink("e:", "\\DEVKIT");
   }
 }
 
@@ -1763,7 +1865,7 @@ const std::filesystem::path Emulator::GetNewDiscPath(
         if (std::filesystem::exists(game_path)) {
           initial_dir = game_path.parent_path();
           XELOGI("Setting file picker initial directory to game directory: {}",
-                 xe::path_to_utf8(initial_dir));
+                 xe::strip_pii(xe::path_to_utf8(initial_dir)));
         }
       }
     }
@@ -1807,7 +1909,7 @@ const std::filesystem::path Emulator::GetNewDiscPath(
     if (result == kernel::xam::ui::DiscSwapResult::kSelected) {
       path = selected_path;
       XELOGI("GetNewDiscPath: Selected disc from saved paths: {}",
-             xe::path_to_utf8(path));
+             xe::strip_pii(xe::path_to_utf8(path)));
       return path;
     } else if (result == kernel::xam::ui::DiscSwapResult::kBrowse) {
       use_file_picker = true;
@@ -1901,12 +2003,183 @@ bool Emulator::ExceptionCallbackThunk(Exception* ex, void* data) {
   }
 }
 
+// The crash dump of a guest thread, with the registers in its context.
+static std::string FormatGuestCrashDump(kernel::XThread* thread,
+                                        std::string_view pc,
+                                        std::string_view fault) {
+  auto context = thread->thread_state()->context();
+  std::string crash_msg;
+  crash_msg.append("==== CRASH DUMP ====\n");
+  // Fiber-backed guest threads have no host thread, so report 0 for the host id
+  // and avoid null-dereferencing thread() inside the crash handler.
+  crash_msg.append(
+      fmt::format("Thread ID (Host: 0x{:08X} / Guest: 0x{:08X})\n",
+                  thread->thread() ? thread->thread()->system_id() : 0,
+                  thread->thread_id()));
+  crash_msg.append(fmt::format("Thread Handle: 0x{:08X}\n", thread->handle()));
+  crash_msg.append(fmt::format("PC: {}\n", pc));
+  // Usually the caller, which a crash in a shared stub needs.
+  crash_msg.append(fmt::format("LR: 0x{:08X}\n", uint32_t(context->lr)));
+  if (!fault.empty()) {
+    crash_msg.append(fmt::format("{}\n", fault));
+  }
+  crash_msg.append("Registers:\n");
+  for (int i = 0; i < 32; i++) {
+    crash_msg.append(fmt::format(" r{:<3} = {:016X}\n", i, context->r[i]));
+  }
+  for (int i = 0; i < 32; i++) {
+    crash_msg.append(fmt::format(" f{:<3} = {:016X} = (double){} = (float){}\n",
+                                 i,
+                                 *reinterpret_cast<uint64_t*>(&context->f[i]),
+                                 context->f[i], *(float*)&context->f[i]));
+  }
+  for (int i = 0; i < 128; i++) {
+    crash_msg.append(
+        fmt::format(" v{:<3} = [0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}]\n", i,
+                    context->v[i].u32[0], context->v[i].u32[1],
+                    context->v[i].u32[2], context->v[i].u32[3]));
+  }
+  return crash_msg;
+}
+
+#if XE_ARCH_AMD64
+// rip, eflags and the integer registers.
+constexpr int kHostFaultRegisterCount = int(X64Register::kXmm0);
+#elif XE_ARCH_ARM64
+// x0 to x30, sp, pc and pstate.
+constexpr int kHostFaultRegisterCount = int(Arm64Register::kFpsr);
+#endif
+
+// The host code kept from before the faulting instruction and from it on.
+constexpr size_t kHostFaultCodeBefore = 256;
+constexpr size_t kHostFaultCodeAfter = 32;
+
+// The host side of a fault in guest code.
+struct HostFault {
+  HostThreadContext context;
+  // The guest function the fault is in and where in its host code.
+  uint32_t function_address;
+  size_t offset;
+  size_t length;
+  // The host code around the fault, from code_offset into the function.
+  size_t code_offset;
+  size_t code_length;
+  uint8_t code[kHostFaultCodeBefore + kHostFaultCodeAfter];
+};
+
+static HostFault CaptureHostFault(Exception* ex,
+                                  const cpu::GuestFunction* function) {
+  HostFault fault = {};
+  fault.context = *ex->thread_context();
+  if (function) {
+    const uint8_t* code = function->machine_code();
+    fault.function_address = function->address();
+    fault.length = function->machine_code_length();
+    fault.offset = size_t(ex->pc() - reinterpret_cast<uint64_t>(code));
+    if (fault.offset < fault.length) {
+      fault.code_offset = fault.offset >= kHostFaultCodeBefore
+                              ? fault.offset - kHostFaultCodeBefore
+                              : 0;
+      fault.code_length =
+          std::min(fault.length, fault.offset + kHostFaultCodeAfter) -
+          fault.code_offset;
+      std::memcpy(fault.code, code + fault.code_offset, fault.code_length);
+    }
+  }
+  return fault;
+}
+
+static std::string FormatHostFault(const HostFault& fault,
+                                   kernel::XThread* thread) {
+  // The membase turns a host address in the registers into a guest address.
+  std::string text = fmt::format(
+      "Host state at the fault: guest function {:08X}, host code +{:X} of "
+      "{:X}, PPC context {:016X}, membase {:016X}",
+      fault.function_address, fault.offset, fault.length,
+      reinterpret_cast<uint64_t>(thread->thread_state()->context()),
+      reinterpret_cast<uint64_t>(thread->memory()->virtual_membase()));
+  for (int i = 0; i < kHostFaultRegisterCount; ++i) {
+    const auto reg = static_cast<HostRegister>(i);
+    text.append(fmt::format("{}{}={}", i % 4 ? " " : "\n  ",
+                            HostThreadContext::GetRegisterName(reg),
+                            fault.context.GetStringFromValue(reg, true)));
+  }
+  for (size_t i = 0; i < fault.code_length; ++i) {
+    if (!(i % 32)) {
+      text.append(fmt::format("\n  +{:04X}:", fault.code_offset + i));
+    }
+    text.append(fmt::format(" {:02X}", fault.code[i]));
+  }
+  text.append("\n");
+  return text;
+}
+
+void Emulator::HaltCrashedGuestThread(uint32_t pc, std::string_view fault,
+                                      std::string_view host_state) {
+  auto* thread = kernel::XThread::GetCurrentThread();
+  ReportGuestCrash(
+      thread, pc,
+      FormatGuestCrashDump(thread, fmt::format("0x{:08X}", pc), fault),
+      host_state);
+  if (thread->fiber()) {
+    HaltCrashedFiberThunk();
+  }
+  while (true) {
+    xe::threading::NanoSleep(int64_t(1'000'000'000));
+  }
+}
+
+// A guest load or store that faulted, handed from the exception handler to the
+// thunk below on the same thread.
+struct PendingDataFault {
+  Emulator* emulator;
+  uint32_t pc;
+  bool is_store;
+  uint32_t address;
+  uint64_t host_address;
+  HostFault host;
+};
+static thread_local PendingDataFault pending_data_fault;
+
+// VEH-resume target for a guest load or store that faulted. Guest code can't
+// run inside the vectored exception handler, so the guest's handlers run here,
+// on the faulting thread. One that raises an exception, as the CLR's does for a
+// NullReferenceException, continues the thread wherever that lands. Otherwise
+// the thread is halted as a crash.
+[[noreturn]] static void GuestDataFaultThunk() {
+  const PendingDataFault fault = pending_data_fault;
+  auto* thread = kernel::XThread::GetCurrentThread();
+  auto* context = thread->thread_state()->context();
+  auto* processor = fault.emulator->processor();
+  const uint32_t resume_address = processor->data_fault_hook()(
+      context, fault.pc, fault.is_store, fault.address);
+  if (resume_address) {
+    // The context holds the handler's CONTEXT record. The faulting function's
+    // host frame can't be re-entered mid-way, so the code goes on as a call,
+    // which suits a handler that sends the thread to a helper that raises an
+    // exception. If it returns, there is nowhere to return it to.
+    processor->ExecuteRaw(thread->thread_state(), resume_address);
+    XELOGE(
+        "Guest access violation at {:08X}: the code the handler continued at, "
+        "{:08X}, returned",
+        fault.pc, resume_address);
+  }
+  fault.emulator->HaltCrashedGuestThread(
+      fault.pc,
+      fmt::format("Access Violation: {} at 0x{:016X}",
+                  fault.is_store ? "write" : "read", fault.host_address),
+      FormatHostFault(fault.host, thread));
+}
+
 bool Emulator::ExceptionCallback(Exception* ex) {
   // In-process relaunch/reset frees state under still-running guest threads;
   // their faults are expected, so park them instead of crashing. The teardown
   // thread isn't a guest thread, so its own faults still surface.
   if (relaunching_ && kernel::XThread::IsInThread()) {
-    DivertToThunk(ex, &HaltDuringRelaunchThunk);
+    // A sleeping fiber would hold the dispatch thread the shutdown joins.
+    DivertToThunk(ex, kernel::XThread::GetCurrentFiberThread()
+                          ? &HaltCrashedFiberThunk
+                          : &HaltDuringRelaunchThunk);
     return true;
   }
 
@@ -1915,24 +2188,19 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   auto code_base = code_cache->execute_base_address();
   auto code_end = code_base + code_cache->total_size();
 
-  if (!processor()->is_debugger_attached() && debugging::IsDebuggerAttached()) {
-    // If Xenia's debugger isn't attached but another one is, pass it to that
-    // debugger.
+  if (debugging::IsDebuggerAttached()) {
+    // Pass it to the attached host debugger.
     return false;
-  } else if (processor()->is_debugger_attached()) {
-    // Let the debugger handle this exception. It may decide to continue past
-    // it (if it was a stepping breakpoint, etc).
-    return processor()->OnUnhandledException(ex);
   }
 
   if (!(ex->pc() >= code_base && ex->pc() < code_end)) {
-    // Not in JIT'd guest code. In host-thread mode let the OS default handler
-    // deal with it. In fiber mode the faulting thread is the shared dispatch
-    // loop, so if a fiber is current halt just that fiber to keep the
-    // dispatcher and the other fibers alive.
+    // Not in JIT'd guest code. On a host-routine thread let the OS default
+    // handler deal with it. On a fiber the faulting thread is the shared
+    // dispatch loop, so halt just that fiber to keep the dispatcher and the
+    // other fibers alive.
     if (auto* fiber_self = kernel::XThread::GetCurrentFiberThread()) {
       // ASLR moves the absolute PC each run, so log a stable module offset that
-      // resolves against the pdb with "ln xenia_edge+<offset>".
+      // resolves against the pdb with "ln xenia+<offset>".
       uint64_t module_base = 0;
 #if XE_PLATFORM_WIN32 == 1
       module_base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
@@ -1988,6 +2256,9 @@ bool Emulator::ExceptionCallback(Exception* ex) {
           fiber_self->handle(), fiber_self->thread_id(), code_name,
           fault_detail, ex->pc(), module_offset, guest_lr, host_sp,
           host_sp % 16);
+      if (xe::IsUnattended()) {
+        ExitUnattended(EXIT_FAILURE, "host crash on a guest thread");
+      }
       DivertToThunk(ex, &HaltCrashedFiberThunk);
       return true;
     }
@@ -1995,39 +2266,45 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   }
 
   // Within range. Log the crash and suspend the faulting thread.
-  // Only pause the entire emulator if debugging is enabled.
-  if (cvars::debug) {
-    Pause();
-  }
-
-  // Dump information into the log.
   auto current_thread = kernel::XThread::GetCurrentThread();
   assert_not_null(current_thread);
 
   auto guest_function = code_cache->LookupFunction(ex->pc());
 
-  auto context = current_thread->thread_state()->context();
-
-  std::string crash_msg;
-  crash_msg.append("==== CRASH DUMP ====\n");
-  // Fiber-backed guest threads have no host thread, so report 0 for the host id
-  // and avoid null-dereferencing thread() inside the crash handler.
-  crash_msg.append(fmt::format(
-      "Thread ID (Host: 0x{:08X} / Guest: 0x{:08X})\n",
-      current_thread->thread() ? current_thread->thread()->system_id() : 0,
-      current_thread->thread_id()));
-  crash_msg.append(
-      fmt::format("Thread Handle: 0x{:08X}\n", current_thread->handle()));
-  if (guest_function) {
-    crash_msg.append(
-        fmt::format("PC: 0x{:08X}\n",
-                    guest_function->MapMachineCodeToGuestAddress(ex->pc())));
-  } else {
-    crash_msg.append(fmt::format(
-        "PC: unavailable (unmapped host JIT address 0x{:016X})\n", ex->pc()));
+  // A load or store whose address the guest can be told: the console's kernel
+  // dispatches the access violation to the frame-based handlers on the stack,
+  // and the CLR, for one, turns a read through a null reference into a
+  // NullReferenceException there.
+  const uint64_t fault_offset =
+      ex->fault_address() -
+      reinterpret_cast<uint64_t>(memory()->virtual_membase());
+  if (ex->code() == Exception::Code::kAccessViolation && guest_function &&
+      processor()->data_fault_hook() && fault_offset <= UINT32_MAX) {
+    const uint32_t pc = guest_function->MapMachineCodeToGuestAddress(ex->pc());
+    const bool is_store = ex->access_violation_operation() ==
+                          Exception::AccessViolationOperation::kWrite;
+    XELOGW("Guest {} at {:08X} faulted at {:08X}, delivering it to the guest",
+           is_store ? "store" : "load", pc, uint32_t(fault_offset));
+    pending_data_fault = {this,
+                          pc,
+                          is_store,
+                          uint32_t(fault_offset),
+                          ex->fault_address(),
+                          CaptureHostFault(ex, guest_function)};
+    DivertToThunk(ex, &GuestDataFaultThunk);
+    return true;
   }
-  // Usually the caller, which a crash in a shared stub needs.
-  crash_msg.append(fmt::format("LR: 0x{:08X}\n", uint32_t(context->lr)));
+
+  uint32_t guest_pc = 0;
+  std::string pc;
+  if (guest_function) {
+    guest_pc = guest_function->MapMachineCodeToGuestAddress(ex->pc());
+    pc = fmt::format("0x{:08X}", guest_pc);
+  } else {
+    pc = fmt::format("unavailable (unmapped host JIT address 0x{:016X})",
+                     ex->pc());
+  }
+  std::string fault;
   if (ex->code() == Exception::Code::kAccessViolation) {
     const char* op_str = "unknown";
     if (ex->access_violation_operation() ==
@@ -2037,44 +2314,19 @@ bool Emulator::ExceptionCallback(Exception* ex) {
                Exception::AccessViolationOperation::kWrite) {
       op_str = "write";
     }
-    crash_msg.append(fmt::format("Access Violation: {} at 0x{:016X}\n", op_str,
-                                 ex->fault_address()));
+    fault = fmt::format("Access Violation: {} at 0x{:016X}", op_str,
+                        ex->fault_address());
   } else if (ex->code() == Exception::Code::kIllegalInstruction) {
-    crash_msg.append("Illegal Instruction\n");
+    fault = "Illegal Instruction";
   }
-  crash_msg.append("Registers:\n");
-  for (int i = 0; i < 32; i++) {
-    crash_msg.append(fmt::format(" r{:<3} = {:016X}\n", i, context->r[i]));
-  }
-  for (int i = 0; i < 32; i++) {
-    crash_msg.append(fmt::format(" f{:<3} = {:016X} = (double){} = (float){}\n",
-                                 i,
-                                 *reinterpret_cast<uint64_t*>(&context->f[i]),
-                                 context->f[i], *(float*)&context->f[i]));
-  }
-  for (int i = 0; i < 128; i++) {
-    crash_msg.append(
-        fmt::format(" v{:<3} = [0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}]\n", i,
-                    context->v[i].u32[0], context->v[i].u32[1],
-                    context->v[i].u32[2], context->v[i].u32[3]));
-  }
-  XELOGE("{}", crash_msg);
-  std::string crash_dlg = fmt::format(
-      "The guest has crashed.\n\n"
-      "Xenia has now paused itself.\n\n"
-      "{}",
-      crash_msg);
-  // Display a dialog telling the user the guest has crashed.
-  if (display_window_ && imgui_drawer_) {
-    display_window_->app_context().CallInUIThreadSynchronous([this,
-                                                              &crash_dlg]() {
-      xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer_, "Uh-oh!", crash_dlg);
-    });
-  }
+  ReportGuestCrash(
+      current_thread, guest_pc, FormatGuestCrashDump(current_thread, pc, fault),
+      FormatHostFault(CaptureHostFault(ex, guest_function), current_thread));
 
-  // Halt the crashed thread without unwinding the rest of the emulator. Host
-  // mode suspends self. Fiber mode diverts the resume PC to a halt thunk, since
-  // calling Suspend here would yield from inside the exception handler.
+  // Halt the crashed thread without unwinding the rest of the emulator. A
+  // host-routine thread suspends itself. A fiber diverts the resume PC to a
+  // halt thunk, since calling Suspend here would yield from inside the
+  // exception handler.
   if (current_thread->fiber()) {
     DivertToThunk(ex, &HaltCrashedFiberThunk);
     return true;
@@ -2086,24 +2338,48 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   return false;
 }
 
+void Emulator::ReportGuestCrash(kernel::XThread* thread, uint32_t pc,
+                                const std::string& crash_msg,
+                                std::string_view host_state) {
+  std::string log_text = crash_msg;
+  log_text.append(host_state);
+  log_text.append(kernel::xboxkrnl::FormatGuestCrashMemory(
+      thread->thread_state()->context(), pc));
+  // A long backtrace would overflow the format buffer XELOGE uses.
+  xe::logging::AppendLogLine(xe::LogLevel::Error, xe::logging::kPrefixCharError,
+                             log_text);
+  if (xe::IsUnattended()) {
+    ExitUnattended(EXIT_FAILURE, "title crashed");
+  }
+  FlushLog();
+
+  std::string crash_dlg =
+      fmt::format("The guest has crashed.\n\n{}", crash_msg);
+  // Display a dialog telling the user the guest has crashed.
+  if (display_window_ && imgui_drawer_) {
+    display_window_->app_context().CallInUIThreadSynchronous([this,
+                                                              &crash_dlg]() {
+      xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer_, "Uh-oh!", crash_dlg);
+    });
+  }
+}
+
 void Emulator::WaitUntilExit() {
   while (true) {
     if (main_thread_) {
       // Use wait_handle() rather than thread(): a fiber-backed main thread has
       // no host thread, only an exit event.
-      xe::threading::Wait(main_thread_->wait_handle(), false);
+      xe::threading::Wait(main_thread_->wait_handle());
     }
 
-    if (restoring_) {
-      restore_fence_.Wait();
-    } else if (relaunching_) {
+    if (relaunching_) {
       // RelaunchTitle is running on another thread - wait for it to finish
       // and set the new main_thread_, then loop back to wait on it.
       while (relaunching_) {
         xe::threading::Sleep(std::chrono::milliseconds(10));
       }
     } else {
-      // Not restoring/relaunching and the thread exited. We're finished.
+      // Not relaunching and the thread exited. We're finished.
       break;
     }
   }
@@ -2190,6 +2466,9 @@ static std::string format_version(xex2_version version) {
 
 X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
                                   const std::string_view module_path) {
+  const bool boot_animation = std::exchange(boot_animation_requested_, false);
+  // Before any of the launch's modules load.
+  processor_->BeginVscrSatCensus();
   // The window icon and on_launch listeners need the UI thread.
   X_STATUS result = X_STATUS_UNSUCCESSFUL;
   if (display_window_) {
@@ -2208,15 +2487,128 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
 
   // Off the UI thread and after plugins, which patch code in place.
   auto module = kernel_state_->GetExecutableModule();
+  kernel_state_->xam_state()->dash_mouse()->Attach(module->xex_module());
+  processor_->FinishVscrSatCensus(!module->xex_module() ||
+                                  module->xex_module()->ReadsVscr());
   if (module->xex_module()) {
     module->xex_module()->PrecompileDiscoveredFunctions();
     module->xex_module()->PrecompileStaticInitializers();
   }
 
-  // Drops only the launch suspend, so a debugger break still holds.
-  main_thread_->Resume();
+  // A dashboard asks for xam's resources as soon as it starts.
+  if (kernel::IsSystemTitle(kernel_state_->title_id())) {
+    PrepareSystemTitle();
+  }
+
+  // Drops the launch suspend.
+  if (!boot_animation || !PlayBootAnimation()) {
+    main_thread_->Resume();
+  }
 
   return X_STATUS_SUCCESS;
+}
+
+void Emulator::PrepareSystemTitle() {
+  // Without installed system files the title's folder stands in for the flash.
+  std::string system_root;
+  if (!file_system_->FindSymbolicLink("\\SystemRoot", system_root)) {
+    file_system_->RegisterSymbolicLink(
+        "\\SystemRoot", utf8::find_base_guest_path(
+                            kernel_state_->GetExecutableModule()->path()));
+  }
+  // xam links media: to the flash, which holds the system fonts.
+  file_system_->RegisterSymbolicLink("media:", "\\SystemRoot");
+
+  // The dashboard loads box art from under kTitleImageUriRoot.
+  std::string title_images;
+  if (!file_system_->FindSymbolicLink(kernel::xam::kTitleImageSymbolicLink,
+                                      title_images)) {
+    auto device = std::make_unique<kernel::xam::TitleImageDevice>(
+        kernel::xam::kTitleImageMountPath, cache_root_, this);
+    if (device->Initialize() &&
+        file_system_->RegisterDevice(std::move(device))) {
+      file_system_->RegisterSymbolicLink(kernel::xam::kTitleImageSymbolicLink,
+                                         kernel::xam::kTitleImageMountPath);
+    }
+  }
+
+  // Only its resources are used, through the resource locators.
+  auto module = kernel_state_->LoadUserModule("\\SystemRoot\\xam.xex");
+  if (!module) {
+    module = kernel_state_->LoadUserModule("\\SystemRoot\\$flash_xam.xex");
+  }
+  // A failure here doesn't fail the title.
+  if (module) {
+    const X_STATUS result =
+        kernel_state_->FinishLoadingUserModule(module, false);
+    if (XFAILED(result)) {
+      XELOGE("Failed to load the system xam module: {:08X}", result);
+    }
+  }
+}
+
+bool Emulator::PlayBootAnimation() {
+  auto title = kernel_state_->GetExecutableModule();
+  // A launched boot animation is the title itself.
+  if (title->is_dll_module() && !title->entry_point()) {
+    return false;
+  }
+
+  auto animation =
+      kernel_state_->LoadUserModule("\\Device\\Flash\\bootanim.xex");
+  if (!animation) {
+    XELOGE("The boot animation isn't in the system files");
+    return false;
+  }
+  if (XFAILED(kernel_state_->FinishLoadingUserModule(animation))) {
+    XELOGE("Failed to initialize the boot animation");
+    kernel_state_->UnloadUserModule(animation);
+    return false;
+  }
+  auto xboxkrnl =
+      kernel_state_->GetKernelModule<kernel::xboxkrnl::XboxkrnlModule>(
+          "xboxkrnl.exe");
+
+  uint32_t logo = 0;
+  title->GetOptHeader(XEX_HEADER_XBOX360_LOGO, &logo);
+  // Does what xam's title startup routine does before the entry point.
+  // Not on CPU 3, where the higher-priority animation thread would starve it.
+  auto loader = kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
+      kernel_state_.get(), 128 * 1024, kernel::xboxkrnl::AffinityCpu0,
+      [this, xboxkrnl, animation, logo, main_thread = main_thread_]() {
+        if (auto animation_thread = xboxkrnl->StartBootAnimation(
+                animation, /*main_thread=*/false)) {
+          const uint32_t first_frame = xe::logging::GetFrameNumber();
+          animation_thread->Resume();
+          // Its startup clears an end request made before its first frame.
+          uint64_t timeout = static_cast<uint64_t>(-100000ll);
+          while (xe::logging::GetFrameNumber() == first_frame &&
+                 animation_thread->Wait(3, 1, 0, &timeout) ==
+                     X_STATUS_TIMEOUT) {
+          }
+          if (logo) {
+            auto header =
+                memory_->TranslateVirtual<const xex2_opt_ms_logo*>(logo);
+            constexpr uint32_t kLogoOffset = offsetof(xex2_opt_ms_logo, logo);
+            if (header->section_size > kLogoOffset) {
+              xboxkrnl->SetBootAnimationLogo(logo + kLogoOffset,
+                                             header->logo_size);
+            }
+          }
+          xboxkrnl->EndBootAnimation(0);
+        }
+        kernel_state_->UnloadUserModule(animation);
+        main_thread->Resume();
+        return 0;
+      },
+      0, true));
+  loader->set_name("Boot Animation Loader");
+  if (XFAILED(loader->Create())) {
+    XELOGE("Could not create the boot animation loader thread");
+    kernel_state_->UnloadUserModule(animation);
+    return false;
+  }
+  return true;
 }
 
 void Emulator::SetupAgain() {
@@ -2233,6 +2625,7 @@ void Emulator::ResetTitleState() {
   title_id_ = std::nullopt;
   title_name_ = "";
   title_version_ = "";
+  indie_game_.reset();
   // No window when hosted headless (libretro).
   if (display_window_) {
     display_window_->SetIcon(nullptr, 0);
@@ -2245,6 +2638,10 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
   // translated yet, which is the only window where this can be picked up.
   processor_->RefreshTraceCountsEnabled();
 
+  if (input_system_) {
+    input_system_->ResetKeystrokes();
+  }
+
   // Expose the HDD content partition. Games that resolve saves/DLC to a raw
   // \Device\Harddisk0\Partition1\Content path via XamContentResolve open it
   // directly, not through the save:/dlc: symlinks. Without this the open lands
@@ -2256,6 +2653,28 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
     file_system_->RegisterDevice(std::move(content_device));
   }
 
+  // The files of an installed system update.
+  for (const auto& [mount_path, folder] :
+       {std::pair{"\\Device\\Flash", "flash"},
+        std::pair{"\\Device\\Harddisk0\\SystemExtPartition", "sysext"},
+        std::pair{"\\Device\\Harddisk0\\SystemAuxPartition", "sysaux"}}) {
+    const auto host_path = system_files_path() / folder;
+    if (!std::filesystem::is_directory(host_path)) {
+      continue;
+    }
+    auto device =
+        std::make_unique<vfs::HostPathDevice>(mount_path, host_path, true);
+    if (device->Initialize()) {
+      file_system_->RegisterDevice(std::move(device));
+    }
+  }
+  // \SystemRoot is the flash, where titles find the system fonts.
+  std::string system_root;
+  if (file_system_->GetDevice("\\Device\\Flash") &&
+      !file_system_->FindSymbolicLink("\\SystemRoot", system_root)) {
+    file_system_->RegisterSymbolicLink("\\SystemRoot", "\\Device\\Flash");
+  }
+
   // Setup NullDevices for raw HDD partition accesses
   // Cache/STFC code baked into games tries reading/writing to these
   // By using a NullDevice that just returns success to all IO requests it
@@ -2264,7 +2683,9 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
                      std::string("\\Cache1")};
   auto null_device =
       std::make_unique<vfs::NullDevice>("\\Device\\Harddisk0", null_paths);
+  vfs::NullDevice* raw_partitions = nullptr;
   if (null_device->Initialize()) {
+    raw_partitions = null_device.get();
     file_system_->RegisterDevice(std::move(null_device));
   }
 
@@ -2276,25 +2697,37 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
   XELOGI("Loading module {}", module_path);
   auto module = kernel_state_->LoadUserModule(module_path);
   if (!module) {
-    XELOGE("Failed to load user module {}", path);
+    XELOGE("Failed to load user module {}",
+           xe::strip_pii(xe::path_to_utf8(path)));
     return X_STATUS_NOT_FOUND;
   }
 
   if (!module->is_executable()) {
     kernel_state_->UnloadUserModule(module, false);
-    XELOGE("Failed to load user module {}", path);
+    XELOGE("Failed to load user module {}",
+           xe::strip_pii(xe::path_to_utf8(path)));
     return X_STATUS_NOT_SUPPORTED;
   }
 
-  X_RESULT result = kernel_state_->ApplyTitleUpdate(module);
-  if (XFAILED(result)) {
-    XELOGE("Failed to apply title update! Cannot run module {}", path);
-    return result;
+  // A patch that fails part way leaves the module unusable so it's loaded
+  // again and runs without the update.
+  if (XFAILED(kernel_state_->ApplyTitleUpdate(module))) {
+    XELOGE("Failed to apply title update, starting {} without it",
+           xe::strip_pii(xe::path_to_utf8(path)));
+    kernel_state_->UnloadUserModule(module, false);
+    kernel_state_->content_manager()->CloseContent("UPDATE");
+    module = kernel_state_->LoadUserModule(module_path);
+    if (!module) {
+      XELOGE("Failed to load user module {}",
+             xe::strip_pii(xe::path_to_utf8(path)));
+      return X_STATUS_NOT_FOUND;
+    }
   }
 
-  result = kernel_state_->FinishLoadingUserModule(module);
+  X_RESULT result = kernel_state_->FinishLoadingUserModule(module);
   if (XFAILED(result)) {
-    XELOGE("Failed to initialize user module {}", path);
+    XELOGE("Failed to initialize user module {}",
+           xe::strip_pii(xe::path_to_utf8(path)));
     return result;
   }
   // A XeFu build calls into the modules it imports from without checking they
@@ -2303,7 +2736,7 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
     const auto& missing = module->xex_module()->missing_import_libraries();
     if (!missing.empty()) {
       XELOGE("XeFu needs {} in {}", missing.front(),
-             xe::path_to_utf8(path.parent_path()));
+             xe::strip_pii(xe::path_to_utf8(path.parent_path())));
       ReportMissingXeFuFile(missing.front());
       return X_STATUS_DLL_NOT_FOUND;
     }
@@ -2320,6 +2753,10 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
               kMemoryProtectRead | kMemoryProtectWrite, false,
               &workspace_address);
 
+  {
+    std::lock_guard<std::mutex> lock(running_xbe_mutex_);
+    running_xbe_.reset();
+  }
   if (!info) {
     title_id_ = 0;
     current_disc_number_ = 0;
@@ -2332,12 +2769,51 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
     }
   }
 
+  // XMountUtilityDrive creates \Device\cacheN on Harddisk0\CacheN and links
+  // cache: to it. Each game XeFu runs gets its own folder.
+  const uint32_t cache_title_id = game_config_title_id();
+  const auto cache_name =
+      fmt::format("{:08X}", cache_title_id ? cache_title_id : *title_id_);
+  const auto cache_root = storage_root_ / "cache";
+  auto cache_device = std::make_unique<vfs::HostPathDevice>(
+      "\\CACHE", cache_root / cache_name, false);
+  if (cache_device->Initialize()) {
+    file_system_->RegisterDevice(std::move(cache_device));
+    file_system_->RegisterSymbolicLink("\\Device\\cache0", "\\CACHE");
+    file_system_->RegisterSymbolicLink("\\Device\\cache1", "\\CACHE");
+  } else {
+    XELOGE("Unable to scan the title's cache path");
+  }
+  // The cache table and cluster sizes sit beside the folder, as content
+  // package headers do.
+  if (raw_partitions) {
+    raw_partitions->LoadCacheHeader(cache_root / "Headers" /
+                                    (cache_name + ".header"));
+    raw_partitions->set_cache_format_handler([this]() { EmptyTitleCache(); });
+  }
+
   if (title_id_ == kXeFuTitleId) {
+    // A signed-in profile has its own saves, and the console's MAC address,
+    // which some games encrypt them with, follows the same profile. They are
+    // ready before the Compatibility device reads its folder. Without a folder
+    // of its own the launch reads the shared saves.
+    const uint64_t xuid = kernel_state_->xconfig()->owner_xuid();
+    const auto saves =
+        xuid ? vfs::PrepareXboxOriginalSaves(compatibility_path(), xuid)
+             : std::filesystem::path();
     auto compatibility_device = std::make_unique<vfs::HostPathDevice>(
-        "\\Device\\Harddisk0\\Partition1\\Compatibility",
-        storage_root_ / "compatibility", false);
+        "\\Device\\Harddisk0\\Partition1\\Compatibility", compatibility_path(),
+        false);
     if (compatibility_device->Initialize()) {
       file_system_->RegisterDevice(std::move(compatibility_device));
+    }
+    if (!saves.empty()) {
+      auto saves_device = std::make_unique<vfs::HostPathDevice>(
+          "\\Device\\Harddisk0\\Partition1\\Compatibility\\Xbox1\\UDATA", saves,
+          false);
+      if (saves_device->Initialize()) {
+        file_system_->RegisterDevice(std::move(saves_device));
+      }
     }
     // xbox.xex and the XeFu builds, which XeFu also writes its config.bin to.
     auto system_device = std::make_unique<vfs::HostPathDevice>(
@@ -2490,6 +2966,31 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
     if (display_window_ && !xbox_game_->icon_png.empty()) {
       display_window_->SetIcon(xbox_game_->icon_png.data(),
                                xbox_game_->icon_png.size());
+    }
+  }
+
+  // The XNA title launcher goes by the indie game it runs.
+  if (title_id_ == kernel::kXN_2002) {
+    const std::string file_name = xam ? kernel::xam::IndieGameLaunchFileName(
+                                            xam->loader_data().launch_data)
+                                      : std::string();
+    if (indie_package_ &&
+        file_name == kernel::xam::ContentManager::LibraryContentFileName(
+                         indie_package_->title_id, 0)) {
+      indie_game_ = indie_package_;
+    } else if (!file_name.empty()) {
+      const auto package =
+          kernel_state_->content_manager()->IndieGamePackagePath(file_name);
+      if (!package.empty()) {
+        indie_game_ = kernel::xam::ReadIndieGame(package);
+      }
+    }
+    if (indie_game_ && !indie_game_->name.empty()) {
+      title_name_ = indie_game_->name;
+    }
+    if (indie_game_ && display_window_ && !indie_game_->icon.empty()) {
+      display_window_->SetIcon(indie_game_->icon.data(),
+                               indie_game_->icon.size());
     }
   }
 

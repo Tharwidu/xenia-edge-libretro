@@ -181,10 +181,12 @@ size_t LibretroAudioMixer::ActiveStreamCount() const {
 // samples each, 6 channels carry 256.
 static constexpr size_t kMaxStereoSamples = 768 * 2;
 
-LibretroAudioDriver::LibretroAudioDriver(LibretroAudioStream* stream,
+LibretroAudioDriver::LibretroAudioDriver(LibretroAudioMixer* mixer,
+                                         LibretroAudioStream* stream,
                                          uint32_t frequency, uint32_t channels,
                                          bool need_format_conversion)
-    : stream_(stream),
+    : mixer_(mixer),
+      stream_(stream),
       frame_frequency_(frequency),
       frame_channels_(channels),
       need_format_conversion_(need_format_conversion) {
@@ -205,16 +207,22 @@ LibretroAudioDriver::~LibretroAudioDriver() = default;
 
 bool LibretroAudioDriver::Initialize() { return true; }
 
-void LibretroAudioDriver::Shutdown() {}
+void LibretroAudioDriver::Shutdown() {
+  // Without this a title that cycles drivers exhausts the eight slots and
+  // later clients get no audio at all.
+  if (stream_) {
+    mixer_->ReleaseStream(stream_);
+    stream_ = nullptr;
+  }
+}
 
 void LibretroAudioDriver::SubmitFrame(float* samples) {
   if (!stream_ || !samples) return;
 
-  // Liveness is marked even when paused or when the push is dropped: a client
+  // Liveness is marked even when the push is dropped: a client
   // that is submitting but backlogged is still live, and must keep gating the
   // mix rather than being written off as silent.
   stream_->MarkSubmitted();
-  if (paused_) return;
 
   float stereo[kMaxStereoSamples];
   const size_t out_samples =
@@ -251,8 +259,6 @@ void LibretroAudioDriver::SubmitFrame(float* samples) {
   stream_->Push(stereo, out_samples);
 }
 
-void LibretroAudioDriver::Pause() { paused_ = true; }
-void LibretroAudioDriver::Resume() { paused_ = false; }
 void LibretroAudioDriver::SetVolume(float volume) { volume_ = volume; }
 
 // ---- LibretroAudioSystem --------------------------------------------------
@@ -272,7 +278,7 @@ X_STATUS LibretroAudioSystem::CreateDriver(size_t index,
     return X_STATUS_UNSUCCESSFUL;
   }
 
-  auto driver = new LibretroAudioDriver(stream, 48000, 6, true);
+  auto driver = new LibretroAudioDriver(&mixer_, stream, 48000, 6, true);
   if (!driver->Initialize()) {
     mixer_.ReleaseStream(stream);
     delete driver;
@@ -296,25 +302,14 @@ AudioDriver* LibretroAudioSystem::CreateDriver(
     return nullptr;
   }
 
-  auto driver = new LibretroAudioDriver(stream, frequency, channels,
-                                        need_format_conversion);
+  auto driver = new LibretroAudioDriver(&mixer_, stream, frequency,
+                                        channels, need_format_conversion);
   if (!driver->Initialize()) {
     mixer_.ReleaseStream(stream);
     delete driver;
     return nullptr;
   }
   return driver;
-}
-
-void LibretroAudioSystem::DestroyDriver(AudioDriver* driver) {
-  if (!driver) return;
-  // Hand the mixer slot back, or a title that cycles drivers exhausts the
-  // eight slots and later clients get no audio at all.
-  if (auto* lr = static_cast<LibretroAudioDriver*>(driver)) {
-    mixer_.ReleaseStream(lr->stream());
-  }
-  driver->Shutdown();
-  delete driver;
 }
 
 }  // namespace libretro

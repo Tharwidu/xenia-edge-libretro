@@ -10,6 +10,7 @@
 #include <atomic>
 #include <charconv>
 #include <functional>
+#include <mutex>
 
 #include "xenia/base/logging.h"
 #include "xenia/base/string.h"
@@ -30,6 +31,8 @@
 #include "xenia/ui/windowed_app_context.h"
 #include "xenia/vfs/device.h"
 #include "xenia/xbox.h"
+
+DECLARE_bool(apply_title_update);
 
 namespace xe {
 namespace kernel {
@@ -106,47 +109,60 @@ static bool CompletesAsync(XFile* file, uint32_t length, uint64_t byte_offset,
   return is_write ? byte_offset + length <= file_size : byte_offset < file_size;
 }
 
+// Held by a completion from its status block write to its last signal and by a
+// new request while it clears its event and the file's wait state. A late set
+// would otherwise end the wait of a request issued after the status write.
+static std::mutex completion_signal_lock;
+
 // Runs |transfer|, which returns a status and fills in the bytes moved, then
-// reports the completion. A request that pends runs on an I/O worker.
+// reports the completion. A request that pends runs on an I/O worker once host
+// uptime reaches |deadline_ms|, see XFile::PostIo. Neither |transfer| nor the
+// completion retains the file, as the file's own queue holds them.
 static X_STATUS SubmitRequest(const object_ref<XFile>& file,
                               const object_ref<XEvent>& ev,
                               uint32_t apc_routine, uint32_t apc_context,
                               X_IO_STATUS_BLOCK* status_block,
                               uint32_t status_block_address, bool pends,
+                              uint64_t deadline_ms,
                               std::function<X_STATUS(uint32_t*)> transfer) {
   auto thread = retain_object(XThread::GetCurrentThread());
-  // Cleared at issue, so a wait cannot return on an earlier completion.
-  if (ev) {
-    ev->Reset();
+  {
+    std::lock_guard<std::mutex> lock(completion_signal_lock);
+    // Cleared at issue, so a wait cannot return on an earlier completion.
+    if (ev) {
+      ev->Reset();
+    }
+    file->ResetWaitState();
   }
-  file->ResetWaitState();
-  auto complete = [file, ev, thread, apc_routine, apc_context, status_block,
-                   status_block_address, transfer = std::move(transfer)](
-                      bool posted, bool cancelled) {
+  auto complete = [file = file.get(), ev, thread, apc_routine, apc_context,
+                   status_block, status_block_address,
+                   transfer = std::move(transfer)](bool posted,
+                                                   bool cancelled) {
     uint32_t bytes = 0;
     X_STATUS status = cancelled ? X_STATUS_CANCELLED : transfer(&bytes);
     // A failure the caller was not told PENDING for completes nothing.
     if (!posted && XFAILED(status)) {
       return status;
     }
-    if (status_block) {
-      WriteIoStatus(status_block, status, bytes);
+    {
+      std::lock_guard<std::mutex> lock(completion_signal_lock);
+      if (status_block) {
+        WriteIoStatus(status_block, status, bytes);
+      }
+      file->NotifyCompletion(status, bytes, apc_context);
+      if (ev) {
+        ev->Set(KernelState::kIoDiskIncrement, false);
+      }
     }
+    // Outside the lock, as queuing an APC can yield the fiber or run DPCs.
     if (QueuesApc(apc_routine, apc_context)) {
       QueueIoApc(thread.get(), apc_routine, apc_context, status_block_address);
-    }
-    file->NotifyCompletion(status, bytes, apc_context);
-    if (ev) {
-      ev->Set(KernelState::kIoDiskIncrement, false);
     }
     return status;
   };
   if (pends) {
-    if (status_block) {
-      status_block->status = X_STATUS_PENDING;
-      status_block->information = 0;
-    }
-    file->PostIo(thread.get(),
+    // The status block is left alone until the request completes.
+    file->PostIo(thread.get(), deadline_ms,
                  [complete = std::move(complete)](bool cancelled) {
                    complete(true, cancelled);
                  });
@@ -156,6 +172,15 @@ static X_STATUS SubmitRequest(const object_ref<XFile>& file,
   // A kernel APC the completion queued runs before the service returns.
   xeProcessKernelApcs(thread->thread_state()->context());
   return status;
+}
+
+// A submitted request leaves r0, r4 and r5 zero and r6 a nonzero request count.
+static void SetRequestRegisters(cpu::ppc::PPCContext* context) {
+  static std::atomic<uint32_t> request_count{0x10000};
+  context->r[0] = 0;
+  context->r[4] = 0;
+  context->r[5] = 0;
+  context->r[6] = ++request_count;
 }
 
 struct CreateOptions {
@@ -171,23 +196,56 @@ struct CreateOptions {
   static constexpr uint32_t FILE_RANDOM_ACCESS = 0x00000800;
 };
 
-// XeFu, the original Xbox emulator, opens the running Xbox title's data
-// directory, Xbox1\TDATA\<title id> in the HDD's Compatibility directory, as
-// the title starts. The certificate of the XBE it loaded, at 0x10000 in user
-// mode, names the title.
-static void NoteXeFuTitle(std::string_view path) {
+// XeFu, the original Xbox emulator, keeps each Xbox title's data, its T: drive,
+// in Xbox1\TDATA\<title id> in the HDD's Compatibility directory and always
+// passes full paths. Splits a lowercase path in there into the title id and
+// the rest.
+static bool SplitXeFuTitleDataPath(std::string_view path, uint32_t* title_id,
+                                   std::string_view* rest) {
   constexpr std::string_view kTitleData = "\\xbox1\\tdata\\";
-  const std::string lower = xe::utf8::lower_ascii(path);
-  const size_t found = lower.rfind(kTitleData);
-  if (found == std::string::npos) {
-    return;
+  const size_t found = path.rfind(kTitleData);
+  if (found == std::string_view::npos) {
+    return false;
   }
-  const std::string_view id =
-      std::string_view(lower).substr(found + kTitleData.size());
-  uint32_t title_id = 0;
+  const std::string_view id = path.substr(found + kTitleData.size(), 8);
   if (id.size() != 8 ||
-      std::from_chars(id.data(), id.data() + id.size(), title_id, 16).ptr !=
+      std::from_chars(id.data(), id.data() + id.size(), *title_id, 16).ptr !=
           id.data() + id.size()) {
+    return false;
+  }
+  *rest = path.substr(found + kTitleData.size() + id.size());
+  return true;
+}
+
+// An original Xbox title applies its own title update: it runs the executable
+// in T:\$u when $u\ContentMeta.xbx lists the running one's version. The status
+// that hides $u from it, success for any other path. $u still lists.
+static X_STATUS HideXeFuTitleUpdate(std::string_view path) {
+  const std::string lower = xe::utf8::lower_ascii(path);
+  uint32_t title_id;
+  std::string_view rest;
+  constexpr std::string_view kTitleUpdate = "\\$u";
+  if (!SplitXeFuTitleDataPath(lower, &title_id, &rest) ||
+      !rest.starts_with(kTitleUpdate)) {
+    return X_STATUS_SUCCESS;
+  }
+  rest.remove_prefix(kTitleUpdate.size());
+  // A trailing separator still names $u.
+  if (rest.find_first_not_of('\\') == std::string_view::npos) {
+    return X_STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  return rest.front() == '\\' ? X_STATUS_OBJECT_PATH_NOT_FOUND
+                              : X_STATUS_SUCCESS;
+}
+
+// XeFu opens the running Xbox title's data directory as the title starts. The
+// certificate of the XBE it loaded, at 0x10000 in user mode, names the title
+// and its version.
+static void NoteXeFuTitle(std::string_view path) {
+  const std::string lower = xe::utf8::lower_ascii(path);
+  uint32_t title_id = 0;
+  std::string_view rest;
+  if (!SplitXeFuTitleDataPath(lower, &title_id, &rest) || !rest.empty()) {
     return;
   }
   // XeFu's own system data, such as the soundtrack database it opens at boot.
@@ -208,12 +266,17 @@ static void NoteXeFuTitle(std::string_view path) {
     return true;
   };
   std::string name;
+  // Its version tells a title update apart from the disc's executable.
+  std::optional<vfs::XbeMetadata> running;
   uint32_t magic = 0, certificate = 0, certificate_title_id = 0;
   // XBEH.
   if (read_user(0x10000, &magic) && magic == 0x48454258 &&
       read_user(0x10118, &certificate) &&
-      read_user(certificate + 0x8, &certificate_title_id) &&
-      certificate_title_id == title_id) {
+      read_user(certificate + 0x8, &certificate_title_id)) {
+    // Another title's data, such as an alternate title the game mounts.
+    if (certificate_title_id != title_id) {
+      return;
+    }
     std::u16string title_name;
     for (uint32_t i = 0; i < 40; ++i) {
       uint16_t c = 0;
@@ -222,32 +285,50 @@ static void NoteXeFuTitle(std::string_view path) {
       }
       title_name.push_back(char16_t(c));
     }
-    name = xe::to_utf8(title_name);
+    name = xe::to_utf8_lossy(title_name);
+    vfs::XbeMetadata xbe;
+    if (read_user(certificate + 0xAC, &xbe.version)) {
+      xbe.title_id = title_id;
+      running = std::move(xbe);
+    }
   }
-  if (name.empty()) {
-    name = fmt::format("{:08X}", title_id);
-  }
-  // On the UI thread, which reads the name.
+  // On the UI thread, which reads both.
   auto emulator = kernel_state()->emulator();
-  auto set_name = [emulator, name]() {
-    if (emulator->title_name() != name) {
-      emulator->SetTitleName(name);
+  auto set_title = [emulator, name, running, title_id]() {
+    if (running) {
+      emulator->SetRunningXbe(*running);
+    }
+    // A certificate without a name leaves the game in the drive its own, which
+    // the executable keeps elsewhere.
+    std::string title = name;
+    if (title.empty()) {
+      const auto& game = emulator->xbox_game();
+      title = game && game->title_id == title_id && !game->title_name.empty()
+                  ? game->title_name
+                  : fmt::format("{:08X}", title_id);
+    }
+    if (emulator->title_name() != title) {
+      emulator->SetTitleName(title);
     }
   };
   if (auto window = emulator->display_window()) {
-    window->app_context().CallInUIThread(set_name);
+    window->app_context().CallInUIThread(set_title);
   } else {
-    set_name();
+    set_title();
   }
 }
 
-dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
+// IoCreateFile option that opens the directory holding the path's last
+// component.
+constexpr uint32_t kIoOpenTargetDirectory = 0x4;
+
+dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
                                   pointer_t<X_OBJECT_ATTRIBUTES> object_attrs,
                                   pointer_t<X_IO_STATUS_BLOCK> io_status_block,
                                   lpqword_t allocation_size_ptr,
                                   dword_t file_attributes, dword_t share_access,
                                   dword_t creation_disposition,
-                                  dword_t create_options) {
+                                  dword_t create_options, dword_t options) {
   uint64_t allocation_size = 0;  // is this correct???
   if (allocation_size_ptr) {
     allocation_size = *allocation_size_ptr;
@@ -292,24 +373,49 @@ dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
     root_entry = root_file->entry();
   }
 
+  X_STATUS result = X_STATUS_SUCCESS;
+  if (!cvars::apply_title_update &&
+      kernel_state()->title_id() == kXeFuTitleId) {
+    result = HideXeFuTitleUpdate(target_path);
+  }
+
   // Attempt open (or create). The host open can block on a slow drive.
   vfs::File* vfs_file;
   vfs::FileAction file_action;
-  X_STATUS result;
-  kernel_state()->RunBlockingIo(
-      [&]() {
-        result = kernel_state()->file_system()->OpenFile(
-            root_entry, target_path,
-            vfs::FileDisposition((uint32_t)creation_disposition),
-            desired_access,
-            (create_options & CreateOptions::FILE_DIRECTORY_FILE) != 0,
-            (create_options & CreateOptions::FILE_NON_DIRECTORY_FILE) != 0,
-            &vfs_file, &file_action);
-      },
-      GuestScheduler::BlockingCallClass::kConcurrent);
+  if (XSUCCEEDED(result)) {
+    kernel_state()->RunBlockingIo(
+        [&]() {
+          if (options & kIoOpenTargetDirectory) {
+            result = kernel_state()->file_system()->OpenFile(
+                root_entry, xe::utf8::find_base_guest_path(target_path),
+                vfs::FileDisposition::kOpen, desired_access, true, false,
+                &vfs_file, &file_action);
+            if (result == X_STATUS_OBJECT_NAME_NOT_FOUND) {
+              result = X_STATUS_OBJECT_PATH_NOT_FOUND;
+            }
+            if (XSUCCEEDED(result)) {
+              file_action =
+                  vfs_file->entry()->GetChild(
+                      xe::utf8::find_name_from_guest_path(target_path))
+                      ? vfs::FileAction::kExists
+                      : vfs::FileAction::kDoesNotExist;
+            }
+            return;
+          }
+          result = kernel_state()->file_system()->OpenFile(
+              root_entry, target_path,
+              vfs::FileDisposition((uint32_t)creation_disposition),
+              desired_access,
+              (create_options & CreateOptions::FILE_DIRECTORY_FILE) != 0,
+              (create_options & CreateOptions::FILE_NON_DIRECTORY_FILE) != 0,
+              &vfs_file, &file_action);
+        },
+        GuestScheduler::BlockingCallClass::kConcurrent);
+  }
   object_ref<XFile> file = nullptr;
 
-  X_HANDLE handle = X_INVALID_HANDLE_VALUE;
+  // A failed open leaves the handle and the information 0.
+  X_HANDLE handle = 0;
   if (XSUCCEEDED(result)) {
     // If true, desired_access SYNCHRONIZE flag must be set.
     bool alertable =
@@ -328,7 +434,8 @@ dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
 
   if (io_status_block) {
     io_status_block->status = result;
-    io_status_block->information = (uint32_t)file_action;
+    io_status_block->information =
+        XSUCCEEDED(result) ? uint32_t(file_action) : 0;
   }
 
   *handle_out = handle;
@@ -340,6 +447,20 @@ dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
   }
 
   return result;
+}
+DECLARE_XBOXKRNL_EXPORT1(IoCreateFile, kFileSystem, kImplemented);
+
+dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
+                                  pointer_t<X_OBJECT_ATTRIBUTES> object_attrs,
+                                  pointer_t<X_IO_STATUS_BLOCK> io_status_block,
+                                  lpqword_t allocation_size_ptr,
+                                  dword_t file_attributes, dword_t share_access,
+                                  dword_t creation_disposition,
+                                  dword_t create_options) {
+  return IoCreateFile_entry(handle_out, desired_access, object_attrs,
+                            io_status_block, allocation_size_ptr,
+                            file_attributes, share_access, creation_disposition,
+                            create_options, 0);
 }
 DECLARE_XBOXKRNL_EXPORT1(NtCreateFile, kFileSystem, kImplemented);
 
@@ -359,7 +480,8 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
                                 lpvoid_t apc_routine_ptr, lpvoid_t apc_context,
                                 pointer_t<X_IO_STATUS_BLOCK> io_status_block,
                                 lpvoid_t buffer, dword_t buffer_length,
-                                lpqword_t byte_offset_ptr) {
+                                lpqword_t byte_offset_ptr,
+                                const ppc_context_t& context) {
   X_STATUS result = X_STATUS_SUCCESS;
 
   auto ev = kernel_state()->object_table()->LookupObject<XEvent>(event_handle);
@@ -380,23 +502,18 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
     uint32_t buffer_address = buffer.guest_address();
     uint32_t length = buffer_length;
     uint32_t apc_context_address = apc_context.guest_address();
+    // A read that pends is booked on the medium as it is issued.
+    const bool pends = CompletesAsync(file.get(), length, byte_offset, false);
     result = SubmitRequest(
         file, ev, static_cast<uint32_t>(apc_routine_ptr), apc_context_address,
-        io_status_block, io_status_block.guest_address(),
-        CompletesAsync(file.get(), length, byte_offset, false),
-        [file, buffer_address, length, byte_offset,
+        io_status_block, io_status_block.guest_address(), pends,
+        pends ? file->ReserveDriveTime(byte_offset, length) : 0,
+        [file = file.get(), buffer_address, length, byte_offset,
          apc_context_address](uint32_t* bytes_read) {
-          X_STATUS status = file->Read(buffer_address, length, byte_offset,
-                                       bytes_read, apc_context_address, false);
-          if (XSUCCEEDED(status)) {
-            if (auto patch = kernel_state()->xmp_volume_patch()) {
-              auto host_buf = kernel_memory()->TranslateVirtual(buffer_address);
-              patch->OnFileRead(file->entry()->name(), host_buf, length,
-                                buffer_address);
-            }
-          }
-          return status;
+          return file->Read(buffer_address, length, byte_offset, bytes_read,
+                            apc_context_address, false);
         });
+    SetRequestRegisters(context);
   }
 
   return result;
@@ -431,11 +548,13 @@ dword_result_t NtReadFileScatter_entry(
     uint32_t segments_address = segment_array.guest_address();
     uint32_t read_length = length;
     uint32_t apc_context_address = apc_context.guest_address();
+    const bool pends =
+        CompletesAsync(file.get(), read_length, byte_offset, false);
     result = SubmitRequest(
         file, ev, static_cast<uint32_t>(apc_routine_ptr), apc_context_address,
-        io_status_block, io_status_block.guest_address(),
-        CompletesAsync(file.get(), read_length, byte_offset, false),
-        [file, segments_address, read_length, byte_offset,
+        io_status_block, io_status_block.guest_address(), pends,
+        pends ? file->ReserveDriveTime(byte_offset, read_length) : 0,
+        [file = file.get(), segments_address, read_length, byte_offset,
          apc_context_address](uint32_t* bytes_read) {
           return file->ReadScatter(segments_address, read_length, byte_offset,
                                    bytes_read, apc_context_address, false);
@@ -450,7 +569,8 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
                                  function_t apc_routine, lpvoid_t apc_context,
                                  pointer_t<X_IO_STATUS_BLOCK> io_status_block,
                                  lpvoid_t buffer, dword_t buffer_length,
-                                 lpqword_t byte_offset_ptr) {
+                                 lpqword_t byte_offset_ptr,
+                                 const ppc_context_t& context) {
   X_STATUS result = X_STATUS_SUCCESS;
 
   auto ev = kernel_state()->object_table()->LookupObject<XEvent>(event_handle);
@@ -474,21 +594,13 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
     result = SubmitRequest(
         file, ev, apc_routine, apc_context_address, io_status_block,
         io_status_block.guest_address(),
-        CompletesAsync(file.get(), length, byte_offset, true),
-        [file, buffer_address, length, byte_offset,
+        CompletesAsync(file.get(), length, byte_offset, true), 0,
+        [file = file.get(), buffer_address, length, byte_offset,
          apc_context_address](uint32_t* bytes_written) {
-          X_STATUS status =
-              file->Write(buffer_address, length, byte_offset, bytes_written,
-                          apc_context_address, false);
-          if (XSUCCEEDED(status)) {
-            if (auto patch = kernel_state()->xmp_volume_patch()) {
-              auto host_buf = kernel_memory()->TranslateVirtual(buffer_address);
-              patch->OnFileWrite(file->entry()->name(), host_buf, length,
-                                 buffer_address);
-            }
-          }
-          return status;
+          return file->Write(buffer_address, length, byte_offset, bytes_written,
+                             apc_context_address, false);
         });
+    SetRequestRegisters(context);
   }
 
   return result;
@@ -499,7 +611,8 @@ dword_result_t NtCreateIoCompletion_entry(
     lpdword_t out_handle, dword_t desired_access,
     pointer_t<X_OBJECT_ATTRIBUTES> object_attribs,
     dword_t num_concurrent_threads) {
-  auto completion = new XIOCompletion(kernel_state());
+  auto completion =
+      object_ref<XIOCompletion>(new XIOCompletion(kernel_state()));
   if (out_handle) {
     *out_handle = completion->handle();
   }
@@ -540,14 +653,14 @@ dword_result_t NtRemoveIoCompletion_entry(
   auto port =
       kernel_state()->object_table()->LookupObject<XIOCompletion>(handle);
   if (!port) {
-    status = X_STATUS_INVALID_HANDLE;
+    return X_STATUS_INVALID_HANDLE;
   }
 
-  uint64_t timeout_ticks =
-      timeout ? static_cast<uint32_t>(*timeout)
-              : static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+  // Without a timeout the wait is for as long as it takes.
+  uint64_t timeout_ticks = timeout ? static_cast<uint64_t>(*timeout) : 0;
   XIOCompletion::IONotification notification;
-  if (port->WaitForNotification(timeout_ticks, &notification)) {
+  if (port->WaitForNotification(timeout ? &timeout_ticks : nullptr,
+                                &notification)) {
     if (key_context) {
       *key_context = notification.key_context;
     }
@@ -619,12 +732,16 @@ dword_result_t NtQueryFullAttributesFile_entry(
   // Resolve the file using the virtual file system. The host lookup can block
   // on a slow drive.
   vfs::Entry* entry = nullptr;
+  X_STATUS missing_status = X_STATUS_OBJECT_NAME_NOT_FOUND;
   kernel_state()->RunBlockingIo(
       [&]() {
-        entry = kernel_state()->file_system()->ResolvePath(target_path);
+        auto file_system = kernel_state()->file_system();
+        entry = file_system->ResolvePath(target_path);
         if (entry) {
           entry->update();
+          return;
         }
+        missing_status = file_system->MissingPathStatus(target_path);
       },
       GuestScheduler::BlockingCallClass::kConcurrent);
   if (entry) {
@@ -640,7 +757,7 @@ dword_result_t NtQueryFullAttributesFile_entry(
     return X_STATUS_SUCCESS;
   }
 
-  return X_STATUS_NO_SUCH_FILE;
+  return missing_status;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtQueryFullAttributesFile, kFileSystem, kImplemented);
 
@@ -698,7 +815,7 @@ dword_result_t NtFlushBuffersFile_entry(
   // behind the handle's pending requests, so it completes after them.
   return SubmitRequest(file, nullptr, 0, 0, io_status_block_ptr,
                        io_status_block_ptr.guest_address(),
-                       !file->is_synchronous(),
+                       !file->is_synchronous(), 0,
                        [](uint32_t*) { return X_STATUS_SUCCESS; });
 }
 DECLARE_XBOXKRNL_EXPORT1(NtFlushBuffersFile, kFileSystem, kImplemented);
@@ -731,7 +848,7 @@ dword_result_t NtOpenSymbolicLinkObject_entry(
   std::string link_path;
   if (!kernel_state()->file_system()->FindSymbolicLink(target_path,
                                                        link_path)) {
-    return X_STATUS_NO_SUCH_FILE;
+    return X_STATUS_OBJECT_NAME_NOT_FOUND;
   }
 
   object_ref<XSymbolicLink> symlink(new XSymbolicLink(kernel_state()));
@@ -744,21 +861,29 @@ dword_result_t NtOpenSymbolicLinkObject_entry(
 DECLARE_XBOXKRNL_EXPORT1(NtOpenSymbolicLinkObject, kFileSystem, kImplemented);
 
 // https://docs.microsoft.com/en-us/windows/win32/devnotes/ntquerysymboliclinkobject
-dword_result_t NtQuerySymbolicLinkObject_entry(
-    dword_t handle, pointer_t<X_ANSI_STRING> target) {
+dword_result_t NtQuerySymbolicLinkObject_entry(dword_t handle,
+                                               pointer_t<X_ANSI_STRING> target,
+                                               lpdword_t returned_length_ptr) {
   auto symlink =
       kernel_state()->object_table()->LookupObject<XSymbolicLink>(handle);
   if (!symlink) {
     return X_STATUS_NO_SUCH_FILE;
   }
-  auto length = std::min(static_cast<size_t>(target->maximum_length),
-                         symlink->target().size());
+  // What fits is copied even when the target is longer than the buffer, and
+  // the returned length is the whole target's.
+  const auto target_length = static_cast<uint32_t>(symlink->target().size());
+  const uint32_t length =
+      std::min<uint32_t>(target_length, target->maximum_length);
   if (length > 0) {
     auto target_buf = kernel_memory()->TranslateVirtual(target->pointer);
     std::memcpy(target_buf, symlink->target().c_str(), length);
   }
   target->length = static_cast<uint16_t>(length);
-  return X_STATUS_SUCCESS;
+  if (returned_length_ptr) {
+    *returned_length_ptr = target_length;
+  }
+  return target_length > target->maximum_length ? X_STATUS_BUFFER_TOO_SMALL
+                                                : X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtQuerySymbolicLinkObject, kFileSystem, kImplemented);
 
@@ -811,6 +936,8 @@ dword_result_t NtDeviceIoControlFile_entry(
     auto buffer = output_buffer.as<X_PARTITION_INFO*>();
     buffer->unk = 0;
     buffer->total_size = cache_size;
+  } else if (io_control_code == X_IOCTL_CDROM_AUTHENTICATE_DISC) {
+    // The game in the drive is always an authentic disc.
   } else {
     XELOGD("NtDeviceIoControlFile(0x{:X}) - unhandled IOCTL!",
            uint32_t(io_control_code));
@@ -821,6 +948,37 @@ dword_result_t NtDeviceIoControlFile_entry(
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtDeviceIoControlFile, kFileSystem, kStub);
+
+// cache: is a host folder mounted for every title, so no STFS volume is made
+// over a cache partition and the caller's device object stays as it was.
+dword_result_t StfsCreateDevice_entry(lpvoid_t params, dword_t params_size) {
+  if (params_size != 0x58) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(StfsCreateDevice, kFileSystem, kStub);
+
+dword_result_t StfsControlDevice_entry(lpvoid_t device, dword_t control_code,
+                                       lpvoid_t buffer) {
+  if (control_code > 4) {
+    return X_STATUS_INVALID_DEVICE_REQUEST;
+  }
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(StfsControlDevice, kFileSystem, kStub);
+
+// A volume is dismounted by the DismountVolume routine of its device's driver.
+// The XDK cache drive's routine closes an event and deletes the device. It
+// isn't called here. The drive leaves both behind each time it's closed.
+dword_result_t IoDismountVolume_entry(lpvoid_t device_object) {
+  if (!device_object) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(IoDismountVolume, kFileSystem, kStub);
+
 // device_extension_size = additional bytes of data (aligned up to 8 byte
 // granularity) that will be allocated at the tail of the resulting device
 // object. although it is allocated at the tail, it is accessed through a
@@ -1001,6 +1159,17 @@ void IoDeleteDevice_entry(pointer_t<X_DEVICE_OBJECT> device_ptr,
 }
 
 DECLARE_XBOXKRNL_EXPORT1(IoDeleteDevice, kFileSystem, kStub);
+
+// A handle xenia opened sits on a host backed file system with no guest
+// volume to dismount. A valid one is all that is checked.
+dword_result_t IoDismountVolumeByFileHandle_entry(dword_t file_handle) {
+  auto file = kernel_state()->object_table()->LookupObject<XFile>(file_handle);
+  if (!file) {
+    return X_STATUS_INVALID_HANDLE;
+  }
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(IoDismountVolumeByFileHandle, kFileSystem, kStub);
 
 }  // namespace xboxkrnl
 }  // namespace kernel

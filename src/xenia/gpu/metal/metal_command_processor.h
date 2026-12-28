@@ -31,16 +31,14 @@
 #include "xenia/base/string_buffer.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/draw_util.h"
-#include "xenia/gpu/metal/dxil_shader.h"
-#include "xenia/gpu/metal/metal_dxil_binder.h"
+#include "xenia/gpu/guest_spirv_shader_cache.h"
+#include "xenia/gpu/metal/metal_draw_binder.h"
 #include "xenia/gpu/metal/metal_primitive_processor.h"
 #include "xenia/gpu/metal/metal_render_target_cache.h"
-#include "xenia/gpu/metal/metal_shader_converter.h"
+#include "xenia/gpu/metal/metal_shader.h"
 #include "xenia/gpu/metal/metal_shared_memory.h"
 #include "xenia/gpu/metal/metal_texture_cache.h"
 #include "xenia/gpu/metal/metal_zpd_visibility_pool.h"
-#include "xenia/gpu/metal/msl_bindings.h"
-#include "xenia/gpu/metal/msl_shader.h"
 #include "xenia/gpu/shader_storage.h"
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/ui/metal/metal_api.h"
@@ -57,7 +55,8 @@ namespace metal {
 
 class MetalGraphicsSystem;
 
-class MetalCommandProcessor : public CommandProcessor {
+class MetalCommandProcessor : public CommandProcessor,
+                              public GuestSpirvShaderCache::Host {
  protected:
 #define OVERRIDING_BASE_CMDPROCESSOR
 #include "../pm4_command_processor_declare.h"
@@ -68,9 +67,18 @@ class MetalCommandProcessor : public CommandProcessor {
                                  kernel::KernelState* kernel_state);
   ~MetalCommandProcessor();
 
+  void TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                    uint32_t length) override;
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) override;
-  void RestoreEdramSnapshot(const void* snapshot) override;
+  // Shared memory aliases guest memory so completing the queue is enough.
+  bool AwaitGuestMemoryWrites(uint32_t base, uint32_t size) override {
+    AwaitAllQueueOperationsCompletion();
+    return true;
+  }
+  bool AwaitHostGpuTotals(HostGpuTotals& totals_out) override;
+  void RestoreEdramSnapshot(const void* snapshot, size_t size_bytes) override;
   void InitializeTrace() override;
+  bool DumpEdramSnapshotToFile(const std::filesystem::path& path) override;
   void ClearCaches() override;
   void InvalidateGpuMemory() override;
   void ClearReadbackBuffers() override;
@@ -95,6 +103,9 @@ class MetalCommandProcessor : public CommandProcessor {
   uint32_t current_draw_index() const { return current_draw_index_; }
   uint64_t GetCurrentSubmission() const;
   uint64_t GetCompletedSubmission() const override;
+  // The frame being recorded, or the next one between frames.
+  uint64_t GetCurrentFrame() const { return frame_current_; }
+  uint64_t GetCompletedFrame() const { return frame_completed_; }
   // What a command buffer was created for, to attribute the per-frame count.
   // Submission kinds name what ended the previous one, since that is what
   // forced a new submission to be started.
@@ -131,12 +142,9 @@ class MetalCommandProcessor : public CommandProcessor {
   void DrainCommandBufferAutoreleasePool();
   // Sub-allocates from a command-buffer scoped pool, recycled once the GPU is
   // done with it.
-  bool AcquireSpirvArgumentBufferSlice(uint32_t bytes, uint32_t alignment,
-                                       MTL::Buffer** buffer_out,
-                                       NS::UInteger* offset_out);
-  const MetalShaderConverter& metal_shader_converter() const {
-    return metal_shader_converter_;
-  }
+  bool AcquireTransientBufferSlice(uint32_t bytes, uint32_t alignment,
+                                   MTL::Buffer** buffer_out,
+                                   NS::UInteger* offset_out);
   MTL::Buffer* null_buffer() const { return null_buffer_; }
   MTL::SamplerState* null_sampler() const { return null_sampler_; }
 
@@ -195,17 +203,9 @@ class MetalCommandProcessor : public CommandProcessor {
   bool IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                  IndexBufferInfo* index_buffer_info,
                  bool major_mode_explicit) override;
-  // SPIRV-Cross draw path — called from IssueDraw. Handles shader translation,
-  // pipeline creation, resource binding, and draw dispatch using native Metal
-  // encoder calls.
-  bool IssueDrawMsl(
-      Shader* vertex_shader, Shader* pixel_shader,
-      const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
-      bool primitive_polygonal, bool is_rasterization_done, bool memexport_used,
-      uint32_t normalized_color_mask, const RegisterFile& regs);
-  // SPIR-V -> DXIL -> AIR draw path. Resources go through the Metal Shader
-  // Converter argument buffer MetalDxilBinder builds instead of Metal slots.
-  bool IssueDrawDxil(
+  // Gets the guest draw's shaders and pipeline, binds its resources through
+  // MetalDrawBinder and encodes it.
+  bool EncodeDraw(
       Shader* vertex_shader, Shader* pixel_shader,
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
       bool primitive_polygonal, bool memexport_used,
@@ -222,11 +222,9 @@ class MetalCommandProcessor : public CommandProcessor {
   // next_kind attributes the submission this forces to be started.
   void EndCommandBuffer(
       CommandBufferKind next_kind = CommandBufferKind::kSubmissionOther);
-  // Reset per-render-encoder cached bindings/state for the SPIRV-Cross (MSL)
-  // path. Safe to call when no render encoder is active.
-  void ResetMslRenderEncoderStateCache();
-  // Reset cross-encoder SPIRV-Cross reuse caches at command-buffer boundaries.
-  void ResetMslCrossEncoderReuseCaches();
+  // Reset per-render-encoder cached bindings and state. Safe to call when no
+  // render encoder is active.
+  void ResetRenderEncoderStateCache();
   // Drops the cached bindings and states the render target cache's transfer
   // draws overwrote while sharing the guest's render encoder.
   void InvalidateRenderEncoderStateAfterDrawPassTransfers(
@@ -240,27 +238,24 @@ class MetalCommandProcessor : public CommandProcessor {
   // Commits the open submission, then blocks until every submission completes.
   void AwaitAllQueueOperationsCompletion();
   void AddGpuTimeHandler(MTL::CommandBuffer* command_buffer);
-  void WaitForPendingCompletionHandlers();
+  // Returns false if the wait timed out.
+  bool WaitForPendingCompletionHandlers();
   void ProcessCompletedSubmissions();
-  bool EnsureDrawRingCapacity();
-  // SPIRV-Cross path: uniforms buffer is command-buffer scoped to avoid
-  // CPU writes racing ahead of in-flight GPU reads.
-  bool EnsureSpirvUniformBuffer();
-  bool EnsureSpirvUniformBufferCapacity();
-  void ScheduleSpirvUniformBufferRelease(MTL::CommandBuffer* command_buffer);
-  void ScheduleSpirvArgumentBufferRelease(MTL::CommandBuffer* command_buffer);
+  void ScheduleTransientBufferRelease(MTL::CommandBuffer* command_buffer);
 
-  // Fixed-function depth/stencil state (mirrors Vulkan/D3D12 dynamic state).
+  // Fixed-function depth/stencil state (mirrors Vulkan dynamic state).
   void ApplyDepthStencilState(bool primitive_polygonal,
                               reg::RB_DEPTHCONTROL normalized_depth_control);
   void ApplyRasterizerState(bool primitive_polygonal);
 
-  // Draw setup shared by both guest shader paths.
+  // Draw setup.
 
   // Makes the vertex fetch and memexport ranges the draw touches resident in
   // shared memory.
-  bool RequestDrawSharedMemoryRanges(const Shader& vertex_shader,
-                                     const RegisterFile& regs);
+  bool RequestDrawSharedMemoryRanges(
+      const Shader& vertex_shader,
+      Shader::HostVertexShaderType host_vertex_shader_type,
+      const RegisterFile& regs);
   void ComputeDrawViewportInfo(const RegisterFile& regs,
                                const Shader* pixel_shader,
                                reg::RB_DEPTHCONTROL normalized_depth_control,
@@ -293,48 +288,28 @@ class MetalCommandProcessor : public CommandProcessor {
       Shader::HostVertexShaderType host_vertex_shader_type, bool tessellated,
       DrawIndexBuffer& index_buffer_out);
 
-  // Constants shared between the guest shader paths.
+  // Guest constant buffer layout.
   static constexpr size_t kStageCount = 2;  // Vertex + pixel.
   static constexpr size_t kNullBufferSize = 4096;
   static constexpr size_t kCbvSizeBytes = 4096;
-  static constexpr size_t kUniformsBytesPerTable = 6 * kCbvSizeBytes;
   static constexpr size_t kBoolLoopConstantsSize = (8 + 32) * sizeof(uint32_t);
   static constexpr size_t kFetchConstantsSize =
       xenos::kTextureFetchConstantCount * 6 * sizeof(uint32_t);
 
-  struct SpirvArgumentBufferPage {
+  struct TransientBufferPage {
     MTL::Buffer* buffer = nullptr;
     size_t bytes = 0;
     size_t offset = 0;
 
-    ~SpirvArgumentBufferPage();
+    ~TransientBufferPage();
   };
 
-  // System constants population (mirrors D3D12 implementation)
-  void UpdateSystemConstantValues(bool shared_memory_is_uav,
-                                  bool primitive_polygonal,
-                                  uint32_t line_loop_closing_index,
-                                  xenos::Endian index_endian,
-                                  const draw_util::ViewportInfo& viewport_info,
-                                  uint32_t used_texture_mask,
-                                  reg::RB_DEPTHCONTROL normalized_depth_control,
-                                  uint32_t normalized_color_mask);
-
-  // SPIRV-Cross (MSL) path - shader modification and pipeline helpers.
-  SpirvShaderTranslator::Modification GetCurrentSpirvVertexShaderModification(
-      const Shader& shader,
-      Shader::HostVertexShaderType host_vertex_shader_type,
-      uint32_t interpolator_mask) const;
-  SpirvShaderTranslator::Modification GetCurrentSpirvPixelShaderModification(
-      const Shader& shader, uint32_t interpolator_mask, uint32_t param_gen_pos,
-      reg::RB_DEPTHCONTROL normalized_depth_control,
-      uint32_t normalized_color_mask) const;
   void UpdateSpirvSystemConstantValues(
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
       bool primitive_polygonal, uint32_t line_loop_closing_index,
       xenos::Endian index_endian, const draw_util::ViewportInfo& viewport_info,
       uint32_t used_texture_mask, reg::RB_DEPTHCONTROL normalized_depth_control,
-      uint32_t normalized_color_mask);
+      uint32_t normalized_color_mask, uint32_t interpolator_mask);
   enum class ShaderCompileStatus {
     kReady,
     kPending,
@@ -352,7 +327,7 @@ class MetalCommandProcessor : public CommandProcessor {
   ShaderCompileStatus GetShaderCompileStatus(Shader::Translation* translation);
   // For a translation the caller has just read as kNotQueued. False means there
   // is no worker pool, so the caller has to compile it itself.
-  bool EnqueueShaderCompilation(Shader::Translation* translation, bool is_ios,
+  bool EnqueueShaderCompilation(Shader::Translation* translation,
                                 uint8_t priority);
   // Records a translation the draw thread could not translate to SPIR-V, so
   // the failure is reported once rather than retried by every later draw.
@@ -361,14 +336,38 @@ class MetalCommandProcessor : public CommandProcessor {
   // claim and the caller should retry rather than wait.
   ShaderCompileStatus EnsureTranslationSpirv(Shader::Translation* translation,
                                              SpirvShaderTranslator& translator);
-  // Builds the Metal function of one translation on whichever guest shader
-  // path is active: SPIR-V -> MSL, or SPIR-V -> DXIL -> AIR.
-  bool CompileHostShader(Shader::Translation* translation, bool is_ios);
-  std::unique_ptr<SpirvShaderTranslator> CreateSpirvShaderTranslator() const;
-  // The compiled function of a translation on the active path, null until
-  // CompileHostShader has succeeded for it.
+  // Builds the Metal function of one translation from its SPIR-V.
+  bool CompileHostShader(Shader::Translation* translation);
+
+  // GuestSpirvShaderCache::Host.
+  std::unique_ptr<SpirvShaderTranslator> CreateTranslator() const override;
+  // The pixel shaders don't convert the depth to float24.
+  bool depth_float24_round() const override { return false; }
+  bool depth_float24_convert_in_pixel_shader() const override { return false; }
+  bool raw_clipping_supported() const override { return true; }
+  // spirv2air lowers cull distances to clip distances.
+  bool cull_distances_supported() const override { return true; }
+  bool early_depth_stencil_hint_supported() const override { return true; }
+  // spirv2air has no second color output for dual-source blending.
+  bool CanUndoFixed16RemapForBlending(
+      xenos::ColorRenderTargetFormat format) const override {
+    return false;
+  }
+  // The compiled function of a translation, null until CompileHostShader has
+  // succeeded for it.
   static MTL::Function* GetHostShaderFunction(
       const Shader::Translation* translation);
+  // Sets the request's fragment function and, if the shader blends 7e3 render
+  // targets, its library.
+  static void SetPipelineFragmentShader(
+      PipelineCompileRequest& request,
+      const Shader::Translation* pixel_translation);
+  // The request's fragment function, retained, specialized with the blend
+  // control if the shader blends 7e3 render targets. False if specializing
+  // fails.
+  static bool AcquirePipelineFragmentFunction(
+      const PipelineCompileRequest& request, MTL::Function*& function_out,
+      std::string* error_out);
   bool EnqueuePipelineCompilation(const PipelineCompileRequest& request);
   // Rate-limited "draw skipped, still compiling" logging, shared by both guest
   // shader paths.
@@ -418,60 +417,19 @@ class MetalCommandProcessor : public CommandProcessor {
       SpirvShader& shader, uint64_t modification, bool allow_async,
       ShaderCompileStatus* compile_status_out);
 
-  // One MSC stage of a tessellated draw.
-  struct DxilTessellationStage {
-    MTL::Library* library = nullptr;
-    MTL::Function* function = nullptr;
-    std::string function_name;
-    MetalShaderReflection reflection;
-  };
-  // The host vertex and hull shaders linked with one guest domain shader.
-  // Tessellation emulation links all three together, so they are cached as a
-  // unit rather than per stage.
-  struct DxilTessellationShaders {
-    DxilTessellationShaders() = default;
-    DxilTessellationShaders(const DxilTessellationShaders&) = delete;
-    DxilTessellationShaders& operator=(const DxilTessellationShaders&) = delete;
-    ~DxilTessellationShaders() {
-      for (DxilTessellationStage* stage : {&vertex, &hull, &domain}) {
-        if (stage->function) {
-          stage->function->release();
-        }
-        if (stage->library) {
-          stage->library->release();
-        }
-      }
-    }
-
-    DxilTessellationStage vertex;
-    DxilTessellationStage hull;
-    DxilTessellationStage domain;
-  };
-  // The three linked stages for one guest domain shader. A compile thread
-  // builds them, so this reports kPending until it lands.
-  DxilTessellationShaders* GetDxilTessellationShaders(
-      DxilShader& domain_shader, uint64_t domain_modification,
-      xenos::TessellationMode tessellation_mode,
-      Shader::HostVertexShaderType host_vertex_shader_type, bool allow_async,
-      ShaderCompileStatus* compile_status_out);
-  MTL::RenderPipelineState* GetOrCreateDxilTessellationPipelineState(
-      const DxilTessellationShaders& shaders,
-      const Shader::Translation* domain_translation,
+  // The guest vertex shader is the domain shader of a tessellated draw, run
+  // as the post-tessellation vertex function.
+  MTL::RenderPipelineState* GetOrCreateTessellationPipelineState(
+      MetalShader::MetalTranslation* domain_translation,
+      MetalShader::MetalTranslation* pixel_translation,
       xenos::TessellationMode tessellation_mode,
       Shader::HostVertexShaderType host_vertex_shader_type,
-      DxilShader::DxilTranslation* pixel_translation, const RegisterFile& regs,
-      PipelineCompileStatus* compile_status_out);
-  MTL::RenderPipelineState* CreateDxilTessellationPipelineState(
-      const PipelineCompileRequest& request, std::string* error_out);
-  // Builds one linked stage set. Runs on a compile thread, from the domain
-  // SPIR-V the draw thread already produced.
-  bool BuildDxilTessellationShaders(
-      const std::vector<uint8_t>& domain_spirv, uint64_t domain_ucode_hash,
-      xenos::TessellationMode tessellation_mode,
-      Shader::HostVertexShaderType host_vertex_shader_type,
-      DxilTessellationShaders& shaders_out);
-  // MSC's tessellator lookup tables, allocated once and kept resident.
-  bool EnsureTessellatorTablesBuffer();
+      const RegisterFile& regs, PipelineCompileStatus* compile_status_out);
+  // Fills this draw's tessellation factors and the domain shader's control
+  // points on the CPU, binds them and draws the patches.
+  bool DrawTessellatedPatches(
+      const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
+      const DrawIndexBuffer& draw_index_buffer);
 
   // Metal device and command queue (from provider)
   MTL::Device* device_ = nullptr;
@@ -503,6 +461,14 @@ class MetalCommandProcessor : public CommandProcessor {
   std::unique_ptr<MetalSharedMemory> shared_memory_;
   std::unique_ptr<MetalPrimitiveProcessor> primitive_processor_;
   bool frame_open_ = false;
+  uint64_t frame_current_ = 1;
+  uint64_t frame_completed_ = 0;
+  struct ClosedFrame {
+    uint64_t frame;
+    uint64_t last_submission;
+  };
+  // Closed frames not known to be completed yet, oldest first.
+  std::deque<ClosedFrame> closed_frames_;
 
   bool saw_swap_ = false;
   uint32_t last_swap_ptr_ = 0;
@@ -521,45 +487,30 @@ class MetalCommandProcessor : public CommandProcessor {
   // Shader ucode disassembly buffer (used by AnalyzeUcode).
   StringBuffer ucode_disasm_buffer_;
 
-  // The cache holds MslShader or DxilShader depending on the active path; both
-  // derive from SpirvShader and share this translator's output. The translator
-  // is not thread safe, so each compile thread builds its own.
-  std::unique_ptr<SpirvShaderTranslator> spirv_shader_translator_;
+  // Its translator is not thread safe, so each compile thread builds its own.
+  std::unique_ptr<GuestSpirvShaderCache> guest_spirv_shader_cache_;
   SpirvShaderTranslator::Features spirv_translator_features_{false};
   bool spirv_translator_native_2x_msaa_ = false;
   uint32_t spirv_translator_resolution_scale_x_ = 1;
   uint32_t spirv_translator_resolution_scale_y_ = 1;
   std::unordered_map<uint64_t, std::unique_ptr<SpirvShader>>
       guest_shader_cache_;
-  // Owns the root signature the DXIL shaders are compiled against.
-  MetalShaderConverter metal_shader_converter_;
-  MetalDxilBinder dxil_binder_;
-  // Keyed by domain shader hash, modification, tessellation mode and host
-  // vertex shader type, which together pick all three linked stages.
-  std::unordered_map<uint64_t, std::unique_ptr<DxilTessellationShaders>>
-      dxil_tessellation_cache_;
-  MTL::Buffer* tessellator_tables_buffer_ = nullptr;
-  bool mesh_shader_supported_ = false;
+  MetalDrawBinder draw_binder_;
   // Includes user clip planes and tessellation constants.
   SpirvShaderTranslator::SystemConstants spirv_system_constants_ = {};
   struct ShaderCompileRequest {
     Shader::Translation* translation = nullptr;
     uint64_t shader_hash = 0;
     uint64_t modification = 0;
-    bool is_ios = false;
     uint8_t priority = 0;
   };
   // What a queued pipeline request builds. Each kind reads a different subset
   // of the request, but all of them are captured on the draw thread.
+  // Stored on disk, so the values never change.
   enum class PipelineKind : uint32_t {
-    kRender,
-    kMslTessellation,
-    kDxilTessellation,
+    kRender = 0,
+    kTessellation = 2,
   };
-  static constexpr bool IsTessellationPipelineKind(PipelineKind kind) {
-    return kind == PipelineKind::kMslTessellation ||
-           kind == PipelineKind::kDxilTessellation;
-  }
   // Everything that distinguishes one pipeline, in a form that survives to
   // disk. Its hash is the cache key, so replay lands where a draw looks.
   // Update kVersion if anything here changes!
@@ -578,14 +529,13 @@ class MetalCommandProcessor : public CommandProcessor {
     uint32_t sample_count;
 
     PipelineKind kind : 2;                          // 2
-    uint32_t alpha_to_mask_enable : 1;              // 3
-    xenos::TessellationMode tessellation_mode : 2;  // 5
+    xenos::TessellationMode tessellation_mode : 2;  // 4
     Shader::HostVertexShaderType host_vertex_shader_type
-        : Shader::kHostVertexShaderTypeBitCount;  // 9
-    uint32_t padding : 23;                        // 32
+        : Shader::kHostVertexShaderTypeBitCount;  // 8
+    uint32_t padding : 24;                        // 32
 
     // Increment when the layout or its meaning changes.
-    static constexpr uint32_t kVersion = 0x20260830;
+    static constexpr uint32_t kVersion = 0x20261202;
 
     // Copied whole, padding included, because the hash covers every byte.
     PipelineDescription() { Reset(); }
@@ -614,23 +564,10 @@ class MetalCommandProcessor : public CommandProcessor {
     uint64_t pipeline_key = 0;
     MTL::Function* vertex_function = nullptr;
     MTL::Function* fragment_function = nullptr;
-    uint8_t priority = 0;
-    // kDxilTessellation: owned by dxil_tessellation_cache_, which outlives
-    // every compile thread, as does the fragment library's translation.
-    const DxilTessellationShaders* tessellation_shaders = nullptr;
+    // With fragment_function blending 7e3 render targets in the shader, its
+    // library, to specialize it with the blend control.
     MTL::Library* fragment_library = nullptr;
-    std::string fragment_function_name;
-  };
-  // Building one DxilTessellationShaders set, off the draw thread.
-  struct TessellationShadersCompileRequest {
-    uint64_t key = 0;
-    // Points into the domain Translation, which is immutable once translated.
-    const std::vector<uint8_t>* domain_spirv = nullptr;
-    uint64_t domain_ucode_hash = 0;
-    xenos::TessellationMode tessellation_mode =
-        xenos::TessellationMode::kDiscrete;
-    Shader::HostVertexShaderType host_vertex_shader_type =
-        Shader::HostVertexShaderType::kVertex;
+    uint8_t priority = 0;
   };
   struct ShaderCompileRequestCompare {
     bool operator()(const ShaderCompileRequest& a,
@@ -655,9 +592,6 @@ class MetalCommandProcessor : public CommandProcessor {
   std::unordered_set<Shader::Translation*> async_shader_failed_;
   std::unordered_set<uint64_t> async_pipeline_pending_;
   std::unordered_set<uint64_t> async_pipeline_failed_;
-  std::queue<TessellationShadersCompileRequest> async_tess_shaders_queue_;
-  std::unordered_set<uint64_t> async_tess_shaders_pending_;
-  std::unordered_set<uint64_t> async_tess_shaders_failed_;
   std::mutex async_compile_mutex_;
   std::condition_variable async_compile_cv_;
   // Signalled when the last in-flight task finishes, for AwaitAsyncCompiles.
@@ -689,31 +623,13 @@ class MetalCommandProcessor : public CommandProcessor {
                           const uint32_t* host_address, uint32_t dword_count,
                           uint64_t hash);
   // Queues the creation of a pipeline loaded from storage for
-  // ReplayStoredPipelines. Returns nullptr with |vertex_shader_out| set, or why
-  // it didn't.
-  const char* QueueStoredPipeline(const PipelineStoredDescription& stored,
-                                  Shader*& vertex_shader_out);
+  // ReplayStoredPipelines. Returns nullptr, or why it didn't.
+  const char* QueueStoredPipeline(const PipelineStoredDescription& stored);
   std::unordered_map<uint64_t, MTL::RenderPipelineState*> async_pipeline_cache_;
 
-  // SPIRV-Cross tessellation support.
-  MTL::ComputePipelineState* tess_factor_pipeline_tri_ = nullptr;
-  MTL::ComputePipelineState* tess_factor_pipeline_quad_ = nullptr;
-  // Adaptive tessellation factor pipelines (read per-edge factors from shared
-  // memory instead of using a uniform value).
-  MTL::ComputePipelineState* tess_factor_pipeline_adaptive_tri_ = nullptr;
-  MTL::ComputePipelineState* tess_factor_pipeline_adaptive_quad_ = nullptr;
-  MTL::Buffer* tess_factor_buffer_ = nullptr;
-  uint32_t tess_factor_buffer_patch_capacity_ = 0;
-  bool InitializeMslTessellation();
-  void ShutdownMslTessellation();
-  MTL::RenderPipelineState* GetOrCreateMslTessPipelineState(
-      MslShader::MslTranslation* domain_translation,
-      MslShader::MslTranslation* pixel_translation,
-      Shader::HostVertexShaderType host_vertex_shader_type,
-      const RegisterFile& regs, PipelineCompileStatus* compile_status_out);
-  MTL::RenderPipelineState* CreateMslTessellationPipelineState(
+  // The domain shader is the post-tessellation vertex function.
+  MTL::RenderPipelineState* CreateTessellationPipelineState(
       const PipelineCompileRequest& request, std::string* error_out);
-  bool EnsureTessFactorBuffer(uint32_t patch_count);
 
   struct DepthStencilStateKey {
     uint32_t depth_control;
@@ -747,130 +663,36 @@ class MetalCommandProcessor : public CommandProcessor {
   // Render target cache for framebuffer management
   std::unique_ptr<MetalRenderTargetCache> render_target_cache_;
 
-  // Null resources for unbound slots (shared between MSC and SPIRV-Cross)
+  // Null resources for unbound slots.
   MTL::Buffer* null_buffer_ = nullptr;
   MTL::Texture* null_texture_ = nullptr;
   MTL::SamplerState* null_sampler_ = nullptr;
 
-  // Uniforms buffer and draw ring count (shared between MSC and SPIRV-Cross)
-  MTL::Buffer* uniforms_buffer_ = nullptr;
-  // SPIRV path may rotate through multiple uniforms buffers within a single
-  // Metal command buffer (at ring wrap boundaries). Track all of them so
-  // completion handlers can return every buffer to the available pool.
-  std::vector<MTL::Buffer*> command_buffer_spirv_uniform_buffers_;
-  size_t draw_ring_count_ = 0;
-  // Owning storage for all SPIRV-Cross uniforms buffers allocated for the
-  // current context.
-  std::vector<MTL::Buffer*> spirv_uniforms_pool_;
-  // Reusable SPIRV-Cross uniforms buffers returned from completed command
-  // buffers to reduce iOS allocation churn.
-  std::vector<MTL::Buffer*> spirv_uniforms_available_;
-  std::mutex spirv_uniforms_mutex_;
-  dispatch_semaphore_t spirv_uniforms_available_semaphore_ = nullptr;
-  bool spirv_uniforms_pool_initialized_ = false;
-  std::vector<std::shared_ptr<SpirvArgumentBufferPage>> spirv_argbuf_pool_;
-  std::vector<std::shared_ptr<SpirvArgumentBufferPage>>
-      command_buffer_spirv_argbuf_pages_;
+  std::vector<std::shared_ptr<TransientBufferPage>> transient_buffer_pool_;
+  std::vector<std::shared_ptr<TransientBufferPage>>
+      command_buffer_transient_buffer_pages_;
   std::unordered_map<MTL::CommandBuffer*,
-                     std::vector<std::shared_ptr<SpirvArgumentBufferPage>>>
-      pending_spirv_argbuf_releases_;
-  std::mutex spirv_argbuf_mutex_;
-
-  MTL::Library* depth_only_pixel_library_ = nullptr;
-  std::string depth_only_pixel_function_name_;
+                     std::vector<std::shared_ptr<TransientBufferPage>>>
+      pending_transient_buffer_releases_;
+  std::mutex transient_buffer_mutex_;
 
   bool logged_missing_texture_warning_ = false;
-  // SPIRV-Cross system/clip/tess constants versioning.
-  // Each ring-table slot tracks the last source version copied into it so
-  // draws can skip per-draw memcmp/copy churn for unchanged constants.
-  uint64_t msl_system_constants_version_ = 1;
-  MTL::Buffer* msl_constants_versioned_uniform_buffer_ = nullptr;
-  std::vector<uint64_t> msl_system_constants_written_vertex_versions_;
-  std::vector<uint64_t> msl_system_constants_written_pixel_versions_;
-  // SPIRV-Cross path: highest texture/sampler slot counts bound on the current
-  // render encoder. Used to clear trailing slots when a later draw uses fewer
-  // resources, preventing stale state leakage between draws.
-  uint32_t msl_bound_vertex_texture_count_ = 0;
-  uint32_t msl_bound_pixel_texture_count_ = 0;
-  uint32_t msl_bound_vertex_sampler_count_ = 0;
-  uint32_t msl_bound_pixel_sampler_count_ = 0;
-  uint64_t msl_bound_vertex_texture_binding_uid_ = 0;
-  uint64_t msl_bound_pixel_texture_binding_uid_ = 0;
-  uint64_t msl_bound_vertex_sampler_binding_uid_ = 0;
-  uint64_t msl_bound_pixel_sampler_binding_uid_ = 0;
-  std::array<MTL::Texture*, MslTextureIndex::kMaxPerStage>
-      msl_bound_vertex_textures_{};
-  std::array<MTL::Texture*, MslTextureIndex::kMaxPerStage>
-      msl_bound_pixel_textures_{};
-  std::array<MTL::SamplerState*, MslSamplerIndex::kMaxPerStage>
-      msl_bound_vertex_samplers_{};
-  std::array<MTL::SamplerState*, MslSamplerIndex::kMaxPerStage>
-      msl_bound_pixel_samplers_{};
-  MTL::Buffer* msl_bound_vertex_argument_buffer_ = nullptr;
-  MTL::Buffer* msl_bound_pixel_argument_buffer_ = nullptr;
-  NS::UInteger msl_bound_vertex_argument_buffer_offset_ = 0;
-  NS::UInteger msl_bound_pixel_argument_buffer_offset_ = 0;
-  bool msl_bound_vertex_argument_buffer_offset_valid_ = false;
-  bool msl_bound_pixel_argument_buffer_offset_valid_ = false;
-  MTL::Buffer* msl_bound_shared_memory_buffer_ = nullptr;
-  MTL::Buffer* msl_bound_null_buffer_ = nullptr;
-  // Cached argument buffer content for change detection — skip re-encoding
-  // when textures/samplers haven't changed between draws.
-  std::array<const MTL::Texture*, MslTextureIndex::kMaxPerStage>
-      msl_last_argbuf_vertex_textures_{};
-  uint32_t msl_last_argbuf_vertex_texture_count_ = 0;
-  std::array<const MTL::SamplerState*, MslSamplerIndex::kMaxPerStage>
-      msl_last_argbuf_vertex_samplers_{};
-  uint32_t msl_last_argbuf_vertex_sampler_count_ = 0;
-  MTL::Buffer* msl_last_argbuf_vertex_buffer_ = nullptr;
-  NS::UInteger msl_last_argbuf_vertex_offset_ = 0;
-  const MslShader::MslTranslation* msl_last_argbuf_vertex_translation_ =
-      nullptr;
-  uint32_t msl_last_argbuf_vertex_encoded_length_ = 0;
-  uint64_t msl_last_argbuf_vertex_layout_uid_ = 0;
-  std::array<const MTL::Texture*, MslTextureIndex::kMaxPerStage>
-      msl_last_argbuf_pixel_textures_{};
-  uint32_t msl_last_argbuf_pixel_texture_count_ = 0;
-  std::array<const MTL::SamplerState*, MslSamplerIndex::kMaxPerStage>
-      msl_last_argbuf_pixel_samplers_{};
-  uint32_t msl_last_argbuf_pixel_sampler_count_ = 0;
-  MTL::Buffer* msl_last_argbuf_pixel_buffer_ = nullptr;
-  NS::UInteger msl_last_argbuf_pixel_offset_ = 0;
-  const MslShader::MslTranslation* msl_last_argbuf_pixel_translation_ = nullptr;
-  uint32_t msl_last_argbuf_pixel_encoded_length_ = 0;
-  uint64_t msl_last_argbuf_pixel_layout_uid_ = 0;
-  // D3D12-style SPIRV constant cache state.
-  std::array<uint64_t, 4> msl_current_float_constant_map_vertex_{};
-  std::array<uint64_t, 4> msl_current_float_constant_map_pixel_{};
-  bool msl_float_constants_dirty_vertex_ = true;
-  bool msl_float_constants_dirty_pixel_ = true;
-  bool msl_bool_loop_constants_dirty_ = true;
-  bool msl_fetch_constants_dirty_ = true;
-  std::array<uint8_t, kCbvSizeBytes> msl_cached_float_constants_vertex_{};
-  std::array<uint8_t, kCbvSizeBytes> msl_cached_float_constants_pixel_{};
-  std::array<uint8_t, kCbvSizeBytes> msl_cached_bool_loop_constants_{};
-  std::array<uint8_t, kCbvSizeBytes> msl_cached_fetch_constants_{};
-  // Uniforms slot binding dedupe.
-  MTL::Buffer* msl_bound_uniforms_buffer_ = nullptr;
-  NS::UInteger msl_bound_uniforms_vs_base_offset_ = 0;
-  NS::UInteger msl_bound_uniforms_ps_base_offset_ = 0;
-  bool msl_bound_uniforms_offsets_valid_ = false;
-  MTL::RenderPipelineState* msl_bound_pipeline_state_ = nullptr;
-  bool msl_viewport_valid_ = false;
-  MTL::Viewport msl_viewport_ = {};
-  bool msl_scissor_valid_ = false;
-  MTL::ScissorRect msl_scissor_ = {};
-  bool msl_rasterizer_state_valid_ = false;
-  MTL::CullMode msl_cull_mode_ = MTL::CullModeNone;
-  MTL::Winding msl_winding_ = MTL::WindingClockwise;
-  MTL::TriangleFillMode msl_fill_mode_ = MTL::TriangleFillModeFill;
-  float msl_depth_bias_constant_ = 0.0f;
-  float msl_depth_bias_slope_ = 0.0f;
-  float msl_depth_bias_clamp_ = 0.0f;
-  MTL::DepthClipMode msl_depth_clip_mode_ = MTL::DepthClipModeClip;
-  MTL::DepthStencilState* msl_depth_stencil_state_ = nullptr;
-  bool msl_stencil_reference_valid_ = false;
-  uint32_t msl_stencil_reference_ = 0;
+  // SPIR-V constant cache state.
+  std::array<uint64_t, 4> current_float_constant_map_vertex_{};
+  std::array<uint64_t, 4> current_float_constant_map_pixel_{};
+  bool float_constants_dirty_vertex_ = true;
+  bool float_constants_dirty_pixel_ = true;
+  bool bool_loop_constants_dirty_ = true;
+  bool fetch_constants_dirty_ = true;
+  std::array<uint8_t, kCbvSizeBytes> cached_float_constants_vertex_{};
+  std::array<uint8_t, kCbvSizeBytes> cached_float_constants_pixel_{};
+  std::array<uint8_t, kCbvSizeBytes> cached_bool_loop_constants_{};
+  std::array<uint8_t, kCbvSizeBytes> cached_fetch_constants_{};
+  MTL::RenderPipelineState* bound_pipeline_state_ = nullptr;
+  bool bound_viewport_valid_ = false;
+  MTL::Viewport bound_viewport_ = {};
+  bool bound_scissor_valid_ = false;
+  MTL::ScissorRect bound_scissor_ = {};
 
   // Fixed-function dynamic state cached per render encoder.
   float ff_blend_factor_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -949,7 +771,7 @@ class MetalCommandProcessor : public CommandProcessor {
     AwaitAllQueueOperationsCompletion();
   }
   // Fences wait for export output.
-  // TODO(has207): hold them back as D3D12 and Vulkan do, as waiting stalls at
+  // TODO(has207): hold them back as Vulkan does, as waiting stalls at
   // every fence after a vertex shader export. submission_current_ is the
   // command buffer being recorded and completions arrive in order. Missing are
   // EndSubmissionForMemexport ending that command buffer and telling an ended

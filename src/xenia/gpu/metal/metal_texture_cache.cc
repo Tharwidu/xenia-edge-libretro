@@ -94,21 +94,6 @@
 
 DEFINE_bool(metal_force_bc_decompress, false,
             "Force BC1/2/3/5/DXN decompression to RGBA8/RG8 (debug).", "Metal");
-DEFINE_bool(metal_texture_cache_use_private, true,
-            "Use MTLStorageModePrivate for Metal texture cache textures when "
-            "GPU upload paths support it.",
-            "Metal");
-DEFINE_bool(metal_texture_upload_via_blit, true,
-            "Upload textures via staging buffers and GPU blit copies instead "
-            "of CPU replaceRegion.",
-            "Metal");
-
-DEFINE_bool(metal_use_heaps, true,
-            "Use MTLHeap-backed allocations for guest textures in Metal to "
-            "reduce allocation overhead and fragmentation.",
-            "Metal");
-DEFINE_int32(metal_heap_min_bytes, 33554432,
-             "Minimum heap size (bytes) for Metal heap allocations.", "Metal");
 
 namespace xe {
 namespace gpu {
@@ -122,6 +107,9 @@ constexpr uint64_t kScaledResolveRetiredMaxBytes = 64ull * 1024ull * 1024ull;
 constexpr uint64_t kUploadBufferPoolMaxBytes = 512ull * 1024ull * 1024ull;
 constexpr uint64_t kScaledResolveRetiredMaxBytes = 256ull * 1024ull * 1024ull;
 #endif
+
+// The smallest heap the texture heap pool allocates.
+constexpr size_t kTextureHeapMinBytes = 32 * 1024 * 1024;
 
 struct MetalLoadConstants {
   uint32_t is_tiled_3d_endian_scale;
@@ -234,8 +222,7 @@ bool AreDimensionsCompatible(xenos::FetchOpDimension shader_dimension,
     case xenos::FetchOpDimension::k1D:
     case xenos::FetchOpDimension::k2D:
       return texture_dimension == xenos::DataDimension::k1D ||
-             texture_dimension == xenos::DataDimension::k2DOrStacked ||
-             texture_dimension == xenos::DataDimension::k3D;
+             texture_dimension == xenos::DataDimension::k2DOrStacked;
     case xenos::FetchOpDimension::k3DOrStacked:
       return texture_dimension == xenos::DataDimension::k3D;
     case xenos::FetchOpDimension::kCube:
@@ -459,25 +446,11 @@ MetalTextureCache::MetalTextureCache(MetalCommandProcessor* command_processor,
                                      MetalSharedMemory& shared_memory,
                                      uint32_t draw_resolution_scale_x,
                                      uint32_t draw_resolution_scale_y)
-    : TextureCache(
-          register_file, shared_memory,
-          command_processor ? &command_processor->trace_writer() : nullptr,
-          draw_resolution_scale_x, draw_resolution_scale_y),
+    : TextureCache(register_file, shared_memory, draw_resolution_scale_x,
+                   draw_resolution_scale_y),
       command_processor_(command_processor) {}
 
 MetalTextureCache::~MetalTextureCache() { Shutdown(); }
-
-MTL::StorageMode MetalTextureCache::GetCacheTextureStorageMode() const {
-  if (!::cvars::metal_texture_upload_via_blit ||
-      !::cvars::metal_texture_cache_use_private) {
-    return MTL::StorageModeShared;
-  }
-  return MTL::StorageModePrivate;
-}
-
-bool MetalTextureCache::ShouldUploadViaBlit() const {
-  return ::cvars::metal_texture_upload_via_blit;
-}
 
 void MetalTextureCache::BeginUploadCommandBufferBatch() {
   ++upload_batch_depth_;
@@ -488,7 +461,7 @@ MTL::CommandBuffer* MetalTextureCache::EnsureUploadCommandBufferBatch() {
   if (upload_batch_command_buffer_) {
     return upload_batch_command_buffer_;
   }
-  if (!upload_batch_depth_ || !ShouldUploadViaBlit() || !command_processor_) {
+  if (!upload_batch_depth_ || !command_processor_) {
     return nullptr;
   }
   // Committed ahead of the still-open draw command buffer, the same ordering a
@@ -714,9 +687,8 @@ MTL::PixelFormat MetalTextureCache::GetPixelFormatForKey(TextureKey key) const {
     case xenos::TextureFormat::k_8_8:
       return MTL::PixelFormatRG8Unorm;
     case xenos::TextureFormat::k_1_5_5_5:
-      // The R5G5B5A1ToB5G5R5A1 load shader outputs the layout D3D12 pairs
-      // with DXGI_FORMAT_B5G5R5A1_UNORM and Vulkan with
-      // VK_FORMAT_A1R5G5B5_UNORM_PACK16, which is BGR5A1Unorm, not
+      // The R5G5B5A1ToB5G5R5A1 load shader outputs the layout Vulkan pairs
+      // with VK_FORMAT_A1R5G5B5_UNORM_PACK16, which is BGR5A1Unorm, not
       // A1BGR5Unorm.
       return MTL::PixelFormatBGR5A1Unorm;
     case xenos::TextureFormat::k_5_6_5:
@@ -831,7 +803,6 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
   const texture_util::TextureGuestLayout& guest_layout = texture.guest_layout();
   xenos::DataDimension dimension = key.dimension;
   bool is_3d = dimension == xenos::DataDimension::k3D;
-  bool is_3d_tiling = is_3d || texture.force_load_3d_tiling();
 
   uint32_t width = key.GetWidth();
   uint32_t height = key.GetHeight();
@@ -948,8 +919,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     uint32_t width_blocks = width_texels_scaled / host_block_width;
     uint32_t height_blocks = height_texels_scaled / host_block_height;
 
-    const uint32_t row_pitch_alignment =
-        ShouldUploadViaBlit() ? uint32_t(256) : uint32_t(16);
+    const uint32_t row_pitch_alignment = 256;
     uint32_t row_pitch_bytes =
         xe::align(xe::round_up(width_blocks, host_x_blocks_per_thread) *
                       load_shader_info.bytes_per_host_block,
@@ -1052,8 +1022,6 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     return false;
   }
 
-  const bool use_blit_upload = ShouldUploadViaBlit();
-
   auto find_stored_level =
       [&](bool is_base_storage,
           uint32_t stored_level) -> const StoredLevelHostLayout* {
@@ -1068,12 +1036,11 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
   MTL::CommandBuffer* current_command_buffer =
       command_processor_ ? command_processor_->GetCurrentCommandBuffer()
                          : nullptr;
-  bool use_upload_batch =
-      use_blit_upload && upload_batch_depth_ && command_processor_;
+  bool use_upload_batch = upload_batch_depth_ && command_processor_;
   // Reuse the current command buffer whenever no render pass encoder is active.
   // This keeps copy/resolve and texture-upload ordering within one submission.
   bool use_current_command_buffer =
-      use_blit_upload && command_processor_ && current_command_buffer &&
+      command_processor_ && current_command_buffer &&
       !command_processor_->HasActiveRenderEncoder();
   if (use_upload_batch && texture_resolution_scaled) {
     bool needs_base_scaled_range = false;
@@ -1236,7 +1203,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     for (uint32_t slice = 0; slice < array_size; ++slice) {
       MetalLoadConstants constants = {};
       constants.is_tiled_3d_endian_scale =
-          uint32_t(key.tiled) | (uint32_t(is_3d_tiling) << 1) |
+          uint32_t(key.tiled) | (uint32_t(is_3d) << 1) |
           (uint32_t(key.endianness) << 2) | (texture_resolution_scale_x << 4) |
           (texture_resolution_scale_y << 7);
       constants.guest_offset = level_guest_offset;
@@ -1280,7 +1247,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
   }
 
   MTL::Texture* mtl_texture = metal_texture->metal_texture();
-  if (use_blit_upload) {
+  {
     SCOPE_profile_cpu_i("gpu", "MetalTextureCache::EncodeUploadBlits");
     MTL::BlitCommandEncoder* blit = cmd->blitCommandEncoder();
     if (!blit) {
@@ -1419,115 +1386,6 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       });
       cmd->commit();
     }
-  } else {
-    cmd->commit();
-    cmd->waitUntilCompleted();
-
-    uint8_t* dest_data = static_cast<uint8_t*>(dest_buffer->contents());
-    if (!dest_data) {
-      release_buffer_immediate(constants_buffer, constants_buffer_size);
-      release_buffer_immediate(dest_buffer, size_t(dest_buffer_size));
-      return false;
-    }
-
-    auto find_stored_level =
-        [&](bool is_base_storage,
-            uint32_t stored_level) -> const StoredLevelHostLayout* {
-      for (const StoredLevelHostLayout& layout : stored_levels) {
-        if (layout.is_base == is_base_storage && layout.level == stored_level) {
-          return &layout;
-        }
-      }
-      return nullptr;
-    };
-
-    uint32_t bytes_per_host_block = load_shader_info.bytes_per_host_block;
-
-    for (uint32_t level = level_first; level <= level_last; ++level) {
-      uint32_t stored_level = std::min(level, level_packed);
-      bool is_base_storage =
-          stored_level == 0 && (level_packed != 0 || level == 0);
-      const StoredLevelHostLayout* stored_layout =
-          find_stored_level(is_base_storage, stored_level);
-      if (!stored_layout) {
-        continue;
-      }
-
-      uint32_t level_width_unscaled = std::max(width >> level, uint32_t(1));
-      uint32_t level_height_unscaled = std::max(height >> level, uint32_t(1));
-      uint32_t level_depth = std::max(depth >> level, uint32_t(1));
-      uint32_t level_width_scaled =
-          level_width_unscaled * texture_resolution_scale_x;
-      uint32_t level_height_scaled =
-          level_height_unscaled * texture_resolution_scale_y;
-
-      uint32_t upload_width = level_width_scaled;
-      uint32_t upload_height = level_height_scaled;
-      if (host_block_compressed) {
-        upload_width = xe::round_up(upload_width, host_block_width);
-        upload_height = xe::round_up(upload_height, host_block_height);
-      }
-
-      uint32_t packed_offset_blocks_x = 0;
-      uint32_t packed_offset_blocks_y = 0;
-      uint32_t packed_offset_z = 0;
-      if (level >= level_packed) {
-        texture_util::GetPackedMipOffset(
-            width, height, depth, key.format, level, packed_offset_blocks_x,
-            packed_offset_blocks_y, packed_offset_z);
-      }
-
-      for (uint32_t slice = 0; slice < array_size; ++slice) {
-        const uint8_t* slice_base = dest_data +
-                                    stored_layout->dest_offset_bytes +
-                                    slice * stored_layout->slice_size_bytes;
-
-        const uint8_t* source_ptr = slice_base;
-        size_t bytes_per_image = size_t(stored_layout->row_pitch_bytes) *
-                                 stored_layout->height_blocks;
-        if (level >= level_packed) {
-          if (host_block_compressed) {
-            uint32_t packed_offset_blocks_x_scaled =
-                packed_offset_blocks_x * texture_resolution_scale_x;
-            uint32_t packed_offset_blocks_y_scaled =
-                packed_offset_blocks_y * texture_resolution_scale_y;
-            source_ptr += packed_offset_z * bytes_per_image;
-            source_ptr +=
-                packed_offset_blocks_y_scaled * stored_layout->row_pitch_bytes;
-            source_ptr += packed_offset_blocks_x_scaled * bytes_per_block;
-          } else {
-            uint32_t packed_offset_texels_x =
-                packed_offset_blocks_x * block_width;
-            uint32_t packed_offset_texels_y =
-                packed_offset_blocks_y * block_height;
-            packed_offset_texels_x *= texture_resolution_scale_x;
-            packed_offset_texels_y *= texture_resolution_scale_y;
-            source_ptr += packed_offset_z * bytes_per_image;
-            source_ptr +=
-                packed_offset_texels_y * stored_layout->row_pitch_bytes;
-            source_ptr += packed_offset_texels_x * bytes_per_host_block;
-          }
-        }
-
-        if (dimension == xenos::DataDimension::k3D) {
-          MTL::Region region = MTL::Region::Make3D(0, 0, 0, upload_width,
-                                                   upload_height, level_depth);
-          mtl_texture->replaceRegion(region, level, 0, source_ptr,
-                                     stored_layout->row_pitch_bytes,
-                                     bytes_per_image);
-        } else {
-          MTL::Region region =
-              MTL::Region::Make2D(0, 0, upload_width, upload_height);
-          mtl_texture->replaceRegion(region, level, slice, source_ptr,
-                                     stored_layout->row_pitch_bytes, 0);
-        }
-      }
-    }
-  }
-
-  if (!use_blit_upload) {
-    release_buffer_immediate(constants_buffer, constants_buffer_size);
-    release_buffer_immediate(dest_buffer, size_t(dest_buffer_size));
   }
 
   return true;
@@ -1630,23 +1488,13 @@ bool MetalTextureCache::Initialize() {
         "Metal: BC texture compression not supported by this device; forcing "
         "BCn decompression");
   }
-  if (::cvars::metal_texture_cache_use_private &&
-      !::cvars::metal_texture_upload_via_blit) {
-    XELOGW(
-        "Metal texture cache: private textures requested but blit uploads "
-        "disabled; forcing shared textures");
-  }
-
   {
     std::lock_guard<std::mutex> lock(upload_buffer_pool_mutex_);
     upload_buffer_pool_ =
         std::make_shared<UploadBufferPool>(device, kUploadBufferPoolMaxBytes);
   }
-  if (::cvars::metal_use_heaps) {
-    size_t min_heap_bytes = std::max<int32_t>(0, ::cvars::metal_heap_min_bytes);
-    texture_heap_pool_ = std::make_unique<MetalHeapPool>(
-        device, GetCacheTextureStorageMode(), min_heap_bytes, "XeniaTex");
-  }
+  texture_heap_pool_ = std::make_unique<MetalHeapPool>(
+      device, MTL::StorageModePrivate, kTextureHeapMinBytes, "XeniaTex");
 
   InitializeNorm16Selection(device);
 
@@ -2116,9 +1964,7 @@ MTL::Texture* MetalTextureCache::CreateTexture2D(
   }
 
   // Always create 2D array textures (even with a single layer) so that the
-  // Metal texture type matches the shader expectation of texture2d_array,
-  // mirroring the D3D12 backend which uses TEXTURE2DARRAY SRVs for 1D/2D
-  // textures.
+  // Metal texture type matches the shader expectation of texture2d_array.
   array_length = std::max(array_length, 1u);
 
   MTL::TextureDescriptor* descriptor = MTL::TextureDescriptor::alloc()->init();
@@ -2131,7 +1977,7 @@ MTL::Texture* MetalTextureCache::CreateTexture2D(
   descriptor->setMipmapLevelCount(mip_levels);
   descriptor->setUsage(MTL::TextureUsageShaderRead |
                        MTL::TextureUsagePixelFormatView);
-  descriptor->setStorageMode(GetCacheTextureStorageMode());
+  descriptor->setStorageMode(MTL::StorageModePrivate);
   descriptor->setSwizzle(swizzle);
 
   if (!ValidateTextureDescriptorBeforeCreation(descriptor)) {
@@ -2140,8 +1986,7 @@ MTL::Texture* MetalTextureCache::CreateTexture2D(
   }
 
   MTL::Texture* texture = nullptr;
-  if (texture_heap_pool_ &&
-      descriptor->storageMode() == MTL::StorageModePrivate) {
+  if (texture_heap_pool_) {
     texture = texture_heap_pool_->CreateTexture(descriptor);
   }
   if (!texture) {
@@ -2184,7 +2029,7 @@ MTL::Texture* MetalTextureCache::CreateTexture3D(
   descriptor->setMipmapLevelCount(mip_levels);
   descriptor->setUsage(MTL::TextureUsageShaderRead |
                        MTL::TextureUsagePixelFormatView);
-  descriptor->setStorageMode(GetCacheTextureStorageMode());
+  descriptor->setStorageMode(MTL::StorageModePrivate);
   descriptor->setSwizzle(swizzle);
 
   if (!ValidateTextureDescriptorBeforeCreation(descriptor)) {
@@ -2193,8 +2038,7 @@ MTL::Texture* MetalTextureCache::CreateTexture3D(
   }
 
   MTL::Texture* texture = nullptr;
-  if (texture_heap_pool_ &&
-      descriptor->storageMode() == MTL::StorageModePrivate) {
+  if (texture_heap_pool_) {
     texture = texture_heap_pool_->CreateTexture(descriptor);
   }
   if (!texture) {
@@ -2237,7 +2081,7 @@ MTL::Texture* MetalTextureCache::CreateTextureCube(
   descriptor->setMipmapLevelCount(mip_levels);
   descriptor->setUsage(MTL::TextureUsageShaderRead |
                        MTL::TextureUsagePixelFormatView);
-  descriptor->setStorageMode(GetCacheTextureStorageMode());
+  descriptor->setStorageMode(MTL::StorageModePrivate);
   descriptor->setSwizzle(swizzle);
 
   if (!ValidateTextureDescriptorBeforeCreation(descriptor)) {
@@ -2246,8 +2090,7 @@ MTL::Texture* MetalTextureCache::CreateTextureCube(
   }
 
   MTL::Texture* texture = nullptr;
-  if (texture_heap_pool_ &&
-      descriptor->storageMode() == MTL::StorageModePrivate) {
+  if (texture_heap_pool_) {
     texture = texture_heap_pool_->CreateTexture(descriptor);
   }
   if (!texture) {
@@ -2485,21 +2328,9 @@ MTL::Texture* MetalTextureCache::GetTextureForBinding(
   texture->MarkAsUsed();
   auto* metal_texture = static_cast<MetalTexture*>(texture);
   MTL::Texture* result = nullptr;
-  const bool use_3d_as_2d =
-      binding->key.dimension == xenos::DataDimension::k3D &&
-      (dimension == xenos::FetchOpDimension::k1D ||
-       dimension == xenos::FetchOpDimension::k2D);
   if (metal_texture) {
-    if (use_3d_as_2d) {
-      result = metal_texture->GetOrCreate3DAs2DView(binding->host_swizzle,
-                                                    dimension, is_signed);
-      if (!result) {
-        return get_null_texture_for_dimension();
-      }
-    } else {
-      result = metal_texture->GetOrCreateView(binding->host_swizzle, dimension,
-                                              is_signed);
-    }
+    result = metal_texture->GetOrCreateView(binding->host_swizzle, dimension,
+                                            is_signed);
   }
   return result ? result : get_null_texture_for_dimension();
 }
@@ -2649,8 +2480,7 @@ static xenos::ClampMode NormalizeClampModeStatic(xenos::ClampMode clamp_mode) {
 static MetalTextureCache::SamplerParameters BuildSamplerParametersFromFetch(
     const RegisterFile& regs, uint32_t fetch_constant,
     xenos::TextureFilter req_mag_filter, xenos::TextureFilter req_min_filter,
-    xenos::TextureFilter req_mip_filter, xenos::AnisoFilter req_aniso_filter,
-    bool border_color_forced, xenos::BorderColor forced_border_color) {
+    xenos::TextureFilter req_mip_filter, xenos::AnisoFilter req_aniso_filter) {
   xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(fetch_constant);
 
   MetalTextureCache::SamplerParameters parameters;
@@ -2665,8 +2495,7 @@ static MetalTextureCache::SamplerParameters BuildSamplerParametersFromFetch(
   if (xenos::ClampModeUsesBorder(parameters.clamp_x) ||
       xenos::ClampModeUsesBorder(parameters.clamp_y) ||
       xenos::ClampModeUsesBorder(parameters.clamp_z)) {
-    parameters.border_color =
-        border_color_forced ? forced_border_color : fetch.border_color;
+    parameters.border_color = fetch.border_color;
   } else {
     parameters.border_color = xenos::BorderColor::k_ABGR_Black;
   }
@@ -2724,8 +2553,7 @@ MetalTextureCache::SamplerParameters MetalTextureCache::GetSamplerParameters(
   SCOPE_profile_cpu_f("gpu");
   return BuildSamplerParametersFromFetch(
       register_file(), binding.fetch_constant, binding.mag_filter,
-      binding.min_filter, binding.mip_filter, binding.aniso_filter,
-      binding.border_color_forced, binding.forced_border_color);
+      binding.min_filter, binding.mip_filter, binding.aniso_filter);
 }
 
 MTL::SamplerState* MetalTextureCache::GetOrCreateSampler(
@@ -2842,12 +2670,18 @@ uint32_t MetalTextureCache::GetHostFormatSwizzle(TextureKey key) const {
     case xenos::TextureFormat::k_16_16_FLOAT:
     case xenos::TextureFormat::k_DXN:
     case xenos::TextureFormat::k_32_32_FLOAT:
-      return xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG;
+    case xenos::TextureFormat::k_CTX1:
+      return xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG;
 
     case xenos::TextureFormat::k_5_6_5:
     case xenos::TextureFormat::k_10_11_11:
     case xenos::TextureFormat::k_11_11_10:
-      return xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB;
+      return xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR;
+
+    case xenos::TextureFormat::k_6_5_5:
+      // The load shader places guest green in host blue and guest blue in
+      // host green.
+      return XE_GPU_MAKE_TEXTURE_SWIZZLE(R, B, G, R);
 
     case xenos::TextureFormat::k_4_4_4_4:
     case xenos::TextureFormat::k_DXT3A_AS_1_1_1_1:
@@ -2992,8 +2826,7 @@ bool MetalTextureCache::GetScaledResolveRange(
   uint32_t scale_area = draw_resolution_scale_x() * draw_resolution_scale_y();
   uint64_t start_scaled = uint64_t(start_unscaled) * scale_area;
   // The last unscaled byte maps to scale_area scaled bytes; end_scaled must
-  // cover all of them (i.e. last_unscaled * scale_area + scale_area - 1),
-  // matching the D3D12 backend's rounding of length_unscaled * scale_area.
+  // cover all of them (i.e. last_unscaled * scale_area + scale_area - 1).
   uint64_t length_scaled = uint64_t(length_unscaled) * scale_area;
   if (length_scaled_alignment_log2) {
     uint64_t alignment_mask = (uint64_t(1) << length_scaled_alignment_log2) - 1;
@@ -3318,25 +3151,15 @@ bool MetalTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   }
 
   // GPU-based loading path for Metal texture_load_* shaders only (parity with
-  // D3D12/Vulkan; no CPU untile fallback).
-  if (!TryGpuLoadTexture(texture, load_base, load_mips)) {
-    return false;
-  }
-
-  // The 3D-as-2D wrapper holds a copy of the base texture's data, so a reload
-  // leaves it stale. Only a base texture ever owns one.
-  if (texture.key().dimension == xenos::DataDimension::k3D) {
-    metal_texture->Invalidate3DAs2DView();
-  }
-  return true;
+  // Vulkan; no CPU untile fallback).
+  return TryGpuLoadTexture(texture, load_base, load_mips);
 }
 
 // MetalTexture implementation
 MetalTextureCache::MetalTexture::MetalTexture(MetalTextureCache& texture_cache,
                                               const TextureKey& key,
-                                              MTL::Texture* metal_texture,
-                                              bool track_usage)
-    : Texture(texture_cache, key, track_usage),
+                                              MTL::Texture* metal_texture)
+    : Texture(texture_cache, key),
       texture_cache_(texture_cache),
       metal_texture_(metal_texture) {
   if (metal_texture_) {
@@ -3397,7 +3220,7 @@ MTL::Texture* MetalTextureCache::MetalTexture::GetOrCreateView(
   MTL::TextureType view_type = metal_texture_->textureType();
   switch (dimension) {
     case xenos::FetchOpDimension::kCube:
-      // SPIRV-Cross translates cube fetches to non-array cube textures.
+      // Guest shaders sample cubes as non-array cube textures.
       view_type = MTL::TextureTypeCube;
       break;
     case xenos::FetchOpDimension::k3DOrStacked:
@@ -3459,49 +3282,6 @@ MTL::Texture* MetalTextureCache::MetalTexture::GetOrCreateView(
 
   swizzled_view_cache_.emplace(view_key, view);
   return view;
-}
-
-MTL::Texture* MetalTextureCache::MetalTexture::GetOrCreate3DAs2DView(
-    uint32_t host_swizzle, xenos::FetchOpDimension dimension, bool is_signed) {
-  if (!metal_texture_ || key().dimension != xenos::DataDimension::k3D) {
-    return nullptr;
-  }
-  if (!::cvars::gpu_3d_to_2d_texture) {
-    return nullptr;
-  }
-
-  if (!texture_3d_as_2d_) {
-    TextureKey key_2d = key();
-    key_2d.depth_or_array_size_minus_1 = 0;
-    key_2d.mip_max_level = 0;
-
-    uint32_t width = key_2d.GetWidth();
-    uint32_t height = key_2d.GetHeight();
-    if (key_2d.scaled_resolve && texture_cache_.IsDrawResolutionScaled()) {
-      width *= texture_cache_.draw_resolution_scale_x();
-      height *= texture_cache_.draw_resolution_scale_y();
-    }
-
-    MTL::TextureSwizzleChannels metal_swizzle =
-        ToMetalTextureSwizzle(xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA);
-    MTL::Texture* texture_2d = texture_cache_.CreateTexture2D(
-        width, height, 1, metal_texture_->pixelFormat(), metal_swizzle, 1);
-    if (!texture_2d) {
-      XELOGE("MetalTexture: Failed to create 3D-as-2D wrapper texture");
-      return nullptr;
-    }
-
-    texture_3d_as_2d_ = std::make_unique<MetalTexture>(texture_cache_, key_2d,
-                                                       texture_2d, false);
-    texture_3d_as_2d_->SetForceLoad3DTiling(true);
-    if (!texture_cache_.LoadTextureData(*texture_3d_as_2d_)) {
-      XELOGE("MetalTexture: Failed to load 3D-as-2D texture data");
-      texture_3d_as_2d_.reset();
-      return nullptr;
-    }
-  }
-
-  return texture_3d_as_2d_->GetOrCreateView(host_swizzle, dimension, is_signed);
 }
 
 }  // namespace metal

@@ -12,10 +12,13 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
+#include <optional>
 
 #include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/kernel/xam/app_manager.h"
 #include "xenia/kernel/xam/content_manager.h"
+#include "xenia/kernel/xam/dash_mouse.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/user_tracker.h"
 #include "xenia/kernel/xam/xam.h"
@@ -47,6 +50,7 @@ class XamState {
   ProfileManager* profile_manager() const { return profile_manager_.get(); }
 
   UserTracker* user_tracker() const { return user_tracker_.get(); }
+  DashMouse* dash_mouse() const { return dash_mouse_.get(); }
   SpaInfo* spa_info() const { return spa_info_.get(); }
 
   UserProfile* GetUserProfile(uint32_t user_index) const;
@@ -71,8 +75,6 @@ class XamState {
   uint32_t GetIptvNameAddress() const { return iptv_name_address_; }
 
   X_DASH_APP_INFO dash_app_info_ = {};
-  uint32_t dash_backstack_nodes_count_ = 0;
-  X_DASH_BACKSTACK_DATA dash_backstack_data_[2] = {};
   uint32_t content_register_callback = 0;
 
   std::atomic<bool> is_xam_dialog_present_ = false;
@@ -80,6 +82,21 @@ class XamState {
   // Packet number of the last controller state the title read, per user,
   // which it keeps reading while xam's UI holds the input.
   std::array<uint32_t, XUserMaxUserCount> title_input_packet_numbers_ = {};
+
+  // The online schema XamGetOnlineSchema hands out, made on first use.
+  uint32_t online_schema_address_ = 0;
+  // xam's string table XamLookupCommonStringByIndex reads, loaded on first use.
+  // 0 when it can't be loaded.
+  std::optional<uint32_t> common_string_table_;
+
+  // Set between XCustomRegisterDynamicActions and its unregister call.
+  std::atomic<bool> dynamic_actions_registered_ = false;
+
+  // XAuth's state from the title's XampXAuthStartup calls. The count goes
+  // negative on a shutdown without a matching startup.
+  std::mutex xauth_mutex_;
+  int32_t xauth_start_count_ = 0;
+  uint32_t xauth_title_buffer_ = 0;
 
  private:
   void LoadLanguageLocaleFallback();
@@ -93,6 +110,7 @@ class XamState {
   std::unique_ptr<UserTracker> user_tracker_;
   std::unique_ptr<AchievementManager> achievement_manager_;
   std::unique_ptr<ProfileManager> profile_manager_;
+  std::unique_ptr<DashMouse> dash_mouse_;
 
   std::unique_ptr<SpaInfo> spa_info_;
 

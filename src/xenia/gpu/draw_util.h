@@ -114,6 +114,59 @@ static bool IsPrimitivePolygonal(const RegisterFile& regs) {
       regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type);
 }
 
+// Whether the primitives are clipped. Rectangle lists never are.
+inline bool ArePrimitivesClipped(const RegisterFile& regs) {
+  return !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable &&
+         regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type !=
+             xenos::PrimitiveType::kRectangleList;
+}
+
+// Whether the near and far planes are clipped with 2 clip distances from the
+// raw vertex shader position, before the PA_CL_VTE_CNTL formats convert it.
+// Needs host clip distances and depth clamping. The user clip planes and the
+// vertex kill cull distance take their share of the 8 host clip and cull
+// distances first.
+inline bool IsZClippedWithClipDistances(const RegisterFile& regs,
+                                        bool raw_clipping_supported) {
+  auto pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
+  return raw_clipping_supported && ArePrimitivesClipped(regs) &&
+         (pa_cl_vte_cntl.vtx_z_fmt || !pa_cl_vte_cntl.vtx_w0_fmt) &&
+         xe::bit_count(regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena) + 1 + 2 <= 8;
+}
+
+// Whether X and Y are clipped at the guard band with 4 clip distances from the
+// raw vertex shader position, before the PA_CL_VTE_CNTL formats convert it.
+// Needs host clip distances and depth clamping. Left out when they don't fit in
+// the 8 host clip and cull distances after the user clip planes, the vertex
+// kill cull distance and the Z clip distances.
+inline bool IsGuardBandClippedWithClipDistances(const RegisterFile& regs,
+                                                bool raw_clipping_supported) {
+  auto pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
+  return raw_clipping_supported && ArePrimitivesClipped(regs) &&
+         (pa_cl_vte_cntl.vtx_xy_fmt || !pa_cl_vte_cntl.vtx_w0_fmt) &&
+         xe::bit_count(regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena) + 1 +
+                 (IsZClippedWithClipDistances(regs, true) ? 2 : 0) + 4 <=
+             8;
+}
+
+// Whether primitives with every vertex past the discard band,
+// PA_CL_GB_HORZ_DISC_ADJ and PA_CL_GB_VERT_DISC_ADJ times the raw W, are culled
+// with 4 cull distances from the raw vertex shader position. Triangles and
+// quads only need them where the band doesn't cover the scissor. Not with the
+// XY/W and 1/W formats, which leave no room next to the Z and guard band clip
+// distances. Left out when they don't fit in the 8 host clip and cull distances
+// after the user clip planes and the vertex kill cull distance.
+bool IsDiscardBandCulledWithCullDistances(const RegisterFile& regs,
+                                          bool cull_distances_supported);
+
+// Whether the host clamps the depth instead of clipping at the near and far
+// planes.
+inline bool IsDepthClampedAtZPlanes(const RegisterFile& regs,
+                                    bool raw_clipping_supported) {
+  return !ArePrimitivesClipped(regs) ||
+         IsZClippedWithClipDistances(regs, raw_clipping_supported);
+}
+
 // Whether with the current state, any samples to rasterize (for any reason, not
 // only to write something to a render target, but also to do sample counting or
 // pixel shader memexport) can be generated. Finally dropping draw calls can
@@ -162,12 +215,11 @@ constexpr int8_t kXenosSamplePositions4x[4][2] = {
 // Writes the Xenos position paired with each host sample and returns the
 // sample count. Uses the same mapping as render target loads/stores, choosing
 // the closest host samples where possible:
-// - 4x: guest sample order for host RT; 0, 3, 2, 1 for interlock.
+// - 4x: guest sample order.
 // - Native 2x: guest sample XOR 1; both host samples are equally close.
-// - 2x as 4x: samples 0 and 3 for host RT; 2 and 1 for interlock.
-//   The unused samples repeat these positions.
+// - 2x as 4x: samples 0 and 3. The unused samples repeat these positions.
 uint32_t GetHostSampleXenosPositions(xenos::MsaaSamples msaa_samples,
-                                     bool native_2x, bool interlock,
+                                     bool native_2x,
                                      int8_t (*positions_out)[2]);
 
 reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs);
@@ -326,20 +378,30 @@ inline bool DoesCoverageDependOnAlpha(reg::RB_COLORCONTROL rb_colorcontrol) {
 bool IsPixelShaderNeededWithRasterization(const Shader& shader,
                                           const RegisterFile& regs);
 
+// Whether a 2D fetch of the shader is from a 3D or a stacked texture, so the
+// modification has to translate 2D fetches as 3D ones (see
+// SpirvShaderTranslator::Features::fetch_2d_as_3d).
+bool IsFetch2DFrom3D(const Shader& shader, const RegisterFile& regs);
+
+// Whether a linear filtered 2D fetch of the shader is from a texture filtered
+// byte by byte (see texture_util::IsFloat16ByteFiltered).
+bool IsFloat16ByteFilterUsed(const Shader& shader, const RegisterFile& regs);
+
 struct ViewportInfo {
   // Offset from render target UV = 0 to +UV.
-  // For simplicity of cropping to the maximum size on the host; to match the
-  // Direct3D 12 clipping / scissoring behavior with a fractional viewport, to
-  // floor(TopLeftXY) ... floor(TopLeftXY + WidthHeight), on the real AMD, Intel
-  // and Nvidia hardware (not WARP); as well as to hide the differences between
-  // 0 and 8+ viewportSubPixelBits on Vulkan, and to prevent any numerical error
-  // in bound checking in host APIs, viewport bounds are returned as integers.
+  // For simplicity of cropping to the maximum size on the host, to hide the
+  // differences between 0 and 8+ viewportSubPixelBits on Vulkan, and to prevent
+  // any numerical error in bound checking in host APIs, viewport bounds are
+  // returned as integers.
   // The offset may be negative, down to -maxViewportDimensions (Vulkan's
   // viewportBoundsRange always covers twice that), and the extent is at most
-  // maxViewportDimensions. All fractional offsetting, including the half-pixel
-  // offset, and cropping beyond those limits are handled via ndc_scale and
-  // ndc_offset.
+  // maxViewportDimensions. Fractional offsetting, including the half-pixel
+  // offset, goes to xy_offset_fraction with fractional_viewport_origin, and
+  // otherwise, like cropping beyond those limits, to ndc_scale and ndc_offset.
   int32_t xy_offset[2];
+  // Host pixels added to xy_offset in the host viewport, within half a guest
+  // pixel. Zero without fractional_viewport_origin.
+  float xy_offset_fraction[2];
   // Extent can be zero for an empty viewport - host APIs not supporting empty
   // viewports need to use an empty scissor rectangle.
   uint32_t xy_extent[2];
@@ -363,7 +425,6 @@ struct GetViewportInfoArgs {
           uint32_t origin_bottom_left : 1;
           uint32_t allow_reverse_z : 1;
           uint32_t convert_z_to_float24 : 1;
-          uint32_t full_float24_in_0_to_1 : 1;
           uint32_t pixel_shader_writes_depth : 1;
           xenos::DepthRenderTargetFormat depth_format : 1;
           // Compared since with a scale threshold the scale can differ per draw
@@ -372,6 +433,16 @@ struct GetViewportInfoArgs {
           uint32_t draw_resolution_scale_y : 3;
           xenos::MsaaSamples msaa_samples : xenos::kMsaaSamplesBits;
           uint32_t xenos_sample_positions : 1;
+          // The host clamps the depth instead of clipping at the Z planes (see
+          // IsDepthClampedAtZPlanes).
+          uint32_t depth_clamped : 1;
+          // The host doesn't clip X and Y: rectangle lists, or the guard band
+          // clipped with clip distances (see
+          // IsGuardBandClippedWithClipDistances).
+          uint32_t xy_unclipped : 1;
+          // The host viewport origin has enough subpixel precision for
+          // fractional guest viewport offsets.
+          uint32_t fractional_viewport_origin : 1;
         };
         uint32_t packed_portions;
       };
@@ -391,6 +462,10 @@ struct GetViewportInfoArgs {
       float PA_CL_VPORT_YOFFSET;
       float PA_CL_VPORT_ZOFFSET;
       uint32_t padding_set_to_0;
+      // group 5
+      float PA_CL_GB_HORZ_CLIP_ADJ;
+      float PA_CL_GB_VERT_CLIP_ADJ;
+      uint32_t padding_2_set_to_0[2];
     };
 #if XE_ARCH_AMD64 == 1
     struct {
@@ -400,8 +475,10 @@ struct GetViewportInfoArgs {
                         // pa_su_vtx_cntl
       __m128i third4;   // pa_sc_window_offset, PA_CL_VPORT_XSCALE,
                         // PA_CL_VPORT_YSCALE, PA_CL_VPORT_ZSCALE
-      __m128i last4;    // PA_CL_VPORT_XOFFSET, PA_CL_VPORT_YOFFSET,
+      __m128i fourth4;  // PA_CL_VPORT_XOFFSET, PA_CL_VPORT_YOFFSET,
                         // PA_CL_VPORT_ZOFFSET, padding_set_to_0
+      __m128i last4;    // PA_CL_GB_HORZ_CLIP_ADJ, PA_CL_GB_VERT_CLIP_ADJ,
+                        // padding_2_set_to_0
     };
 #endif
   };
@@ -416,10 +493,12 @@ struct GetViewportInfoArgs {
              bool _origin_bottom_left, uint32_t _x_max, uint32_t _y_max,
              bool _allow_reverse_z,
              reg::RB_DEPTHCONTROL _normalized_depth_control,
-             bool _convert_z_to_float24, bool _full_float24_in_0_to_1,
-             bool _pixel_shader_writes_depth, bool _xenos_sample_positions) {
+             bool _convert_z_to_float24, bool _pixel_shader_writes_depth,
+             bool _xenos_sample_positions) {
     packed_portions = 0;
     padding_set_to_0 = 0;  // important to zero this
+    padding_2_set_to_0[0] = 0;
+    padding_2_set_to_0[1] = 0;
     draw_resolution_scale_x = _draw_resolution_scale_x;
     draw_resolution_scale_y = _draw_resolution_scale_y;
     draw_resolution_scale_x_divisor = _draw_resolution_scale_x_divisor;
@@ -430,13 +509,13 @@ struct GetViewportInfoArgs {
     allow_reverse_z = _allow_reverse_z;
     normalized_depth_control = _normalized_depth_control;
     convert_z_to_float24 = _convert_z_to_float24;
-    full_float24_in_0_to_1 = _full_float24_in_0_to_1;
     pixel_shader_writes_depth = _pixel_shader_writes_depth;
     xenos_sample_positions = _xenos_sample_positions;
   }
 
   void SetupRegisterValues(const RegisterFile& regs,
-                           bool window_offset_in_edram) {
+                           bool window_offset_in_edram,
+                           bool raw_clipping_supported) {
     pa_cl_clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
     pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
     pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
@@ -447,12 +526,18 @@ struct GetViewportInfoArgs {
     PA_CL_VPORT_XOFFSET = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET);
     PA_CL_VPORT_YOFFSET = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET);
     PA_CL_VPORT_ZOFFSET = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET);
+    PA_CL_GB_HORZ_CLIP_ADJ = regs.Get<float>(XE_GPU_REG_PA_CL_GB_HORZ_CLIP_ADJ);
+    PA_CL_GB_VERT_CLIP_ADJ = regs.Get<float>(XE_GPU_REG_PA_CL_GB_VERT_CLIP_ADJ);
     pa_sc_window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
     if (window_offset_in_edram) {
       pa_sc_window_offset.value = 0;
     }
     depth_format = regs.Get<reg::RB_DEPTH_INFO>().depth_format;
     msaa_samples = regs.Get<reg::RB_SURFACE_INFO>().msaa_samples;
+    depth_clamped = IsDepthClampedAtZPlanes(regs, raw_clipping_supported);
+    xy_unclipped =
+        !ArePrimitivesClipped(regs) ||
+        IsGuardBandClippedWithClipDistances(regs, raw_clipping_supported);
   }
   XE_FORCEINLINE
   bool operator==(const GetViewportInfoArgs& prev) const {
@@ -478,6 +563,8 @@ struct GetViewportInfoArgs {
     EQC(PA_CL_VPORT_YOFFSET);
     EQC(PA_CL_VPORT_ZOFFSET);
     EQC(pa_sc_window_offset.value);
+    EQC(PA_CL_GB_HORZ_CLIP_ADJ);
+    EQC(PA_CL_GB_VERT_CLIP_ADJ);
 
 #undef EQC
     return result;
@@ -487,13 +574,16 @@ struct GetViewportInfoArgs {
 
     __m128i mask3 = _mm_cmpeq_epi32(third4, prev.third4);
     __m128i unified1 = _mm_and_si128(mask1, mask2);
-    __m128i mask4 = _mm_cmpeq_epi32(last4, prev.last4);
+    __m128i mask4 = _mm_cmpeq_epi32(fourth4, prev.fourth4);
+    __m128i mask5 = _mm_cmpeq_epi32(last4, prev.last4);
 
     __m128i unified2 = _mm_and_si128(unified1, mask3);
 
     __m128i unified3 = _mm_and_si128(unified2, mask4);
 
-    return _mm_movemask_epi8(unified3) == 0xFFFF;
+    __m128i unified4 = _mm_and_si128(unified3, mask5);
+
+    return _mm_movemask_epi8(unified4) == 0xFFFF;
 
 #endif
   }
@@ -523,9 +613,9 @@ void GetScissor(const RegisterFile& XE_RESTRICT regs,
 // use window offset 0, with PsParamGen getting the original offset back in the
 // shader.
 //
-// Only whole tile negative offsets can be moved. For host render targets,
-// x offsets stay in the viewport because the target is only pitch-wide.
-// Negative EDRAM bases wrap normally.
+// Only whole tile negative y offsets can be moved. x offsets stay in the
+// viewport because the render target is only pitch-wide. Negative EDRAM bases
+// wrap normally.
 //
 // kept_in_viewport_out is set when the offset could be moved, but has to stay
 // in the viewport. RenderTargetCache uses this to keep the tile's subsequent
@@ -533,16 +623,17 @@ void GetScissor(const RegisterFile& XE_RESTRICT regs,
 int32_t GetWindowOffsetTiles(const RegisterFile& XE_RESTRICT regs,
                              reg::RB_DEPTHCONTROL normalized_depth_control,
                              uint32_t normalized_color_mask,
-                             bool host_render_targets_used,
+                             uint32_t edram_tile_count,
                              bool& kept_in_viewport_out);
 
 // The base with the GetWindowOffsetTiles offset added and wrapped.
 inline uint32_t AddWindowOffsetToEdramBase(uint32_t base_tiles,
                                            int32_t window_offset_tiles,
-                                           bool is_64bpp) {
+                                           bool is_64bpp,
+                                           uint32_t edram_tile_count) {
   return uint32_t(int32_t(base_tiles) +
                   window_offset_tiles * (is_64bpp ? 2 : 1)) &
-         (xenos::kEdramTileCount - 1);
+         (edram_tile_count - 1);
 }
 
 // Returns the color component write mask for the draw command taking into
@@ -553,8 +644,68 @@ inline uint32_t AddWindowOffsetToEdramBase(uint32_t base_tiles,
 // the render target are actually used to make sure the host driver doesn't try
 // to take a slow path involving reading and mixing if there are any disabled
 // components even if they don't actually exist).
+// For a 16-bit fixed render target the host stores remapped to -1...1, by
+// 1024/32767, whether the color and the alpha the pixel shader writes are
+// remapped too. A source factor taking the destination, which is stored
+// remapped, needs the source without the remap for their product to be in
+// the stored units. An alpha the target doesn't store is only a blend factor.
+inline void GetFixed16RemappedOutputs(reg::RB_BLENDCONTROL blend_control,
+                                      bool has_alpha, bool alpha_written,
+                                      bool& color_remapped_out,
+                                      bool& alpha_remapped_out) {
+  bool blending = (blend_control.value & 0x1FFF1FFF) != 0x00010001;
+  auto takes_destination = [&](xenos::BlendOp op, xenos::BlendFactor factor,
+                               bool alpha_control) {
+    // The host's MIN and MAX don't apply factors.
+    if (!blending || op == xenos::BlendOp::kMin || op == xenos::BlendOp::kMax) {
+      return false;
+    }
+    // In the alpha control a color factor is the alpha one.
+    if (factor == xenos::BlendFactor::kDstAlpha ||
+        (alpha_control && factor == xenos::BlendFactor::kDstColor)) {
+      return has_alpha;
+    }
+    return factor == xenos::BlendFactor::kDstColor;
+  };
+  color_remapped_out = !takes_destination(blend_control.color_comb_fcn,
+                                          blend_control.color_srcblend, false);
+  alpha_remapped_out = has_alpha && alpha_written &&
+                       !takes_destination(blend_control.alpha_comb_fcn,
+                                          blend_control.alpha_srcblend, true);
+}
+
+// The blend for a 16-bit fixed render target the host stores remapped, in draws
+// with the second output giving the source without the remap. A source factor
+// of one minus the destination would take the remapped destination, but with a
+// destination factor of one, s * (1 - d) + d equals s + d * (1 - s), which
+// takes the source instead.
+inline reg::RB_BLENDCONTROL GetFixed16DualSourceBlendControl(
+    reg::RB_BLENDCONTROL blend_control) {
+  if (blend_control.color_comb_fcn == xenos::BlendOp::kAdd &&
+      blend_control.color_srcblend == xenos::BlendFactor::kOneMinusDstColor &&
+      blend_control.color_destblend == xenos::BlendFactor::kOne) {
+    blend_control.color_srcblend = xenos::BlendFactor::kOne;
+    blend_control.color_destblend = xenos::BlendFactor::kOneMinusSrcColor;
+  }
+  // In the alpha control a color factor is the alpha one.
+  if (blend_control.alpha_comb_fcn == xenos::BlendOp::kAdd &&
+      (blend_control.alpha_srcblend == xenos::BlendFactor::kOneMinusDstColor ||
+       blend_control.alpha_srcblend == xenos::BlendFactor::kOneMinusDstAlpha) &&
+      blend_control.alpha_destblend == xenos::BlendFactor::kOne) {
+    blend_control.alpha_srcblend = xenos::BlendFactor::kOne;
+    blend_control.alpha_destblend = xenos::BlendFactor::kOneMinusSrcAlpha;
+  }
+  return blend_control;
+}
+
 uint32_t GetNormalizedColorMask(const RegisterFile& regs,
                                 uint32_t pixel_shader_writes_color_targets);
+
+// Whether the draw only overwrites color, with no depth/stencil, blending or
+// coverage from alpha, like passes generating an image do.
+bool IsOpaqueColorOnlyDraw(const RegisterFile& regs,
+                           reg::RB_DEPTHCONTROL normalized_depth_control,
+                           uint32_t normalized_color_mask);
 
 // Never an identity conversion - can always write conditional move instructions
 // to shaders that will be no-ops for conversion from guest to host samples.
@@ -585,8 +736,26 @@ struct MemExportRange {
 
 // Gathers memory ranges involved in memexports in the shader with the float
 // constants from the registers, adding them to ranges_out.
+// is_r0_x_vertex_index is for a vertex shader the host starts with r0.x = the
+// clamped vertex index. A stream is then narrowed to the elements the draw can
+// write if the shader calculates the export indices from what's known for the
+// draw.
+// is_range_fully_written_out receives whether one range was added to an empty
+// ranges_out and the draw writes every byte of it, as long as the shader is
+// invoked for each vertex index of the draw.
 void AddMemExportRanges(const RegisterFile& regs, const Shader& shader,
-                        std::vector<MemExportRange>& ranges_out);
+                        std::vector<MemExportRange>& ranges_out,
+                        bool is_r0_x_vertex_index = false,
+                        bool* is_range_fully_written_out = nullptr);
+
+// Narrows the buffer of a vertex fetch constant, as a range of bytes, to the
+// part the vertex shader can fetch if every fetch from it is indexed by the
+// vertex index, which is clamped to VGT_MIN_VTX_INDX and VGT_MAX_VTX_INDX.
+// Leaves the range unchanged otherwise.
+void GetVertexFetchReadRange(
+    const RegisterFile& regs, const Shader& vertex_shader,
+    Shader::HostVertexShaderType host_vertex_shader_type,
+    uint32_t fetch_constant_index, uint32_t& start, uint32_t& length);
 
 // To avoid passing values that the shader won't understand (even though
 // Direct3D 9 shouldn't pass them anyway).
@@ -610,10 +779,6 @@ union ResolveEdramInfo {
     uint32_t base_tiles : xenos::kEdramBaseTilesBits;
     uint32_t format : xenos::kRenderTargetFormatBits;
     uint32_t format_is_64bpp : 1;
-    // Whether to fill the half-pixel offset gap on the left and the top sides
-    // of the resolve region with the contents of the first surely covered
-    // column / row with resolution scaling.
-    uint32_t fill_half_pixel_offset : 1;
     // Some games appear overexposed unless full 8_8_8_8_GAMMA resolves decode
     // PWL gamma to linear before MSAA averaging / conversion, then write gamma
     // bytes again for gamma dests. Kept as a constant in the resolve shader.
@@ -640,6 +805,14 @@ union ResolveCoordinateInfo {
     // 1 to 7.
     uint32_t draw_resolution_scale_x : 3;
     uint32_t draw_resolution_scale_y : 3;
+
+    // Whether to fill the half-pixel offset gap on the left and the top sides
+    // of the resolve region with the contents of the first surely covered
+    // column / row with resolution scaling.
+    uint32_t fill_half_pixel_offset : 1;
+
+    // EDRAM addresses wrap at 1 << this.
+    uint32_t edram_tile_count_log2 : 4;
   };
   ResolveCoordinateInfo() : packed(0) {
     static_assert_size(*this, sizeof(packed));
@@ -727,17 +900,6 @@ struct ResolveCopyShaderConstants {
   uint32_t copy_mask;
 };
 
-struct ResolveClearShaderConstants {
-  // rt_specific is different for color and depth, the rest is the same and can
-  // be preserved in the root bindings when going from depth to color.
-  struct RenderTargetSpecific {
-    uint32_t clear_value[2];
-    ResolveEdramInfo edram_info;
-  };
-  RenderTargetSpecific rt_specific;
-  ResolveCoordinateInfo coordinate_info;
-};
-
 struct ResolveInfo {
   reg::RB_COPY_CONTROL rb_copy_control;
 
@@ -811,59 +973,6 @@ struct ResolveInfo {
   bool IsClearingColor() const {
     return !IsCopyingDepth() && rb_copy_control.color_clear_enable != 0;
   }
-
-  void GetDepthClearShaderConstants(
-      ResolveClearShaderConstants& constants_out) const {
-    assert_true(IsClearingDepth());
-    constants_out.rt_specific.clear_value[0] = rb_depth_clear;
-    constants_out.rt_specific.clear_value[1] = rb_depth_clear;
-    constants_out.rt_specific.edram_info = depth_edram_info;
-    constants_out.coordinate_info = coordinate_info;
-  }
-
-  void GetColorClearShaderConstants(
-      ResolveClearShaderConstants& constants_out) const {
-    assert_true(IsClearingColor());
-    // Not doing -32...32 to -1...1 clamping here as a hack for k_16_16 and
-    // k_16_16_16_16 blending emulation when using host render targets as it
-    // would be inconsistent with the usual way of clearing with a depth quad.
-    if (color_edram_info.format_is_64bpp) {
-      // RB_COLOR_CLEAR_LO holds the lower 32 bits.
-      // Red | green << 16 for 16_16_16_16, red for 32_32_FLOAT.
-      // RB_COLOR_CLEAR holds the upper 32 bits.
-      // D3D builds the low dword as R | G << 16 and the high as B | A << 16,
-      // and writes to the _LO and base register respectively.
-      constants_out.rt_specific.clear_value[0] = rb_color_clear_lo;
-      constants_out.rt_specific.clear_value[1] = rb_color_clear;
-    } else {
-      // 32bpp clear values are only taken from RB_COLOR_CLEAR.
-      constants_out.rt_specific.clear_value[0] = rb_color_clear;
-      constants_out.rt_specific.clear_value[1] = rb_color_clear;
-    }
-    constants_out.rt_specific.edram_info = color_edram_info;
-    constants_out.coordinate_info = coordinate_info;
-  }
-
-  std::pair<uint32_t, uint32_t> GetClearShaderGroupCount(
-      uint32_t draw_resolution_scale_x,
-      uint32_t draw_resolution_scale_y) const {
-    // 8 guest MSAA samples per invocation.
-    uint32_t width_samples_div_8 = coordinate_info.width_div_8;
-    uint32_t height_samples_div_8 = height_div_8;
-    xenos::MsaaSamples samples = IsCopyingDepth()
-                                     ? depth_edram_info.msaa_samples
-                                     : color_edram_info.msaa_samples;
-    if (samples >= xenos::MsaaSamples::k2X) {
-      height_samples_div_8 <<= 1;
-      if (samples >= xenos::MsaaSamples::k4X) {
-        width_samples_div_8 <<= 1;
-      }
-    }
-    width_samples_div_8 *= draw_resolution_scale_x;
-    height_samples_div_8 *= draw_resolution_scale_y;
-    return std::make_pair((width_samples_div_8 + uint32_t(7)) >> 3,
-                          height_samples_div_8);
-  }
 };
 
 // Returns false if there was an error obtaining the info making it totally
@@ -873,7 +982,7 @@ struct ResolveInfo {
 // within that range.
 bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
                     TraceWriter& trace_writer, uint32_t draw_resolution_scale_x,
-                    uint32_t draw_resolution_scale_y,
+                    uint32_t draw_resolution_scale_y, uint32_t edram_tile_count,
                     bool fixed_rg16_truncated_to_minus_1_to_1,
                     bool fixed_rgba16_truncated_to_minus_1_to_1,
                     ResolveInfo& info_out);
@@ -900,7 +1009,6 @@ inline const char* GetMsaaSamplesString(xenos::MsaaSamples msaa_samples) {
 }
 
 // Formats a debug marker string for resolve copy operations (EDRAM reads).
-// Used by D3D12 and Vulkan backends.
 inline void FormatResolveCopyDebugMarker(char* buffer, size_t buffer_size,
                                          const ResolveInfo& resolve_info) {
   ResolveEdramInfo edram_info = resolve_info.IsCopyingDepth()
@@ -920,7 +1028,6 @@ inline void FormatResolveCopyDebugMarker(char* buffer, size_t buffer_size,
 }
 
 // Formats a debug marker string for resolve clear operations (EDRAM writes).
-// Used by D3D12 and Vulkan backends.
 inline void FormatResolveClearDebugMarker(char* buffer, size_t buffer_size,
                                           const ResolveInfo& resolve_info,
                                           bool clear_depth, bool clear_color) {
@@ -942,8 +1049,7 @@ inline void FormatResolveClearDebugMarker(char* buffer, size_t buffer_size,
   }
 }
 
-// Formats a debug marker string for draw calls. Used by D3D12 and Vulkan
-// backends to create consistent debug annotations for tools like RenderDoc/PIX.
+// Formats a debug marker string for draw calls, for tools like RenderDoc.
 inline void FormatDrawDebugMarker(
     char* buffer, size_t buffer_size, xenos::PrimitiveType prim_type,
     const PrimitiveProcessor::ProcessingResult& primitive_processing_result,

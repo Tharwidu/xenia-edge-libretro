@@ -378,10 +378,7 @@ namespace spv {
 #define CapabilityDenormFlushToZero Capability::DenormFlushToZero
 #define CapabilitySignedZeroInfNanPreserve Capability::SignedZeroInfNanPreserve
 #define CapabilityRoundingModeRTE Capability::RoundingModeRTE
-#define CapabilityFragmentShaderSampleInterlockEXT \
-  Capability::FragmentShaderSampleInterlockEXT
-#define CapabilityFragmentShaderPixelInterlockEXT \
-  Capability::FragmentShaderPixelInterlockEXT
+#define CapabilityRoundingModeRTZ Capability::RoundingModeRTZ
 #define CapabilitySampleRateShading Capability::SampleRateShading
 #define CapabilityDemoteToHelperInvocationEXT \
   Capability::DemoteToHelperInvocationEXT
@@ -412,10 +409,7 @@ namespace spv {
 #define ExecutionModeSignedZeroInfNanPreserve \
   ExecutionMode::SignedZeroInfNanPreserve
 #define ExecutionModeRoundingModeRTE ExecutionMode::RoundingModeRTE
-#define ExecutionModePixelInterlockOrderedEXT \
-  ExecutionMode::PixelInterlockOrderedEXT
-#define ExecutionModeSampleInterlockOrderedEXT \
-  ExecutionMode::SampleInterlockOrderedEXT
+#define ExecutionModeRoundingModeRTZ ExecutionMode::RoundingModeRTZ
 #define ExecutionModeInputPoints ExecutionMode::InputPoints
 #define ExecutionModeInputLines ExecutionMode::InputLines
 #define ExecutionModeTriangles ExecutionMode::Triangles
@@ -459,14 +453,13 @@ namespace spv {
 #define Dim2D Dim::Dim2D
 #define Dim3D Dim::Dim3D
 #define DimCube Dim::Cube
+#define DimSubpassData Dim::SubpassData
 
 // Backward compatibility for ImageFormat
 #define ImageFormatUnknown ImageFormat::Unknown
 
 // Backward compatibility for OpDemoteToHelperInvocationEXT
 #define OpDemoteToHelperInvocationEXT Op::OpDemoteToHelperInvocationEXT
-#define OpBeginInvocationInterlockEXT Op::OpBeginInvocationInterlockEXT
-#define OpEndInvocationInterlockEXT Op::OpEndInvocationInterlockEXT
 #define OpIsHelperInvocationEXT Op::OpIsHelperInvocationEXT
 
 // Backward compatibility for Scope

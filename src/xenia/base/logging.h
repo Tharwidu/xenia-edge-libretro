@@ -12,7 +12,9 @@
 
 #include <cstdarg>
 #include <cstdint>
+#include <filesystem>
 #include <string>
+#include <type_traits>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/fmt/include/fmt/std.h"
@@ -84,6 +86,31 @@ void FlushLog();
 // on itself to log.
 bool IsLogWriterThread();
 
+// Logs a message box, dialog or notification an unattended run doesn't show or
+// nobody answers, for the log to hold what a user would have seen.
+void LogUIElement(const std::string_view kind, const std::string_view title,
+                  const std::string_view text);
+
+// When unattended, logs a ShowSimpleMessageBox box in place of showing it and
+// returns true.
+enum class SimpleMessageBoxType;
+bool SkipSimpleMessageBox(SimpleMessageBoxType type,
+                          const std::string_view message);
+
+// Whether nobody is there to answer the UI.
+bool IsUnattended();
+
+// When unattended, states why the run is over and ends the process with
+// exit_code, as nobody is there to close it.
+[[noreturn]] void ExitUnattended(int exit_code, const std::string_view reason);
+
+// The result of path_to_utf8, in filesystem.h.
+class Utf8Path;
+
+// Writes the user name in UTF-8 text, such as a path from path_to_utf8, as
+// $USER (%USERNAME% on Windows), so logs can be shared without it.
+std::string strip_pii(const std::string_view text);
+
 namespace logging {
 
 constexpr char kPrefixCharError = '!';
@@ -109,6 +136,15 @@ XE_NOALIAS
 void AppendLogLine(LogLevel log_level, const char prefix_char, size_t written);
 
 }  // namespace internal
+
+// Host paths carry the user name, so log calls only take them through
+// strip_pii.
+template <typename... Args>
+concept NoHostPaths =
+    !((std::is_same_v<std::remove_cvref_t<Args>, std::filesystem::path> ||
+       std::is_same_v<std::remove_cvref_t<Args>, Utf8Path>) ||
+      ...);
+
 // technically, noalias is incorrect here, these functions do in fact alias
 // global memory, but msvc will not optimize the calls away, and the global
 // memory modified by the calls is limited to internal logging variables, so it
@@ -127,6 +163,7 @@ XE_NOALIAS XE_NOINLINE XE_COLD static void AppendLogLineFormat_Impl(
 // chrispy: inline the initial check, outline the append. the append should
 // happen rarely for end users
 template <typename... Args>
+  requires NoHostPaths<Args...>
 XE_FORCEINLINE static void AppendLogLineFormat(uint32_t log_src_mask,
                                                LogLevel log_level,
                                                const char prefix_char,
@@ -159,12 +196,15 @@ struct LoggerBatch {
 
   LoggerBatch() { reset(); }
   template <size_t fmtlen, typename... Ts>
+    requires NoHostPaths<Ts...>
   void operator()(const char (&fmt)[fmtlen], Ts&&... args) {
     auto tmpres =
         fmt::format_to_n(thrd_buf, thrd_buf_rem, fmt::runtime(fmt), args...);
-    thrd_buf_rem -= tmpres.size;
+    // tmpres.size is the untruncated length.
+    const size_t written = static_cast<size_t>(tmpres.out - thrd_buf);
+    thrd_buf_rem -= written;
     thrd_buf = tmpres.out;
-    total_size += tmpres.size;
+    total_size += written;
   }
 
   void submit(char prefix_char) {
@@ -182,6 +222,7 @@ struct LoggerBatch {
 #if XE_OPTION_ENABLE_LOGGING
 
 template <typename... Args>
+  requires xe::logging::NoHostPaths<Args...>
 XE_COLD void XELOGE(std::string_view format, const Args&... args) {
   xe::logging::AppendLogLineFormat(
       xe::LogSrc::Uncategorized, xe::LogLevel::Error,
@@ -189,6 +230,7 @@ XE_COLD void XELOGE(std::string_view format, const Args&... args) {
 }
 
 template <typename... Args>
+  requires xe::logging::NoHostPaths<Args...>
 XE_COLD void XELOGW(std::string_view format, const Args&... args) {
   xe::logging::AppendLogLineFormat(
       xe::LogSrc::Uncategorized, xe::LogLevel::Warning,
@@ -196,6 +238,7 @@ XE_COLD void XELOGW(std::string_view format, const Args&... args) {
 }
 
 template <typename... Args>
+  requires xe::logging::NoHostPaths<Args...>
 void XELOGI(std::string_view format, const Args&... args) {
   xe::logging::AppendLogLineFormat(
       xe::LogSrc::Uncategorized, xe::LogLevel::Info,
@@ -203,6 +246,7 @@ void XELOGI(std::string_view format, const Args&... args) {
 }
 
 template <typename... Args>
+  requires xe::logging::NoHostPaths<Args...>
 void XELOGD(std::string_view format, const Args&... args) {
   xe::logging::AppendLogLineFormat(
       xe::LogSrc::Uncategorized, xe::LogLevel::Debug,
@@ -210,30 +254,35 @@ void XELOGD(std::string_view format, const Args&... args) {
 }
 
 template <typename... Args>
+  requires xe::logging::NoHostPaths<Args...>
 void XELOGCPU(std::string_view format, const Args&... args) {
   xe::logging::AppendLogLineFormat(xe::LogSrc::Cpu, xe::LogLevel::Info, 'C',
                                    format, args...);
 }
 
 template <typename... Args>
+  requires xe::logging::NoHostPaths<Args...>
 void XELOGAPU(std::string_view format, const Args&... args) {
   xe::logging::AppendLogLineFormat(xe::LogSrc::Apu, xe::LogLevel::Debug, 'A',
                                    format, args...);
 }
 
 template <typename... Args>
+  requires xe::logging::NoHostPaths<Args...>
 void XELOGGPU(std::string_view format, const Args&... args) {
   xe::logging::AppendLogLineFormat(xe::LogSrc::Gpu, xe::LogLevel::Debug, 'G',
                                    format, args...);
 }
 
 template <typename... Args>
+  requires xe::logging::NoHostPaths<Args...>
 void XELOGKERNEL(std::string_view format, const Args&... args) {
   xe::logging::AppendLogLineFormat(xe::LogSrc::Kernel, xe::LogLevel::Info, 'K',
                                    format, args...);
 }
 
 template <typename... Args>
+  requires xe::logging::NoHostPaths<Args...>
 void XELOGFS(std::string_view format, const Args&... args) {
   xe::logging::AppendLogLineFormat(xe::LogSrc::Uncategorized,
                                    xe::LogLevel::Info, 'F', format, args...);

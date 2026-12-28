@@ -596,7 +596,8 @@ enum class FetchOpcode : uint32_t {
   kTextureFetch = 1,
 
   // Gets the fraction of border color that would be blended into the texture
-  // data at the specified coordinates into the X component of the destination.
+  // data at the specified coordinates. MSDN puts it in X, the console returns
+  // it in all four components.
   // http://web.archive.org/web/20090512001222/http://msdn.microsoft.com/en-us/library/bb313945.aspx
   //
   // According to MSDN, this may take all the parameters that tfetch takes.
@@ -718,9 +719,6 @@ struct alignas(uint32_t) VertexFetchInstruction {
   int exp_adjust() const { return data_.exp_adjust; }
   bool is_signed() const { return data_.fomat_comp_all == 1; }
   bool is_normalized() const { return data_.num_format_all == 0; }
-  xenos::SignedRepeatingFractionMode signed_rf_mode() const {
-    return data_.signed_rf_mode_all;
-  }
   // If true, the floating-point index is rounded to the nearest integer (likely
   // as floor(index + 0.5) because rounding to the nearest even makes no sense
   // for addressing, both 1.5 and 2.5 would be 2).
@@ -756,6 +754,7 @@ struct alignas(uint32_t) VertexFetchInstruction {
       uint32_t dst_swiz : 12;
       uint32_t fomat_comp_all : 1;
       uint32_t num_format_all : 1;
+      // Vertex fetch converts signed normalized values the same either way.
       xenos::SignedRepeatingFractionMode signed_rf_mode_all : 1;
       uint32_t is_index_rounded : 1;
       xenos::VertexFormat format : 6;

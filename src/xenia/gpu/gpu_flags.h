@@ -13,6 +13,7 @@
 
 DECLARE_path(trace_gpu_prefix);
 DECLARE_bool(trace_gpu_stream);
+DECLARE_string(trace_gpu_frames);
 
 DECLARE_path(dump_shaders);
 
@@ -64,8 +65,6 @@ DECLARE_bool(gpu_debug_markers);
 // Result is cached after first call for efficiency.
 bool IsGpuDebugMarkersEnabled();
 
-DECLARE_string(render_target_path);
-
 DECLARE_bool(no_discard_stencil_in_transfer_pipelines);
 
 DECLARE_bool(submit_on_primary_buffer_end);
@@ -80,15 +79,15 @@ DECLARE_bool(shader_profiling);
 
 DECLARE_bool(readback_resolve_half_pixel_offset);
 
-DECLARE_bool(gpu_3d_to_2d_texture);
-
 DECLARE_bool(use_fuzzy_alpha_epsilon);
 
-DECLARE_bool(force_depth_clamp);
+DECLARE_bool(alu_round_toward_zero);
 
-DECLARE_bool(mulsc_round_toward_zero);
+DECLARE_bool(texture_point_snap);
 
-DECLARE_bool(xenos_sample_positions);
+DECLARE_bool(texture_border_color_frac);
+
+DECLARE_bool(texture_float16_byte_filter);
 
 #define XE_GPU_FINE_GRAINED_DRAW_SCOPES 1
 

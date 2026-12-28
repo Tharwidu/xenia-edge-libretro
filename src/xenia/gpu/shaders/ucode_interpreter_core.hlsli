@@ -1,9 +1,8 @@
 // Shared Xenos VS ucode interpreter core.
 //
 // Data-source-agnostic: the CF walk, ALU decode/dispatch, operand decode,
-// vfetch decode, and vertex format conversion. Front-ends include this after
-// defining the hooks below, so the interpreter logic lives in one place and can
-// be reused across host backends (Vulkan SPIR-V, D3D12 DXIL).
+// vfetch decode, and vertex format conversion. The front-end includes this
+// after defining the hooks below.
 //
 // The includer MUST define, before #include:
 //   REG_COUNT, MAX_INTERP                              (macros)
@@ -68,7 +67,25 @@ float4 Operand(uint reg, uint sel, uint swiz, uint negate, bool const_rel) {
 // vfetch: decode + (hooked) gather + format conversion. Conversion is shared,
 // only the gather (where the dwords come from) differs between front-ends.
 //-----------------------------------------------------------------------------
-float SNorm(int x, float maxv) { return clamp(float(x) / maxv, -1.0, 1.0); }
+// x / (2^bits - 1) truncated toward zero: the bits of x, shifted up to its
+// leading 1, repeat through the mantissa.
+float UNorm(uint x, uint bits) {
+  if (x == 0u) return 0.0;
+  if (x >= (0xFFFFFFFFu >> (32u - bits))) return 1.0;
+  uint msb = firstbithigh(x);
+  uint normalized = x << (bits - 1u - msb);
+  uint mantissa = 0u;
+  for (int shift = 24 - int(bits); shift > -int(bits); shift -= int(bits)) {
+    mantissa |= shift >= 0 ? normalized << uint(shift)
+                           : normalized >> uint(-shift);
+  }
+  return asfloat(((msb + 126u - bits) << 23u) + mantissa);
+}
+// x / (2^(bits - 1) - 1) truncated toward zero, clamped to -1.
+float SNorm(int x, uint bits) {
+  float magnitude = UNorm(uint(abs(x)), bits - 1u);
+  return x < 0 ? -magnitude : magnitude;
+}
 
 // Partial format coverage. Unhandled formats fall through to (0,0,0,1).
 float4 ConvertVertex(uint format, bool is_signed, bool is_integer, uint4 d) {
@@ -89,19 +106,19 @@ float4 ConvertVertex(uint format, bool is_signed, bool is_integer, uint4 d) {
   } else if (format == 25) {     // 16_16
     if (is_signed) {
       int xi = int(d.x << 16) >> 16, yi = int(d.x) >> 16;
-      v.x = is_integer ? float(xi) : SNorm(xi, 32767.0);
-      v.y = is_integer ? float(yi) : SNorm(yi, 32767.0);
+      v.x = is_integer ? float(xi) : SNorm(xi, 16u);
+      v.y = is_integer ? float(yi) : SNorm(yi, 16u);
     } else {
       uint xu = d.x & 0xFFFF, yu = d.x >> 16;
-      v.x = is_integer ? float(xu) : float(xu) / 65535.0;
-      v.y = is_integer ? float(yu) : float(yu) / 65535.0;
+      v.x = is_integer ? float(xu) : UNorm(xu, 16u);
+      v.y = is_integer ? float(yu) : UNorm(yu, 16u);
     }
     v.z = 0;
   } else if (format == 6) {      // 8_8_8_8
     [unroll] for (uint k = 0; k < 4; ++k) {
       uint bu = (d.x >> (8 * k)) & 0xFF;
-      if (is_signed) { int bi = int(bu << 24) >> 24; v[k] = is_integer ? float(bi) : SNorm(bi, 127.0); }
-      else v[k] = is_integer ? float(bu) : float(bu) / 255.0;
+      if (is_signed) { int bi = int(bu << 24) >> 24; v[k] = is_integer ? float(bi) : SNorm(bi, 8u); }
+      else v[k] = is_integer ? float(bu) : UNorm(bu, 8u);
     }
   }
   return v;
@@ -144,6 +161,24 @@ void ExecVfetch(uint off) {
 //-----------------------------------------------------------------------------
 // ALU.
 //-----------------------------------------------------------------------------
+// Summed from the last term down like the translated shaders.
+float Dp4(float4 a, float4 b) {
+  precise float r = a.w * b.w + a.z * b.z;
+  r = r + a.y * b.y;
+  r = r + a.x * b.x;
+  return r;
+}
+float Dp3(float3 a, float3 b) {
+  precise float r = a.z * b.z + a.y * b.y;
+  r = r + a.x * b.x;
+  return r;
+}
+float Dp2Add(float2 a, float2 b, float c) {
+  precise float r = c + a.y * b.y;
+  r = r + a.x * b.x;
+  return r;
+}
+
 void ExecAlu(uint off) {
   uint w0 = UcodeLoad(off * 3 + 0);
   uint w1 = UcodeLoad(off * 3 + 1);
@@ -202,9 +237,9 @@ void ExecAlu(uint off) {
     case 12: vres = select(s0 == 0.0, s1, s2); break;
     case 13: vres = select(s0 >= 0.0, s1, s2); break;
     case 14: vres = select(s0 > 0.0, s1, s2); break;
-    case 15: vres = dot(s0, s1); break;
-    case 16: vres = dot(s0.xyz, s1.xyz); break;
-    case 17: vres = dot(s0.xy, s1.xy) + s2.x; break;
+    case 15: vres = Dp4(s0, s1); break;
+    case 16: vres = Dp3(s0.xyz, s1.xyz); break;
+    case 17: vres = Dp2Add(s0.xy, s1.xy, s2.x); break;
     // cube(18) passthrough, rare in a VS. Predicate-push 20-23 and kill 24-27 unimplemented.
     case 19: vres = max(max(s0.x, s0.y), max(s0.z, s0.w)); break; // max4
     case 28: vres = float4(1.0, s0.y * s1.y, s0.z, s1.w); break;  // dst

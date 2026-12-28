@@ -186,7 +186,8 @@ include_directories(SYSTEM
 add_compile_definitions(
   VULKAN_HPP_NO_TO_STRING
   IMGUI_DISABLE_OBSOLETE_FUNCTIONS
-  IMGUI_DISABLE_DEFAULT_FONT
+  IMGUI_DISABLE_DEFAULT_FONT_BITMAP  # Keep the vector font for the fallback
+  IMGUI_USE_WCHAR32  # Characters above U+FFFF
   USE_CPP17  # Tabulate
   _LIB
 )
@@ -309,6 +310,7 @@ if(MSVC)
     $<$<CONFIG:Release>:_NO_DEBUG_HEAP=1>
   )
   add_compile_options(
+    /GT  # Fibers migrate between dispatch threads.
     $<$<CONFIG:Release>:/Gw>
     $<$<CONFIG:Release>:/GS->   # NoBufferSecurityCheck
   )
@@ -394,8 +396,8 @@ else()
     if(XE_TARGET_X86_64)
       # macOS 64-bit binaries default to a 4GB __PAGEZERO, which makes every
       # address below 4GB unmapped. The x64 backend places its constant
-      # table (PlaceConstData) sub-2GB and its guest trampolines sub-4GB,
-      # so we shrink __PAGEZERO to one page to free up that range.
+      # table (PlaceConstData) sub-2GB, so we shrink __PAGEZERO to one page
+      # to free up that range.
       add_link_options(-Wl,-pagezero_size,0x1000)
     endif()
     link_libraries(
@@ -445,7 +447,6 @@ else()
     $<$<CONFIG:Release>:-O3>
     $<$<CONFIG:Release>:-finline-functions>
     $<$<CONFIG:Release>:-funroll-loops>
-    $<$<CONFIG:Release>:-fomit-frame-pointer>
     $<$<CONFIG:Release>:-g>
   )
   # ThinLTO. On Linux use lld (faster and what LLVM tests ThinLTO

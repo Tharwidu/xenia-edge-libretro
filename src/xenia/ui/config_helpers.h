@@ -11,12 +11,17 @@
 #define XENIA_UI_CONFIG_HELPERS_H_
 
 #include <algorithm>
+#include <locale>
 #include <map>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "xenia/base/cvar.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/platform.h"
+#include "xenia/kernel/voice_devices.h"
 #include "xenia/net/host_interfaces.h"
 
 #include "xenia/xbox.h"
@@ -38,10 +43,6 @@ inline const std::vector<CvarAlias>& GetCvarAliases() {
       {"readback_resolve", "fast", "readback_resolve", "true"},
       {"readback_resolve", "all", "readback_resolve", "true"},
       {"readback_resolve", "none", "readback_resolve", "false"},
-      {"render_target_path_d3d12", "rtv", "render_target_path", "performance"},
-      {"render_target_path_d3d12", "rov", "render_target_path", "accuracy"},
-      {"render_target_path_vulkan", "fbo", "render_target_path", "performance"},
-      {"render_target_path_vulkan", "fsi", "render_target_path", "accuracy"},
       {"disable_doubleclick_fullscreen", "true", "disable_game_window_mouse",
        "true"},
       {"d3d12_submit_on_primary_buffer_end", "true",
@@ -51,9 +52,15 @@ inline const std::vector<CvarAlias>& GetCvarAliases() {
       {"notification_sound_path", "*", "achievement_sound_path", "*"},
       {"vsync", "true", "guest_display_refresh_cap", "true"},
       {"vsync", "false", "guest_display_refresh_cap", "false"},
+      {"systemlink_transport", "*", "network_transport", "*"},
+      {"systemlink_kai_engine", "*", "network_kai_engine", "*"},
+      {"systemlink_tunnel_port", "*", "network_tunnel_port", "*"},
+      {"systemlink_tunnel_address", "*", "network_tunnel_address", "*"},
 #if XE_PLATFORM_WIN32
-      {"gpu", "any", "gpu", "d3d12"},
-      {"apu", "any", "apu", "xaudio2"},
+      {"gpu", "any", "gpu", "vulkan"},
+      {"gpu", "d3d12", "gpu", "vulkan"},
+      {"apu", "any", "apu", "sdl"},
+      {"apu", "xaudio2", "apu", "sdl"},
       {"hid", "any", "hid", "sdl"},
 #elif XE_PLATFORM_LINUX
       {"gpu", "any", "gpu", "vulkan"},
@@ -267,6 +274,20 @@ inline const std::string& AutoInterfaceDisplayName() {
   return display_name;
 }
 
+// What cvars that select a host audio device show for none.
+inline constexpr char kNoDeviceDisplayName[] = "None";
+
+// The value in the config file as plain text, without TOML quoting.
+inline std::string GetConfigValueText(cvar::IConfigVar* var) {
+  if (auto* s = dynamic_cast<cvar::ConfigVar<std::string>*>(var)) {
+    return s->GetTypedConfigValue();
+  }
+  if (auto* p = dynamic_cast<cvar::ConfigVar<std::filesystem::path>*>(var)) {
+    return xe::path_to_utf8(p->GetTypedConfigValue());
+  }
+  return var->config_value();
+}
+
 // Maps a stored cvar value (as a string) to its UI dropdown display name.
 // Returns |value| unchanged for cvars without display names or on no match.
 inline std::string CvarValueToDisplayName(const std::string& name,
@@ -274,6 +295,9 @@ inline std::string CvarValueToDisplayName(const std::string& name,
   if (name == "systemlink_cross_platform_interface") {
     return value.empty() || value == "auto" ? AutoInterfaceDisplayName()
                                             : value;
+  }
+  if (xe::kernel::FindVoiceDevice(name)) {
+    return value.empty() ? kNoDeviceDisplayName : value;
   }
   const auto* options = FindIntCvarEnumOptions(name);
   if (!options) {
@@ -299,6 +323,9 @@ inline std::string DisplayNameToCvarValue(const std::string& name,
   if (name == "systemlink_cross_platform_interface") {
     return display_name == AutoInterfaceDisplayName() ? "auto" : display_name;
   }
+  if (xe::kernel::FindVoiceDevice(name)) {
+    return display_name == kNoDeviceDisplayName ? "" : display_name;
+  }
   const auto* options = FindIntCvarEnumOptions(name);
   if (!options) {
     return display_name;
@@ -311,6 +338,57 @@ inline std::string DisplayNameToCvarValue(const std::string& name,
   return display_name;
 }
 
+inline bool IsIntCvar(cvar::IConfigVar* var) {
+  return dynamic_cast<cvar::ConfigVar<int32_t>*>(var) ||
+         dynamic_cast<cvar::ConfigVar<uint32_t>*>(var) ||
+         dynamic_cast<cvar::ConfigVar<int64_t>*>(var) ||
+         dynamic_cast<cvar::ConfigVar<uint64_t>*>(var);
+}
+
+// Parses all of |text| as a number, the same way in every system language.
+template <typename T>
+bool ParseNumber(const std::string& text, bool hex, T& number) {
+  std::istringstream stream(text);
+  stream.imbue(std::locale::classic());
+  if (hex) {
+    stream >> std::hex;
+  }
+  return (stream >> number) && (stream >> std::ws).eof();
+}
+
+// Adds a setting to |table| from the text its editor shows, as the type the
+// setting has. Returns false if the text isn't valid for that type.
+inline bool InsertEditedValue(toml::table& table, cvar::IConfigVar* var,
+                              const std::string& text) {
+  const std::string value = DisplayNameToCvarValue(var->name(), text);
+  if (dynamic_cast<cvar::ConfigVar<bool>*>(var)) {
+    if (value != "true" && value != "false") {
+      return false;
+    }
+    table.insert_or_assign(var->name(), value == "true");
+    return true;
+  }
+  if (IsIntCvar(var)) {
+    const bool hex = value.starts_with("0x") || value.starts_with("0X");
+    int64_t number;
+    if (!ParseNumber(value, hex, number)) {
+      return false;
+    }
+    table.insert_or_assign(var->name(), number);
+    return true;
+  }
+  if (dynamic_cast<cvar::ConfigVar<double>*>(var)) {
+    double number;
+    if (!ParseNumber(value, false, number)) {
+      return false;
+    }
+    table.insert_or_assign(var->name(), number);
+    return true;
+  }
+  table.insert_or_assign(var->name(), value);
+  return true;
+}
+
 // Known enum-like cvars with their valid options, the network interfaces as
 // they were on first use.
 inline const std::map<std::string, std::vector<std::string>>&
@@ -318,8 +396,8 @@ GetKnownEnumOptions() {
   static const std::map<std::string, std::vector<std::string>> options = []() {
     std::map<std::string, std::vector<std::string>> m = {
 #if XE_PLATFORM_WIN32
-        {"gpu", {"d3d12", "vulkan", "null"}},
-        {"apu", {"xaudio2", "sdl", "nop"}},
+        {"gpu", {"vulkan", "null"}},
+        {"apu", {"sdl", "nop"}},
         {"hid", {"sdl", "nop"}},
 #elif XE_PLATFORM_LINUX
         {"gpu", {"vulkan", "null"}},
@@ -334,15 +412,13 @@ GetKnownEnumOptions() {
         {"apu", {"nop", "sdl"}},
         {"hid", {"sdl", "nop"}},
 #endif
-        {"d3d12_readback_resolve",
-         {"kCopy", "kComputeLuminance", "kComputeRGBA16"}},
+        {"edram_tile_count", {"standard", "extended"}},
         {"media_type", {"auto", "hdd", "odd"}},
         {"occlusion_query", {"fake", "fast", "fast-alt", "strict"}},
-        {"render_target_path", {"performance", "accuracy"}},
         {"postprocess_antialiasing", {"off", "fxaa", "fxaa_extreme"}},
         {"postprocess_scaling_and_sharpening", {"none", "cas", "fsr"}},
         {"spirv_version_override", {"auto", "1.0", "1.3", "1.4", "1.5", "1.6"}},
-        {"systemlink_transport", {"off", "tunnel", "kai"}},
+        {"network_transport", {"off", "tunnel", "kai"}},
         {"xma_decoder", {"old", "new", "master", "fake"}},
     };
     const auto names = [](const std::vector<CvarEnumOption>& opts) {
@@ -371,19 +447,6 @@ GetKnownEnumOptions() {
 // option, otherwise the cvar default (so a value invalidated by a config
 // change shows the default instead of blank), otherwise the first option.
 // Returns -1 only when there are no options.
-// The choices an enum cvar's dropdown offers while it holds |value|. A network
-// interface that is down stays one so saving other settings keeps it.
-inline std::vector<std::string> GetEnumChoices(
-    const std::string& name, const std::vector<std::string>& options,
-    const std::string& value) {
-  auto choices = options;
-  if (name == "systemlink_cross_platform_interface" && !value.empty() &&
-      std::find(choices.begin(), choices.end(), value) == choices.end()) {
-    choices.push_back(value);
-  }
-  return choices;
-}
-
 inline int GetEnumSelectionIndex(const std::vector<std::string>& options,
                                  const std::string& current_value,
                                  const std::string& default_value) {
@@ -403,7 +466,6 @@ inline int GetEnumSelectionIndex(const std::vector<std::string>& options,
 enum class CvarPathKind {
   kDirectory,
   kFileOpen,
-  kFileSave,
 };
 
 struct CvarPathInfo {
@@ -427,9 +489,6 @@ inline const CvarPathInfo* GetCvarPathInfo(const std::string& name) {
       {"mappings_file",
        {CvarPathKind::kFileOpen,
         "Text Files (*.txt)|*.txt|All Files (*.*)|*.*"}},
-      {"log_file",
-       {CvarPathKind::kFileSave,
-        "Log Files (*.log;*.txt)|*.log;*.txt|All Files (*.*)|*.*"}},
   };
   auto it = kInfo.find(name);
   return it == kInfo.end() ? nullptr : &it->second;

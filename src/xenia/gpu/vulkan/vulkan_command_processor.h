@@ -159,13 +159,29 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void InvalidateGpuMemory() override;
   void ClearReadbackBuffers() override;
 
+  void TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                    uint32_t length) override;
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) override;
+  // Waits for all GPU work, then copies its output in [base, base + size) into
+  // guest RAM so the range can be read through the physical view, which read
+  // watches don't cover. Without zero-copy, resolve output otherwise reaches
+  // guest RAM only when the CPU faults on it and staged memexport output only
+  // at frame end.
+  bool AwaitGuestMemoryWrites(uint32_t base, uint32_t size) override {
+    if (!AwaitAllQueueOperationsCompletion()) {
+      return false;
+    }
+    FlushMemexportStagingReadback();
+    ProvideResolveOutput(base, size, false);
+    return true;
+  }
+  bool AwaitHostGpuTotals(HostGpuTotals& totals_out) override;
 
   void InitializeShaderStorage(
       const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
       std::function<void()> completion_callback = nullptr) override;
 
-  void RestoreEdramSnapshot(const void* snapshot) override;
+  void RestoreEdramSnapshot(const void* snapshot, size_t size_bytes) override;
 
   void PollCompletedSubmission() override;
 
@@ -180,6 +196,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
   DeferredCommandBuffer& deferred_command_buffer() {
     assert_true(submission_open_);
     return deferred_command_buffer_;
+  }
+  // Returns the command list executed ahead of deferred_command_buffer() in the
+  // currently open submission, outside any render pass.
+  DeferredCommandBuffer& early_upload_command_buffer() {
+    assert_true(submission_open_);
+    return early_upload_command_buffer_;
   }
 
   bool submission_open() const { return submission_open_; }
@@ -228,6 +250,16 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // render pass will also be closed.
   bool SubmitBarriers(bool force_end_render_pass);
 
+  // Records a dispatch writing chunk_count KB of 1x data at dest_offset in
+  // dest_buffer, one sample of each pixel of 1 << pixel_size_log2 bytes picked
+  // from the scaled resolve data at source_offset in scaled_buffer: the
+  // (scale / 2, scale / 2) one if sample_center, else the top-left one. The
+  // caller inserts the barriers for both buffers.
+  bool RecordResolveDownscale(VkBuffer scaled_buffer, uint64_t source_offset,
+                              uint32_t pixel_size_log2, uint32_t chunk_count,
+                              bool sample_center, VkBuffer dest_buffer,
+                              VkDeviceSize dest_offset);
+
   // If [base_bytes, base_bytes + size_bytes) holds memexport output (which
   // under two-buffer routing lives in the host-imported buffer aliasing guest
   // RAM), copies the pages holding it into the device-local buffer so a
@@ -265,6 +297,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // submission using them now has completed. Any of them may be null.
   void DestroyScratchImageWhenIdle(VkImage image, VkImageView image_view,
                                    VkDeviceMemory memory);
+  // Queues a framebuffer for destruction once the submission using it now has
+  // completed.
+  void DestroyFramebufferWhenIdle(VkFramebuffer framebuffer);
 
   // A frame must be open.
   VkDescriptorSet AllocateSingleTransientDescriptor(
@@ -312,9 +347,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::string MakeTitleStateSuffix() const override;
   XE_FORCEINLINE
   void WriteRegister(uint32_t index, uint32_t value) override;
-  XE_FORCEINLINE
-  virtual void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
-                                     uint32_t num_registers) override;
+
+#include "../register_write_command_processor_declare.h"
 
   void OnGammaRamp256EntryTableValueWritten() override;
   void OnGammaRampPWLValueWritten() override;
@@ -356,18 +390,56 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // fault copies, each of which is awaited.
   ReadbackStagingBuffer resolve_fault_readback_;
   uint32_t resolve_fault_readback_size_ = 0;
+  // Resolve output copied into a CPU-readable buffer in the submission of the
+  // resolve. Everything but the handles is under resolve_read_mutex_.
+  struct StagedResolve {
+    ReadbackStagingBuffer buffer;
+    uint32_t size = 0;
+    // Signaled once the submission is complete. The completion timeline's
+    // fences are the GPU thread's only.
+    VkFence fence = VK_NULL_HANDLE;
+    // Destination and submission, 0 if there is no output to read.
+    uint64_t resolve_key = 0;
+    uint64_t submission = 0;
+    // Page-aligned guest address of the start of the buffer.
+    uint32_t base = 0;
+    // The fence has been or will be submitted since it was last reset.
+    bool pending = false;
+    // A faulting thread is waiting for it or copying from it.
+    bool reading = false;
+  };
+  // Enough for a few destinations with several frames in flight, chosen, not
+  // measured.
+  static constexpr size_t kStagedResolveCount = 8;
+  static constexpr uint32_t kMaxStagedResolveBytes = 8 * 1024 * 1024;
+  std::array<StagedResolve, kStagedResolveCount> staged_resolves_;
+  void StageResolveOutput(uint64_t resolve_key, uint32_t address,
+                          uint32_t length);
+  void DropStagedResolve(uint64_t resolve_key);
+  StagedResolve* AcquireStagedResolve(uint64_t resolve_key,
+                                      uint64_t submission);
+  bool CopyStagedResolveToGuestRam(
+      const StagedResolve& staged,
+      const std::vector<std::pair<uint32_t, uint32_t>>& ranges);
+  void SubmitStagedResolveFences(uint64_t submission);
+  void DestroyStagedResolves();
   void PrepareReadbackStagingEviction();
   void InvalidateReadbackStaging(const ReadbackStagingBuffer& buffer);
-  // The staging pool, shared with the D3D12 backend. Included here rather than
-  // with the other fragments because the declarations below name its
-  // ReadbackStagingSlot.
+  // The staging pool. Included here rather than with the other fragments
+  // because the declarations below name its ReadbackStagingSlot.
 #include "../command_processor_readback_staging.inc"
   void OrderReadbackStagingWrite(VkBuffer staging_buffer);
+  void SnapshotMemexportForReadback();
   void StageMemexportReadback();
   void FlushMemexportStagingReadback();
   void AwaitMemexportSubmission(uint64_t submission) {
     CheckSubmissionCompletionAndDeviceLoss(submission);
   }
+  bool AwaitSubmissionForHeldSignalsWithTimeout(uint64_t submission,
+                                                uint64_t timeout_ns) override;
+  // Copies export output a draw has written to the shared memory buffer into
+  // the host buffer. Ends the render pass.
+  void CopyMemexportRangeToHostBuffer(uint32_t base_bytes, uint32_t size_bytes);
   // Without the host buffer or zero-copy, export output reaches guest RAM only
   // through the staging copy, which a wait makes.
   bool CanHoldSignalsForMemexport() const {
@@ -381,8 +453,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint64_t key;
     uint32_t address;
     uint32_t length;
-    // Where address lies in the slot's buffer.
+    // Where address lies in the slot's snapshot of the range from before the
+    // export. Its output lies snapshot_size further.
     uint32_t offset;
+    uint32_t snapshot_size;
   };
   std::vector<MemexportStagedRange> memexport_staged_;
   // For EnsureMemexportRangeInDeviceBuffer.
@@ -538,6 +612,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // clearing and stopping capturing. Returns whether the submission was done
   // successfully, if it has failed, leaves it open.
   bool EndSubmission(bool is_swap);
+  // Ends the submission being recorded once it holds enough draws and the host
+  // GPU is about to run out of queued work, so the GPU executes them while the
+  // rest of a ring buffer burst is recorded. A burst grows with how far the
+  // guest is ahead, and can hold most of a frame.
+  void EndSubmissionIfGpuStarved();
   bool AwaitAllQueueOperationsCompletion() {
     CheckSubmissionCompletionAndDeviceLoss(GetCurrentSubmission());
     return !submission_open_ &&
@@ -555,16 +634,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
   //
   // vkCmdBeginQuery is only valid inside a render pass, so segments split at
   // pass end and resume at the next pass begin. If a report or survey starts
-  // outside a pass, the segment waits for the next. FSI queries clear a
-  // dedicated counter with vkCmdFillBuffer, so they may need to open before a
-  // pass begins or split an active pass around the clear.
+  // outside a pass, the segment waits for the next.
   void EnsureQueryResources() override;
   void ShutdownQueryResources() override {
     query_resolves_in_flight_.clear();
     active_query_index_ = UINT32_MAX;
     active_query_generation_ = 0;
-    active_query_is_fsi_ = false;
-    zpd_fsi_path_ = false;
     zpd_counter_index_force_update_ = true;
     if (host_query_pool_) {
       host_query_pool_->Shutdown();
@@ -605,7 +680,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
                           uint32_t draw_resolution_scale_x,
                           uint32_t draw_resolution_scale_y,
                           bool depth_bias_in_pixel_shader,
-                          bool window_offset_in_edram);
+                          bool window_offset_in_edram,
+                          uint32_t alpha_7e3_companion_blends);
   void UpdateSystemConstantValues(
       bool primitive_polygonal,
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
@@ -613,7 +689,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
       uint32_t used_texture_mask, reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
       const draw_util::HostDepthPolygonOffset* host_depth_polygon_offset,
-      int32_t window_offset_tiles);
+      int32_t window_offset_tiles, uint32_t alpha_7e3_companion_blends);
   bool UpdateBindings(const VulkanShader* vertex_shader,
                       const VulkanShader* pixel_shader,
                       bool interpreter_placeholder,
@@ -670,15 +746,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint32_t query_index = UINT32_MAX;
     uint32_t query_generation = 0;
     uint32_t scale_area = 1;
-    bool fsi = false;
     bool hybrid = false;
     ReportHandle report_handle = kInvalidReportHandle;
     VIZQueryHandle viz;
   };
   uint32_t active_query_index_ = UINT32_MAX;
   uint32_t active_query_generation_ = 0;
-  bool active_query_is_fsi_ = false;
-  bool zpd_fsi_path_ = false;
   bool zpd_hybrid_supported_ = false;
   bool zpd_counter_index_force_update_ = true;
   std::deque<PendingQueryResolve> query_resolves_in_flight_;
@@ -708,11 +781,13 @@ class VulkanCommandProcessor final : public CommandProcessor {
 
   // A timestamp pair per in-flight submission, so the summed GPU busy time is
   // comparable against the Metal backend's completion-handler figure.
-  static constexpr uint32_t kGpuTimeQuerySubmissions = 8;
+  static constexpr uint32_t kGpuTimeQuerySubmissions = 32;
   VkQueryPool gpu_time_query_pool_ = VK_NULL_HANDLE;
   uint64_t gpu_time_query_submissions_[kGpuTimeQuerySubmissions] = {};
   uint32_t gpu_time_query_slot_ = 0;
   uint64_t gpu_time_total_ns_ = 0;
+  // End of the latest submission in the total, in timestamp ticks.
+  uint64_t gpu_time_last_end_ = 0;
   // Submissions that found every query slot busy, so their GPU time is missing
   // from the total.
   uint64_t gpu_time_untimed_submissions_ = 0;
@@ -740,6 +815,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::vector<CommandBuffer> command_buffers_writable_;
   std::deque<std::pair<uint64_t, CommandBuffer>> command_buffers_submitted_;
   DeferredCommandBuffer deferred_command_buffer_;
+  DeferredCommandBuffer early_upload_command_buffer_;
 
   std::vector<VkSparseMemoryBind> sparse_memory_binds_;
   std::vector<SparseBufferBind> sparse_buffer_binds_;
@@ -823,7 +899,6 @@ class VulkanCommandProcessor final : public CommandProcessor {
   struct PendingVIZCopy {
     uint32_t id;
     uint32_t query_index;
-    bool fsi;
   };
   std::vector<PendingVIZCopy> viz_pending_copies_;
 
@@ -839,7 +914,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // stays coherent with the CPU. VK_NULL_HANDLE when the host buffer is
   // unavailable - routing is then disabled and every draw uses the device set.
   VkDescriptorSet shared_memory_host_and_edram_descriptor_set_ = VK_NULL_HANDLE;
-  // Two-buffer memexport page tracking (data + methods), shared with the D3D12
+  // Two-buffer memexport page tracking (data + methods), shared with the Metal
   // backend as a class-body fragment so each backend gets its own non-virtual,
   // inlinable copy. Requires <array> and SharedMemory, both included above.
 #include "../command_processor_memexport.inc"
@@ -890,6 +965,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Gamma ramp application compute pipeline constants.
   struct ApplyGammaConstants {
     uint32_t size[2];
+    uint32_t color_space;
   };
   VkPipelineLayout swap_apply_gamma_pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline swap_apply_gamma_256_entry_table_pipeline_ = VK_NULL_HANDLE;
@@ -1015,9 +1091,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Currently bound graphics pipeline, either from the pipeline cache (with
   // potentially deferred creation - current_external_graphics_pipeline_ is
   // VK_NULL_HANDLE in this case) or a non-Xenos one
-  // (current_guest_graphics_pipeline_ is VK_NULL_HANDLE in this case).
-  // TODO(Triang3l): Change to a deferred compilation handle.
+  // (current_guest_graphics_pipeline_ is VK_NULL_HANDLE in this case). One
+  // from the pipeline cache bound late is current_guest_graphics_pipeline_late_
+  // instead, with both handles VK_NULL_HANDLE.
   VkPipeline current_guest_graphics_pipeline_;
+  const VulkanPipelineCache::Pipeline* current_guest_graphics_pipeline_late_ =
+      nullptr;
   VkPipeline current_external_graphics_pipeline_;
   VkPipeline current_external_compute_pipeline_;
 
@@ -1086,7 +1165,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::vector<draw_util::MemExportRange> memexport_ranges_;
 
   // Backend-agnostic resolve-to-guest-RAM copy decisions and read-watch
-  // consumption tracking, shared with the D3D12 backend.
+  // consumption tracking.
 #include "../command_processor_resolve_readwatch.inc"
   // Per-backend trampoline from the memory read callback into the shared
   // MarkResolvePagesRead, PrepareResolvePagesForWrite or DiscardResolvePages.

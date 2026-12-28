@@ -8,15 +8,26 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <mutex>
 #include <ranges>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
 
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/live_friends.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/user_settings.h"
 #include "xenia/kernel/xam/xam_private.h"
+#include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xenumerator.h"
 #include "xenia/kernel/xsession.h"
 #include "xenia/xbox.h"
@@ -115,9 +126,10 @@ X_HRESULT_result_t XamUserGetSigninInfo_entry(
   }
 
   info.Zero();
+  info->sponsor_user_index = XUserIndexNone;
 
   if (user_index >= XUserMaxUserCount) {
-    return X_E_NO_SUCH_USER;
+    return X_E_INVALIDARG;
   }
 
   if (!kernel_state()->xam_state()->IsUserSignedIn(user_index)) {
@@ -150,12 +162,13 @@ DECLARE_XAM_EXPORT1(XamUserGetSigninInfo, kUserProfiles, kImplemented);
 
 dword_result_t XamUserGetName_entry(dword_t user_index, dword_t buffer,
                                     dword_t buffer_len) {
+  // Based on XAM only first byte is cleared on failure.
   if (user_index >= XUserMaxUserCount) {
+    kernel_memory()->Zero(buffer, 1);
     return X_ERROR_INVALID_PARAMETER;
   }
 
   if (!kernel_state()->xam_state()->IsUserSignedIn(user_index)) {
-    // Based on XAM only first byte is cleared in case of lack of user.
     kernel_memory()->Zero(buffer, 1);
     return X_ERROR_NO_SUCH_USER;
   }
@@ -167,9 +180,11 @@ dword_result_t XamUserGetName_entry(dword_t user_index, dword_t buffer,
   // never exceed that limit.
   const auto& user_name = user_profile->name();
 
-  // buffer_len includes null-terminator. user_name does not.
-  const uint32_t bytes_to_copy = std::min(
-      buffer_len.value(), static_cast<uint32_t>(user_name.length()) + 1);
+  // buffer_len counts the null terminator that user_name lacks.
+  // A buffer_len of 0 takes the whole name.
+  const uint32_t name_bytes = static_cast<uint32_t>(user_name.length()) + 1;
+  const uint32_t bytes_to_copy =
+      buffer_len ? std::min(buffer_len.value(), name_bytes) : name_bytes;
 
   char* str_buffer = kernel_memory()->TranslateVirtual<char*>(buffer);
   xe::string_util::copy_truncating(str_buffer, user_name, bytes_to_copy);
@@ -257,6 +272,13 @@ uint32_t XamUserReadProfileSettingsEx(
   auto run = [=](uint32_t& extended_error, uint32_t& length) {
     extended_error = 0;
     length = 0;
+
+    // An XUID array with no XUIDs or more than 16 fails after the buffer size
+    // check.
+    if (xuids && (!xuid_count || xuid_count > 16)) {
+      extended_error = X_E_INVALIDARG;
+      return X_ERROR_FUNCTION_FAILED;
+    }
 
     auto user_profile = kernel_state()->xam_state()->GetUserProfile(user_index);
 
@@ -416,8 +438,58 @@ dword_result_t XamUserWriteProfileSettings_entry(
 }
 DECLARE_XAM_EXPORT1(XamUserWriteProfileSettings, kUserProfiles, kImplemented);
 
-dword_result_t XamUserCheckPrivilege_entry(dword_t user_index, dword_t mask,
-                                           lpdword_t out_value) {
+// The console sends user preference requests to the XGI app and returns a
+// Win32 error from the result.
+static dword_result_t SendUserPreferenceRequest(uint32_t message,
+                                                uint32_t user_index,
+                                                uint32_t preference,
+                                                uint32_t value,
+                                                uint32_t overlapped_ptr) {
+  const uint32_t request_ptr = kernel_memory()->SystemHeapAlloc(0xC);
+  auto* request =
+      kernel_memory()->TranslateVirtual<xe::be<uint32_t>*>(request_ptr);
+  request[0] = user_index;
+  request[1] = preference;
+  request[2] = value;
+  const X_HRESULT result = kernel_state()->app_manager()->DispatchMessageAsync(
+      0xFB, message, request_ptr, 0xC, overlapped_ptr);
+  kernel_memory()->SystemHeapFree(request_ptr);
+  if (result == X_ERROR_IO_PENDING ||
+      result == X_HRESULT_FROM_WIN32(X_ERROR_IO_PENDING)) {
+    return X_ERROR_IO_PENDING;
+  }
+  // A title gets the app's S_FALSE as ERROR_NO_MORE_ITEMS.
+  if (result == 1) {
+    return 0x103;
+  }
+  return XFAILED(result) ? X_ERROR_FUNCTION_FAILED : X_ERROR_SUCCESS;
+}
+
+dword_result_t XamUserReadUserPreference_entry(
+    dword_t user_index, dword_t preference, lpdword_t value_ptr,
+    pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  if (user_index >= XUserMaxUserCount || !value_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  return SendUserPreferenceRequest(0x000B0082, user_index, preference,
+                                   value_ptr.guest_address(),
+                                   overlapped_ptr.guest_address());
+}
+DECLARE_XAM_EXPORT1(XamUserReadUserPreference, kUserProfiles, kImplemented);
+
+dword_result_t XamUserWriteUserPreference_entry(
+    dword_t user_index, dword_t preference, dword_t value,
+    pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  if (user_index >= XUserMaxUserCount) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  return SendUserPreferenceRequest(0x000B0083, user_index, preference, value,
+                                   overlapped_ptr.guest_address());
+}
+DECLARE_XAM_EXPORT1(XamUserWriteUserPreference, kUserProfiles, kImplemented);
+
+X_RESULT CheckUserPrivilege(uint32_t user_index, uint32_t mask,
+                            uint32_t* out_value) {
   *out_value = 0;
 
   // With no Live service, a user signed in to Live holds every Live privilege.
@@ -457,48 +529,179 @@ dword_result_t XamUserCheckPrivilege_entry(dword_t user_index, dword_t mask,
   *out_value = granted;
   return X_ERROR_SUCCESS;
 }
+
+dword_result_t XamUserCheckPrivilege_entry(dword_t user_index, dword_t mask,
+                                           lpdword_t out_value) {
+  uint32_t value;
+  const X_RESULT result = CheckUserPrivilege(user_index, mask, &value);
+  *out_value = value;
+  return result;
+}
 DECLARE_XAM_EXPORT1(XamUserCheckPrivilege, kUserProfiles, kSketchy);
+
+constexpr uint32_t kNetworkStoragePrivilege = 0xD1;
+constexpr uint32_t kNetworkStoragePreference = 0x20;
+
+dword_result_t XamNetworkStorageUserHasPrivilege_entry(dword_t user_index) {
+  uint32_t has_privilege = 0;
+  if (user_index < XUserMaxUserCount) {
+    CheckUserPrivilege(user_index, kNetworkStoragePrivilege, &has_privilege);
+  } else if (user_index == XUserIndexAny) {
+    for (uint32_t i = 0; i < XUserMaxUserCount && !has_privilege; ++i) {
+      CheckUserPrivilege(i, kNetworkStoragePrivilege, &has_privilege);
+    }
+  }
+  return has_privilege;
+}
+DECLARE_XAM_EXPORT1(XamNetworkStorageUserHasPrivilege, kUserProfiles,
+                    kImplemented);
+
+// Storage not yet on is turned on only while network storage reports itself
+// available. It never does here so the preference decides.
+dword_result_t XamNetworkStorageHasUserEnabledStorage_entry(
+    dword_t user_index) {
+  if (user_index >= XUserMaxUserCount) {
+    return false;
+  }
+  const uint32_t value_ptr = kernel_memory()->SystemHeapAlloc(4);
+  auto* value = kernel_memory()->TranslateVirtual<xe::be<uint32_t>*>(value_ptr);
+  *value = 0;
+  const uint32_t result = SendUserPreferenceRequest(
+      0x000B0082, user_index, kNetworkStoragePreference, value_ptr, 0);
+  const bool enabled =
+      result == X_ERROR_SUCCESS && (*value & kNetworkStoragePreference);
+  kernel_memory()->SystemHeapFree(value_ptr);
+  return enabled;
+}
+DECLARE_XAM_EXPORT1(XamNetworkStorageHasUserEnabledStorage, kUserProfiles,
+                    kImplemented);
 
 dword_result_t XamUserContentRestrictionGetFlags_entry(dword_t user_index,
                                                        lpdword_t out_flags) {
+  if (user_index >= XUserMaxUserCount && user_index != XUserIndexAny) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  // No restrictions? Written before the user is checked.
+  *out_flags = 0;
+
   if (!kernel_state()->xam_state()->IsUserSignedIn(user_index)) {
     return X_ERROR_NO_SUCH_USER;
   }
 
-  // No restrictions?
-  *out_flags = 0;
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamUserContentRestrictionGetFlags, kUserProfiles, kStub);
 
-dword_result_t XamUserContentRestrictionGetRating_entry(dword_t user_index,
-                                                        dword_t unk1,
-                                                        lpdword_t out_unk2,
-                                                        lpdword_t out_unk3) {
-  if (!kernel_state()->xam_state()->IsUserSignedIn(user_index)) {
-    return X_ERROR_NO_SUCH_USER;
+// The rating system and highest allowed rating settings per content type:
+// games, movies, TV, explicit video and unrated video.
+constexpr std::pair<uint16_t, uint16_t> kContentRestrictionSettings[] = {
+    {XCONFIG_USER_PC_GAME_RATING, XCONFIG_USER_PC_GAME},
+    {XCONFIG_USER_PC_MOVIE_RATING, XCONFIG_USER_PC_MOVIE},
+    {XCONFIG_USER_PC_TV_RATING, XCONFIG_USER_PC_TV},
+    {XCONFIG_USER_PC_EXPLICIT_VIDEO_RATING, XCONFIG_USER_PC_EXPLICIT_VIDEO},
+    {XCONFIG_USER_PC_UNRATED_VIDEO_RATING, XCONFIG_USER_PC_UNRATED_VIDEO}};
+constexpr uint32_t kContentTypeExplicitVideo = 3;
+// Explicit video also needs this privilege.
+constexpr uint32_t kExplicitVideoPrivilege = 0xED;
+
+X_RESULT GetContentRestrictionRating(uint32_t user_index, uint32_t content_type,
+                                     uint32_t* rating_system,
+                                     uint32_t* max_rating) {
+  if (user_index >= XUserMaxUserCount && user_index != XUserIndexAny) {
+    return X_ERROR_INVALID_PARAMETER;
   }
 
-  // Some games have special case paths for 3F that differ from the failure
-  // path, so my guess is that's 'don't care'.
-  *out_unk2 = 0x3F;
-  *out_unk3 = 0;
+  auto xconfig = kernel_state()->xconfig();
+  const bool pc_enabled = (xconfig->ReadSetting<uint8_t>(
+                               XCONFIG_USER_CATEGORY, XCONFIG_USER_PC_FLAGS) &
+                           X_PC_FLAGS::PCEnabled) != 0;
+  // Without parental controls only explicit video has a rating, and the user
+  // isn't looked up for the others.
+  if (!pc_enabled && content_type != kContentTypeExplicitVideo) {
+    return X_ERROR_NOT_FOUND;
+  }
+  if (content_type >= std::size(kContentRestrictionSettings)) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  uint32_t system = 0;
+  uint32_t max = 0;
+  if (pc_enabled) {
+    system = xconfig->ReadSetting<uint32_t>(
+        XCONFIG_USER_CATEGORY, kContentRestrictionSettings[content_type].first);
+    max = xconfig->ReadSetting<uint32_t>(
+        XCONFIG_USER_CATEGORY,
+        kContentRestrictionSettings[content_type].second);
+  }
+  if (content_type == kContentTypeExplicitVideo) {
+    uint32_t granted;
+    if (CheckUserPrivilege(user_index, kExplicitVideoPrivilege, &granted)) {
+      // With parental controls the settings stand alone.
+      if (!pc_enabled) {
+        return X_ERROR_INVALID_PARAMETER;
+      }
+    } else {
+      const uint32_t system_mask = granted ? 7 : 0;
+      const uint32_t max_mask = granted ? 0xFF : 0;
+      system = pc_enabled ? system & system_mask : system_mask;
+      max = pc_enabled ? max & max_mask : max_mask;
+    }
+  }
+  *rating_system = system;
+  *max_rating = max;
+  return X_ERROR_SUCCESS;
+}
+
+dword_result_t XamUserContentRestrictionGetRating_entry(
+    dword_t user_index, dword_t content_type, lpdword_t rating_system_ptr,
+    lpdword_t max_rating_ptr) {
+  if (!rating_system_ptr || !max_rating_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  uint32_t rating_system, max_rating;
+  const X_RESULT result = GetContentRestrictionRating(
+      user_index, content_type, &rating_system, &max_rating);
+  if (result) {
+    return result;
+  }
+  *rating_system_ptr = rating_system;
+  *max_rating_ptr = max_rating;
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamUserContentRestrictionGetRating, kUserProfiles, kStub);
 
 dword_result_t XamUserContentRestrictionCheckAccess_entry(
-    dword_t user_index, dword_t unk1, dword_t unk2, dword_t unk3, dword_t unk4,
-    lpdword_t out_unk5, dword_t overlapped_ptr) {
-  *out_unk5 = 1;
-
-  if (overlapped_ptr) {
-    // TODO(benvanik): does this need the access arg on it?
-    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr,
-                                                X_ERROR_SUCCESS);
-    return X_ERROR_IO_PENDING;
+    dword_t user_index, dword_t mode, dword_t content_type,
+    dword_t rating_system, dword_t rating, lpdword_t access_ptr,
+    dword_t overlapped_ptr) {
+  if (!access_ptr ||
+      (user_index >= XUserMaxUserCount && user_index != XUserIndexAny) ||
+      mode > 3) {
+    return X_ERROR_INVALID_PARAMETER;
   }
 
+  uint32_t user_rating_system, max_rating;
+  const X_RESULT result = GetContentRestrictionRating(
+      user_index, content_type, &user_rating_system, &max_rating);
+  // Nothing rated is allowed.
+  if (result == X_ERROR_NOT_FOUND) {
+    *access_ptr = 1;
+    return X_ERROR_SUCCESS;
+  }
+  if (result) {
+    return result;
+  }
+
+  if (rating_system !=
+      (user_rating_system > 0x40 ? 0x3F : user_rating_system)) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  // Unrated explicit video is denied too. A denied request in modes 1 and 2
+  // asks for the passcode on a console, pending on the overlapped. Xenia has
+  // no passcode, so it stays denied.
+  *access_ptr = rating <= max_rating &&
+                !(content_type == kContentTypeExplicitVideo && !rating);
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamUserContentRestrictionCheckAccess, kUserProfiles, kStub);
@@ -570,8 +773,13 @@ dword_result_t XamUserAreUsersFriends_entry(
       if (user_profile->signin_state() != 2) {
         result = X_ERROR_NOT_LOGGED_ON;
       } else {
-        // No friends!
-        result = X_ERROR_SUCCESS;
+        // Everyone seen on the LAN is a friend.
+        const auto* friends = kernel_state()->emulator()->live_friends();
+        const xe::be<uint64_t>* xuids = xuids_ptr;
+        are_friends = xuids && xuids_count > 0;
+        for (uint32_t i = 0; are_friends && i < xuids_count; ++i) {
+          are_friends = friends->Contains(xuids[i]);
+        }
       }
     } else {
       result = X_ERROR_NO_SUCH_USER;
@@ -700,17 +908,19 @@ dword_result_t XamUserCreateTitlesPlayedEnumerator_entry(
     return X_ERROR_INVALID_PARAMETER;
   }
 
+  // Both are written before the user is looked up.
+  *buffer_size_ptr = game_count * sizeof(XTitleEnumerator::XTITLE_PLAYED);
+  *handle_ptr = X_INVALID_HANDLE_VALUE;
+
   const auto user = kernel_state()->xam_state()->GetUserProfile(user_index);
   if (!user) {
-    return X_ERROR_INVALID_PARAMETER;
+    return X_ERROR_FUNCTION_FAILED;
   }
 
   uint64_t requester_xuid = user->xuid();
   if (xuid) {
     requester_xuid = xuid;
   }
-
-  *buffer_size_ptr = game_count * sizeof(XTitleEnumerator::XTITLE_PLAYED);
 
   auto e = object_ref<XTitleEnumerator>(
       new XTitleEnumerator(kernel_state(), game_count, starting_index));
@@ -740,23 +950,24 @@ dword_result_t XamReadTile_entry(dword_t tile_type, dword_t title_id,
                                  lpdword_t output_ptr,
                                  lpdword_t buffer_size_ptr,
                                  pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  // The console reads through it unchecked.
+  if (!buffer_size_ptr) {
+    return X_ERROR_FUNCTION_FAILED;
+  }
+
   auto user = kernel_state()->xam_state()->GetUserProfile(user_index);
   if (!user) {
     user = kernel_state()->xam_state()->GetUserProfile(item_id);
-    if (!user) {
-      return X_ERROR_INVALID_PARAMETER;
-    }
-  }
-
-  if (!buffer_size_ptr) {
-    return X_ERROR_INVALID_PARAMETER;
   }
 
   auto run = [=](uint32_t& extended_error, uint32_t& length) {
-    std::span<const uint8_t> tile =
-        kernel_state()->xam_state()->user_tracker()->GetIcon(
-            user->xuid(), title_id, static_cast<XTileType>(tile_type.value()),
-            item_id);
+    // Without a user the console only searches caches that aren't kept here.
+    std::span<const uint8_t> tile;
+    if (user) {
+      tile = kernel_state()->xam_state()->user_tracker()->GetIcon(
+          user->xuid(), title_id, static_cast<XTileType>(tile_type.value()),
+          item_id);
+    }
 
     auto result = X_ERROR_SUCCESS;
 
@@ -764,17 +975,20 @@ dword_result_t XamReadTile_entry(dword_t tile_type, dword_t title_id,
       result = X_ERROR_FILE_NOT_FOUND;
     }
 
+    // The buffer's size in, the tile's out.
+    const uint32_t buffer_size = *buffer_size_ptr;
     *buffer_size_ptr = static_cast<uint32_t>(tile.size());
 
-    if (output_ptr) {
+    if (output_ptr && buffer_size >= tile.size()) {
       memcpy(output_ptr, tile.data(), tile.size());
-    } else {
+    } else if (result == X_ERROR_SUCCESS) {
       result = X_ERROR_INSUFFICIENT_BUFFER;
     }
 
+    // Every failure is ERROR_FUNCTION_FAILED, the extended error says why.
     extended_error = X_HRESULT_FROM_WIN32(result);
     length = 0;
-    return result;
+    return result ? X_ERROR_FUNCTION_FAILED : X_ERROR_SUCCESS;
   };
 
   if (!overlapped_ptr) {
@@ -798,6 +1012,25 @@ dword_result_t XamReadTileEx_entry(dword_t tile_type, dword_t game_id,
 }
 DECLARE_XAM_EXPORT1(XamReadTileEx, kUserProfiles, kSketchy);
 
+// The default gamer picture's title, big picture and small picture IDs.
+constexpr std::array<uint32_t, 3> kDefaultGamerTileIds = {
+    kDashboardID, 0x00020000, 0x00010000};
+
+// The title, big picture and small picture IDs a gamer picture key names.
+// Each is an 8 character hex field at a fixed offset that ends at a null so a
+// short or non-hex key still parses. An avatar key names the default picture.
+static std::array<uint32_t, 3> ParseGamerTileKey(std::u16string_view key) {
+  std::array<uint32_t, 3> ids = {};
+  for (size_t i = 0; i < ids.size(); ++i) {
+    std::string field;
+    for (size_t j = i * 8; j < std::min(key.size(), i * 8 + 8) && key[j]; ++j) {
+      field.push_back(key[j] < 0x80 ? char(key[j]) : '?');
+    }
+    ids[i] = uint32_t(std::strtoul(field.c_str(), nullptr, 16));
+  }
+  return IsGamerPictureAvatar(ids[0]) ? kDefaultGamerTileIds : ids;
+}
+
 dword_result_t XamParseGamerTileKey_entry(pointer_t<X_USER_DATA> key_ptr,
                                           lpdword_t title_id_ptr,
                                           lpdword_t big_tile_id_ptr,
@@ -806,120 +1039,158 @@ dword_result_t XamParseGamerTileKey_entry(pointer_t<X_USER_DATA> key_ptr,
     return X_ERROR_INVALID_PARAMETER;
   }
 
-  if (key_ptr->type != X_USER_DATA_TYPE::WSTRING) {
-    return X_ERROR_INVALID_PARAMETER;
+  // xam ignores the type and the size it's given. It sets the size from the
+  // string, up to 48 characters.
+  const uint32_t string_address = key_ptr->data.unicode.ptr;
+  const auto* string =
+      string_address ? kernel_memory()->TranslateVirtual<const be<char16_t>*>(
+                           string_address)
+                     : nullptr;
+  uint32_t length = 0;
+  while (string && length < 48 && string[length]) {
+    ++length;
   }
+  key_ptr->data.unicode.size = string ? (length + 1) * sizeof(char16_t) : 0;
 
-  if (key_ptr->data.unicode.size > 0x64) {
-    return X_ERROR_INVALID_PARAMETER;
+  // No string gives the default picture.
+  std::array<uint32_t, 3> ids = kDefaultGamerTileIds;
+  if (string) {
+    // Only each field up to its null is read.
+    std::u16string fields(24, u'\0');
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (i % 8 == 0 || fields[i - 1]) {
+        fields[i] = string[i];
+      }
+    }
+    ids = ParseGamerTileKey(fields);
   }
-
-  if (!key_ptr->data.unicode.ptr) {
-    return X_ERROR_INVALID_PARAMETER;
-  }
-
-  const std::string tile_key = xe::to_utf8(string_util::read_u16string_and_swap(
-      kernel_memory()->TranslateVirtual<const char16_t*>(
-          key_ptr->data.unicode.ptr)));
-
-  if (tile_key.empty() || tile_key.size() != sizeof(GamerPictureKey)) {
-    return X_ERROR_INVALID_PARAMETER;
-  }
-
-  const bool is_valid_hex_string = std::ranges::all_of(
-      tile_key, [](unsigned char c) { return std::isxdigit(c); });
-
-  if (!is_valid_hex_string) {
-    return X_ERROR_INVALID_PARAMETER;
-  }
-
-  const GamerPictureKey* gamer_picture_key =
-      reinterpret_cast<const GamerPictureKey*>(tile_key.data());
 
   if (title_id_ptr) {
-    *title_id_ptr = gamer_picture_key->GetTitleId();
+    *title_id_ptr = ids[0];
   }
-
   if (big_tile_id_ptr) {
-    *big_tile_id_ptr = gamer_picture_key->GetBigTileId();
+    *big_tile_id_ptr = ids[1];
   }
-
   if (small_tile_id_ptr) {
-    *small_tile_id_ptr = gamer_picture_key->GetSmallTileId();
+    *small_tile_id_ptr = ids[2];
   }
-
-  bool is_from_dash = false;
-  bool is_avatar = false;
-  bool is_custom = false;
-
-  if (title_id_ptr) {
-    is_from_dash = IsGamerPictureFromDash(*title_id_ptr);
-    is_avatar = IsGamerPictureAvatar(*title_id_ptr);
-    is_custom = IsGamerPictureCustom(*title_id_ptr);
-  }
-
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamParseGamerTileKey, kUserProfiles, kImplemented);
+
+// The gamer picture with |image_id| of |title_id|, from the signed-in profile
+// whose picture key names the image. Edge has no gamer picture packs.
+static std::span<const uint8_t> GetGamerPictureByImageId(uint32_t title_id,
+                                                         uint64_t image_id) {
+  auto* xam_state = kernel_state()->xam_state();
+  for (uint32_t i = 0; i < XUserMaxUserCount; ++i) {
+    UserProfile* user = xam_state->GetUserProfile(i);
+    if (!user) {
+      continue;
+    }
+    const auto setting = xam_state->user_tracker()->GetSetting(
+        user, kDashboardID,
+        static_cast<uint32_t>(UserSettingId::XPROFILE_GAMERCARD_PICTURE_KEY));
+    if (!setting) {
+      continue;
+    }
+    const auto data = setting->get_host_data();
+    const auto* key = std::get_if<std::u16string>(&data);
+    if (!key) {
+      continue;
+    }
+    const auto ids = ParseGamerTileKey(*key);
+    if (ids[0] != title_id) {
+      continue;
+    }
+    std::span<const uint8_t> picture;
+    if (image_id == ids[1]) {
+      picture = user->GetProfileIcon(XTileType::kGamerTile);
+    } else if (image_id == ids[2]) {
+      picture = user->GetProfileIcon(XTileType::kGamerTileSmall);
+    }
+    if (!picture.empty()) {
+      return picture;
+    }
+  }
+  return {};
+}
 
 dword_result_t XamReadTileToTexture_entry(dword_t tile_type, dword_t title_id,
                                           qword_t tile_id, dword_t user_index,
                                           lpvoid_t buffer_ptr, dword_t stride,
                                           dword_t tile_height,
                                           dword_t overlapped_ptr) {
-  if (!buffer_ptr) {
-    return X_ERROR_INVALID_PARAMETER;
+  // Every failure is ERROR_FUNCTION_FAILED and leaves the texture untouched.
+  // The extended error says where the read stopped. A gamer picture read by
+  // its image ID belongs to no user and passes XUSER_INDEX_NONE.
+  X_HRESULT extended_error = X_E_SUCCESS;
+  std::span<const uint8_t> tile;
+  if (static_cast<XTileType>(tile_type.value()) ==
+      XTileType::kGamerTileByImageId) {
+    tile = GetGamerPictureByImageId(title_id, tile_id);
+  } else if (auto user =
+                 kernel_state()->xam_state()->GetUserProfile(user_index)) {
+    tile = kernel_state()->xam_state()->user_tracker()->GetIcon(
+        user->xuid(), title_id, static_cast<XTileType>(tile_type.value()),
+        tile_id);
+  } else {
+    extended_error = user_index < XUserMaxUserCount
+                         ? X_E_NO_SUCH_USER
+                         : X_HRESULT_FROM_WIN32(X_ERROR_FILE_NOT_FOUND);
+  }
+  if (!extended_error) {
+    if (tile.empty()) {
+      extended_error = X_HRESULT_FROM_WIN32(X_ERROR_FILE_NOT_FOUND);
+    } else if (!buffer_ptr) {
+      extended_error = X_E_INVALIDARG;
+    }
   }
 
-  size_t buffer_size = size_t(stride) * size_t(tile_height);
-
-  auto user = kernel_state()->xam_state()->GetUserProfile(user_index);
-  if (!user) {
-    return X_ERROR_INVALID_PARAMETER;
-  }
-
-  std::span<const uint8_t> tile =
-      kernel_state()->xam_state()->user_tracker()->GetIcon(
-          user->xuid(), title_id, static_cast<XTileType>(tile_type.value()),
-          tile_id);
-
-  if (tile.empty()) {
-    return X_ERROR_SUCCESS;
-  }
-
-  int width, height, channels;
+  int width = 0, height = 0, channels = 0;
   unsigned char* imageData =
-      stbi_load_from_memory(tile.data(), static_cast<int>(tile.size()), &width,
-                            &height, &channels, STBI_rgb_alpha);
-
-  size_t icon_dimmension_size = width * height;
-  std::fill_n(reinterpret_cast<uint8_t*>(buffer_ptr.host_address()),
-              icon_dimmension_size * sizeof(uint32_t), 0);
-
-  for (int i = 0; i < icon_dimmension_size; i++) {
-    unsigned char* pixel = &imageData[i * sizeof(uint32_t)];
-
-    // RGBA to ARGB. TODO: Find faster method!
-    // RGBA->AGBR
-    std::swap(pixel[0], pixel[3]);
-    // AGBR->ARBG
-    std::swap(pixel[1], pixel[3]);
-    // ARBG->ARGB
-    std::swap(pixel[2], pixel[3]);
+      extended_error
+          ? nullptr
+          : stbi_load_from_memory(tile.data(), static_cast<int>(tile.size()),
+                                  &width, &height, &channels, STBI_rgb_alpha);
+  if (!extended_error && !imageData) {
+    extended_error = X_E_FAIL;
   }
 
-  memcpy(buffer_ptr, imageData,
-         std::min(buffer_size, static_cast<size_t>(icon_dimmension_size *
-                                                   sizeof(uint32_t))));
+  if (imageData) {
+    const size_t icon_dimmension_size = size_t(width) * size_t(height);
+    for (size_t i = 0; i < icon_dimmension_size; i++) {
+      unsigned char* pixel = &imageData[i * sizeof(uint32_t)];
 
-  stbi_image_free(imageData);
+      // RGBA to ARGB. TODO: Find faster method!
+      // RGBA->AGBR
+      std::swap(pixel[0], pixel[3]);
+      // AGBR->ARBG
+      std::swap(pixel[1], pixel[3]);
+      // ARBG->ARGB
+      std::swap(pixel[2], pixel[3]);
+    }
 
+    const uint32_t row_size = std::min<uint32_t>(
+        stride, uint32_t(width) * uint32_t(sizeof(uint32_t)));
+    const uint32_t rows = std::min<uint32_t>(tile_height, uint32_t(height));
+    auto dest = reinterpret_cast<uint8_t*>(buffer_ptr.host_address());
+    for (uint32_t y = 0; y < rows; y++) {
+      std::memcpy(dest + size_t(y) * stride,
+                  imageData + size_t(y) * width * sizeof(uint32_t), row_size);
+    }
+
+    stbi_image_free(imageData);
+  }
+
+  const X_RESULT result =
+      extended_error ? X_ERROR_FUNCTION_FAILED : X_ERROR_SUCCESS;
   if (overlapped_ptr) {
-    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr,
-                                                X_ERROR_SUCCESS);
+    kernel_state()->CompleteOverlappedImmediateEx(overlapped_ptr, result,
+                                                  extended_error, 0);
     return X_ERROR_IO_PENDING;
   }
-  return X_ERROR_SUCCESS;
+  return result;
 }
 DECLARE_XAM_EXPORT1(XamReadTileToTexture, kUserProfiles, kStub);
 
@@ -929,7 +1200,7 @@ dword_result_t XamWriteGamerTile_entry(
     dword_t small_tile_id, dword_t for_enumerate,
     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
   if (user_index >= XUserMaxUserCount) {
-    return X_E_INVALIDARG;
+    return X_ERROR_FUNCTION_FAILED;
   }
 
   // What is 0x10 flag?
@@ -1072,18 +1343,18 @@ dword_result_t XamUserGetSubscriptionType_entry(
     dword_t user_index, lpdword_t subscription_length_ptr,
     lpdword_t subscription_payment_ptr) {
   if (user_index >= XUserMaxUserCount) {
-    return X_ERROR_INVALID_PARAMETER;
+    return X_E_INVALIDARG;
   }
 
   if (!subscription_length_ptr || !subscription_payment_ptr) {
-    return X_ERROR_INVALID_PARAMETER;
+    return X_E_INVALIDARG;
   }
 
   const auto user_profile =
       kernel_state()->xam_state()->GetUserProfile(user_index);
 
   if (!user_profile) {
-    return X_ERROR_FUNCTION_FAILED;
+    return X_E_NO_SUCH_USER;
   }
 
   const auto [subscription_period, subscription_payment] =
@@ -1131,9 +1402,11 @@ dword_result_t XamUserGetUserFlagsFromXUID_entry(qword_t xuid) {
 }
 DECLARE_XAM_EXPORT1(XamUserGetUserFlagsFromXUID, kUserProfiles, kImplemented);
 
+// A profile without a language or country, like an offline one, gets the
+// console's setting.
 dword_result_t XamUserGetOnlineLanguageFromXUID_entry(qword_t xuid) {
   const auto& user = kernel_state()->xam_state()->GetUserProfile(xuid);
-  if (!user) {
+  if (!user || !user->GetLanguage()) {
     return kernel_state()->xconfig()->ReadSetting<uint32_t>(
         XCONFIG_USER_CATEGORY, XCONFIG_USER_LANGUAGE);
   }
@@ -1144,7 +1417,7 @@ DECLARE_XAM_EXPORT1(XamUserGetOnlineLanguageFromXUID, kUserProfiles,
 
 dword_result_t XamUserGetOnlineCountryFromXUID_entry(qword_t xuid) {
   const auto& user = kernel_state()->xam_state()->GetUserProfile(xuid);
-  if (!user) {
+  if (!user || !user->GetCountry()) {
     return kernel_state()->xconfig()->ReadSetting<uint8_t>(
         XCONFIG_USER_CATEGORY, XCONFIG_USER_COUNTRY);
   }
@@ -1166,6 +1439,15 @@ dword_result_t XamUserIsParentalControlled_entry(dword_t user_index) {
   return true;
 }
 DECLARE_XAM_EXPORT1(XamUserIsParentalControlled, kUserProfiles, kImplemented);
+
+dword_result_t XamUserIsGuest_entry(dword_t user_index) {
+  if (user_index >= XUserMaxUserCount) {
+    return false;
+  }
+
+  return false;
+}
+DECLARE_XAM_EXPORT1(XamUserIsGuest, kUserProfiles, kStub);
 
 dword_result_t XamUserCreateStatsEnumerator_entry(
     dword_t title_id, dword_t type, qword_t pivot, dword_t num_rows,
@@ -1205,8 +1487,12 @@ DECLARE_XAM_EXPORT1(XamUserCreateStatsEnumerator, kUserProfiles, kSketchy);
 dword_result_t XamUserGetUserTenure_entry(
     dword_t user_index, lpdword_t tenure_level_ptr, lpdword_t milestone_ptr,
     lpqword_t milestone_date_ptr, pointer_t<XAM_OVERLAPPED> overlap_ptr) {
-  if (!kernel_state()->xam_state()->IsUserSignedIn(user_index)) {
+  if (user_index >= XUserMaxUserCount) {
     return X_E_INVALIDARG;
+  }
+
+  if (!kernel_state()->xam_state()->IsUserSignedIn(user_index)) {
+    return X_E_NO_SUCH_USER;
   }
 
   const auto& user_profile =
@@ -1239,29 +1525,21 @@ dword_result_t XamUserGetUserTenure_entry(
 }
 DECLARE_XAM_EXPORT1(XamUserGetUserTenure, kUserProfiles, kImplemented);
 
-// https://github.com/TeaModz/XeLiveStealth-Full-Source/blob/d4a7439ac6241c4a13e883a6f156623d1c08f6eb/XeLive/Utils.cpp#L416
-dword_result_t XamUserLogon_entry(lpqword_t xuids_ptr, dword_t flags,
-                                  pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  if (!xuids_ptr) {
-    return X_ERROR_INVALID_PARAMETER;
-  }
-
-  const auto host_xuids_ptr =
-      kernel_memory()->TranslateVirtual<xe::be<uint64_t>*>(xuids_ptr);
-
-  const auto xuids = std::vector<xe::be<uint64_t>>(
-      host_xuids_ptr, host_xuids_ptr + XUserMaxUserCount);
-
+// Signs in or out the profile of each slot with a XUID, one XUID per slot.
+static X_RESULT UserLogon(const std::vector<uint64_t>& xuids, uint32_t flags,
+                          uint32_t overlapped_ptr) {
   auto run = [xuids, flags](uint32_t& extended_error,
                             uint32_t& length) -> X_RESULT {
     auto const profile_manager = kernel_state()->xam_state()->profile_manager();
 
     X_STATUS result = X_ERROR_SUCCESS;
 
+    // The console adds each profile to the slot its XUID is in.
     if (flags & static_cast<uint32_t>(UserLogonFlags::AddUser)) {
-      for (auto& xuid : xuids) {
-        if (xuid) {
-          profile_manager->Login(xuid, XUserIndexAny, true);
+      for (uint8_t user_index = 0; user_index < XUserMaxUserCount;
+           user_index++) {
+        if (xuids[user_index]) {
+          profile_manager->Login(xuids[user_index], user_index, true);
         }
       }
     }
@@ -1315,30 +1593,196 @@ dword_result_t XamUserLogon_entry(lpqword_t xuids_ptr, dword_t flags,
     return X_ERROR_IO_PENDING;
   }
 }
+
+// https://github.com/TeaModz/XeLiveStealth-Full-Source/blob/d4a7439ac6241c4a13e883a6f156623d1c08f6eb/XeLive/Utils.cpp#L416
+dword_result_t XamUserLogon_entry(lpqword_t xuids_ptr, dword_t flags,
+                                  pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  if (!xuids_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  const auto host_xuids_ptr =
+      kernel_memory()->TranslateVirtual<xe::be<uint64_t>*>(xuids_ptr);
+  return UserLogon(
+      std::vector<uint64_t>(host_xuids_ptr, host_xuids_ptr + XUserMaxUserCount),
+      flags, overlapped_ptr.guest_address());
+}
 DECLARE_XAM_EXPORT1(XamUserLogon, kUserProfiles, kImplemented);
 
-dword_result_t XamUserLogonEx_entry(pointer_t<X_PROFILEENUMRESULT> profile_ptr,
+// Completes after the sign-ins queued before it, as deferred requests run in
+// order. Without an overlapped it returns at once.
+dword_result_t XamUserFlushLogonQueue_entry(
+    pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  if (overlapped_ptr) {
+    kernel_state()->CompleteOverlappedDeferredEx(
+        [](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
+          extended_error = 0;
+          length = 0;
+          return X_ERROR_SUCCESS;
+        },
+        overlapped_ptr.guest_address());
+  }
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamUserFlushLogonQueue, kUserProfiles, kImplemented);
+
+// The console's XamUserLogon puts each XUID in an otherwise empty profile
+// record and logs on with those as this does, so this takes a record per slot
+// and logs on the profiles they name the same way. The dashboard signs in the
+// profile chosen on its sign-in screen with it.
+dword_result_t XamUserLogonEx_entry(pointer_t<X_PROFILEENUMRESULT> profiles_ptr,
                                     dword_t flags,
                                     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  auto run = [profile_ptr, flags](uint32_t& extended_error,
-                                  uint32_t& length) -> X_RESULT {
-    X_STATUS result = X_ERROR_SUCCESS;
+  if (!profiles_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  std::vector<uint64_t> xuids;
+  for (uint32_t i = 0; i < XUserMaxUserCount; i++) {
+    xuids.push_back(profiles_ptr[i].xuid_offline);
+  }
+  return UserLogon(xuids, flags, overlapped_ptr.guest_address());
+}
+DECLARE_XAM_EXPORT1(XamUserLogonEx, kUserProfiles, kImplemented);
 
-    extended_error = X_HRESULT_FROM_WIN32(result);
-    length = 0;
+// The last active user data is 8 bytes handed from one title to the next; a
+// get consumes it.
+static std::mutex last_active_user_data_mutex_;
+static bool last_active_user_data_valid_ = false;
+static uint64_t last_active_user_data_ = 0;
 
-    return result;
+dword_result_t XamSetLastActiveUserData_entry(lpqword_t data_ptr) {
+  std::lock_guard<std::mutex> lock(last_active_user_data_mutex_);
+  if (data_ptr) {
+    last_active_user_data_valid_ = true;
+    last_active_user_data_ = *data_ptr;
+  } else {
+    last_active_user_data_valid_ = false;
+  }
+  return 1;
+}
+DECLARE_XAM_EXPORT1(XamSetLastActiveUserData, kUserProfiles, kImplemented);
+
+dword_result_t XamGetLastActiveUserData_entry(lpqword_t data_ptr) {
+  std::lock_guard<std::mutex> lock(last_active_user_data_mutex_);
+  if (!data_ptr || !last_active_user_data_valid_) {
+    return 0;
+  }
+  *data_ptr = last_active_user_data_;
+  last_active_user_data_valid_ = false;
+  return 1;
+}
+DECLARE_XAM_EXPORT1(XamGetLastActiveUserData, kUserProfiles, kImplemented);
+
+constexpr uint32_t kXamTokenMaxAppliesToLength = 0x400;
+constexpr X_RESULT kErrorBufferOverflow = 0x6F;
+
+// A token and the data its pointer leads to share one allocation.
+struct X_XAM_TOKEN {
+  xe::be<uint32_t> type;
+  xe::be<uint32_t> data_length;
+  xe::be<uint32_t> data_ptr;
+};
+static_assert_size(X_XAM_TOKEN, 0xC);
+
+// No service issues tokens so every request gets this one.
+constexpr std::string_view kPlaceholderToken = "MOCK_XBOX_STS_TOKEN";
+
+static bool XAuthStarted() {
+  auto xam_state = kernel_state()->xam_state();
+  std::lock_guard<std::mutex> lock(xam_state->xauth_mutex_);
+  return xam_state->xauth_start_count_ > 0;
+}
+
+dword_result_t XamGetAppliesTo_entry(lpvoid_t url_ptr, dword_t url_length,
+                                     lpdword_t token_ptr) {
+  if (!url_ptr || !token_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  // The URL needs a scheme followed by "//" at its first slash.
+  const std::string_view url(url_ptr.as<const char*>(), url_length);
+  const size_t slash = url.find('/');
+  if (url_length < 4 || url_length > kXamTokenMaxAppliesToLength ||
+      slash == std::string_view::npos || !slash || url[slash - 1] != ':' ||
+      url.substr(slash, 2) != "//") {
+    return kErrorBufferOverflow;
+  }
+  if (!XAuthStarted()) {
+    return X_ERROR_NOT_READY;
+  }
+  // The title's relying parties aren't read so no URL maps to one.
+  *token_ptr = 0;
+  return X_ERROR_FUNCTION_FAILED;
+}
+DECLARE_XAM_EXPORT1(XamGetAppliesTo, kUserProfiles, kSketchy);
+
+dword_result_t XamGetToken_entry(dword_t user_index, lpvoid_t applies_to_ptr,
+                                 dword_t applies_to_length, lpdword_t token_ptr,
+                                 pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  // User index 4 gets past this and fails later, after XAuth's check.
+  if ((user_index > XUserMaxUserCount && user_index != XUserIndexAny) ||
+      !token_ptr || !applies_to_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  *token_ptr = 0;
+  if (applies_to_length > kXamTokenMaxAppliesToLength) {
+    return kErrorBufferOverflow;
+  }
+  // This fails before anything is queued and leaves the overlapped alone.
+  if (!XAuthStarted()) {
+    return X_ERROR_NOT_READY;
+  }
+  // A token goes to a user signed in to Live, or to no user at all.
+  if (user_index != XUserIndexAny) {
+    if (user_index >= XUserMaxUserCount) {
+      return X_ERROR_INVALID_PARAMETER;
+    }
+    auto profile = kernel_state()->xam_state()->GetUserProfile(user_index);
+    if (!profile || profile->signin_state() !=
+                        static_cast<uint32_t>(SignInState::SignedInToLive)) {
+      return X_ERROR_NO_SUCH_USER;
+    }
+  }
+
+  XELOGI("XamGetToken: user {:X} asks for a token for {}",
+         static_cast<uint32_t>(user_index),
+         std::string_view(applies_to_ptr.as<const char*>(), applies_to_length));
+
+  const uint32_t token_out = token_ptr.guest_address();
+  auto run = [token_out](uint32_t& extended_error, uint32_t& length) {
+    auto memory = kernel_state()->memory();
+    const uint32_t header_size = sizeof(X_XAM_TOKEN);
+    const uint32_t data_length =
+        static_cast<uint32_t>(kPlaceholderToken.size());
+    const uint32_t token_address =
+        memory->SystemHeapAlloc(header_size + data_length + 1);
+    auto token = memory->TranslateVirtual<X_XAM_TOKEN*>(token_address);
+    token->type = 0;
+    token->data_length = data_length;
+    token->data_ptr = token_address + header_size;
+    auto data = memory->TranslateVirtual<char*>(token->data_ptr);
+    std::memcpy(data, kPlaceholderToken.data(), data_length);
+    data[data_length] = 0;
+    *memory->TranslateVirtual<xe::be<uint32_t>*>(token_out) = token_address;
+
+    extended_error = 0;
+    length = data_length;
+    return X_ERROR_SUCCESS;
   };
 
   if (!overlapped_ptr) {
-    uint32_t extended_error, length = 0;
+    uint32_t extended_error, length;
     return run(extended_error, length);
-  } else {
-    kernel_state()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
-    return X_ERROR_IO_PENDING;
+  }
+  kernel_state()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
+  return X_ERROR_IO_PENDING;
+}
+DECLARE_XAM_EXPORT1(XamGetToken, kUserProfiles, kSketchy);
+
+void XamFreeToken_entry(dword_t token_ptr) {
+  if (token_ptr) {
+    kernel_state()->memory()->SystemHeapFree(token_ptr);
   }
 }
-DECLARE_XAM_EXPORT1(XamUserLogonEx, kUserProfiles, kSketchy);
+DECLARE_XAM_EXPORT1(XamFreeToken, kUserProfiles, kImplemented);
 
 }  // namespace xam
 }  // namespace kernel

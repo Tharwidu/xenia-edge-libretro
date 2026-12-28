@@ -13,6 +13,7 @@
 
 #include "xenia/hid/input.h"
 #include "xenia/hid/input_system.h"
+#include "xenia/kernel/xam/xam_state.h"
 
 namespace xe {
 namespace kernel {
@@ -141,7 +142,7 @@ void GameAchievementsUI::DrawTitleAchievementInfo(
   }
   ImGui::TableNextColumn();
 
-  ImGui::PushFont(imgui_drawer()->GetTitleFont());
+  ImGui::PushFont(nullptr, imgui_drawer()->GetTitleFontSize());
   const auto primary_line_height = ImGui::GetTextLineHeight();
   ImGui::Text("%s", GetAchievementTitle(achievement_entry).c_str());
   ImGui::PopFont();
@@ -169,7 +170,7 @@ void GameAchievementsUI::DrawTitleAchievementInfo(
 
   ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
                        achievement_row_middle_alignment);
-  ImGui::PushFont(imgui_drawer()->GetTitleFont());
+  ImGui::PushFont(nullptr, imgui_drawer()->GetTitleFontSize());
   ImGui::TextUnformatted(
       fmt::format("{} G", achievement_entry.gamerscore).c_str());
   ImGui::PopFont();
@@ -208,10 +209,10 @@ void GameAchievementsUI::OnDraw(ImGuiIO& io) {
 
   const auto xenia_window_size = ImGui::GetMainViewport()->Size;
 
-  // Center the window on screen
+  // Center every frame so the window follows resizes.
   ImVec2 center =
       ImVec2(xenia_window_size.x * 0.5f, xenia_window_size.y * 0.5f);
-  ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 
   // Fixed size: 600px wide, max 500px tall
   ImGui::SetNextWindowSizeConstraints(ImVec2(600, 200), ImVec2(600, 500));

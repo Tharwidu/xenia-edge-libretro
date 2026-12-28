@@ -41,20 +41,25 @@ namespace shaders {
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_blit_scratch_64bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_128bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_128bpb_scaled_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_128bpb_scaled_staging_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_16bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_16bpb_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_32bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_32bpb_scaled_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_32bpb_scaled_staging_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_64bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_64bpb_scaled_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_64bpb_scaled_staging_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_8bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_8bpb_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_bgrg8_rgb8_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_ctx1_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_depth_float_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_depth_float_scaled_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_depth_float_scaled_staging_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_depth_unorm_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_depth_unorm_scaled_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_depth_unorm_scaled_staging_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_dxn_rg8_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_dxt1_rgba8_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_dxt3_rgba8_cs.h"
@@ -120,13 +125,13 @@ constexpr VulkanTextureCache::HostFormatPair
         // Red and blue swapped in the load shader for simplicity.
         {{kLoadShaderIndexR5G6B5ToB5G6R5, VK_FORMAT_R5G6B5_UNORM_PACK16},
          {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
         // k_6_5_5
         // On the host, green bits in blue, blue bits in green.
         {{kLoadShaderIndexR5G5B6ToB5G6R5WithRBGASwizzle,
           VK_FORMAT_R5G6B5_UNORM_PACK16},
          {kLoadShaderIndexUnknown},
-         XE_GPU_MAKE_TEXTURE_SWIZZLE(R, B, G, G)},
+         XE_GPU_MAKE_TEXTURE_SWIZZLE(R, B, G, R)},
         // k_8_8_8_8
         {{kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_UNORM},
          {kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_SNORM},
@@ -144,13 +149,14 @@ constexpr VulkanTextureCache::HostFormatPair
          xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
          true},
         // k_8_B
-        {{kLoadShaderIndexUnknown},
-         {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
+        {{kLoadShaderIndex8bpb, VK_FORMAT_R8_UNORM},
+         {kLoadShaderIndex8bpb, VK_FORMAT_R8_SNORM},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR,
+         true},
         // k_8_8
         {{kLoadShaderIndex16bpb, VK_FORMAT_R8G8_UNORM},
          {kLoadShaderIndex16bpb, VK_FORMAT_R8G8_SNORM},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
          true},
         // k_Cr_Y1_Cb_Y0_REP
         // VK_FORMAT_G8B8G8R8_422_UNORM (added in
@@ -158,23 +164,24 @@ constexpr VulkanTextureCache::HostFormatPair
         // optional.
         {{kLoadShaderIndex32bpb, VK_FORMAT_G8B8G8R8_422_UNORM, true},
          {kLoadShaderIndexGBGR8ToRGB8, VK_FORMAT_R8G8B8A8_SNORM},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
         // k_Y1_Cr_Y0_Cb_REP
         // VK_FORMAT_B8G8R8G8_422_UNORM (added in
         // VK_KHR_sampler_ycbcr_conversion and promoted to Vulkan 1.1) is
         // optional.
         {{kLoadShaderIndex32bpb, VK_FORMAT_B8G8R8G8_422_UNORM, true},
          {kLoadShaderIndexBGRG8ToRGB8, VK_FORMAT_R8G8B8A8_SNORM},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
         // k_16_16_EDRAM
         // Not usable as a texture, also has -32...32 range.
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
          xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
         // k_8_8_8_8_A
-        {{kLoadShaderIndexUnknown},
-         {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
+        {{kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_UNORM},
+         {kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_SNORM},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
+         true},
         // k_4_4_4_4
         // Components swapped in the load shader for simplicity.
         {{kLoadShaderIndexRGBA4ToARGB4, VK_FORMAT_B4G4R4A4_UNORM_PACK16},
@@ -185,13 +192,13 @@ constexpr VulkanTextureCache::HostFormatPair
         // instead.
         {{kLoadShaderIndexR11G11B10ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
          {kLoadShaderIndexR11G11B10ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
         // k_11_11_10
         // TODO(Triang3l): 16_UNORM/SNORM are optional, convert to float16
         // instead.
         {{kLoadShaderIndexR10G11B11ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
          {kLoadShaderIndexR10G11B11ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
         // k_DXT1
         // VK_FORMAT_BC1_RGBA_UNORM_BLOCK is optional.
         {{kLoadShaderIndex64bpb, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, true},
@@ -230,7 +237,7 @@ constexpr VulkanTextureCache::HostFormatPair
         // VK_FORMAT_R16G16_UNORM and VK_FORMAT_R16G16_SNORM are optional.
         {{kLoadShaderIndex32bpb, VK_FORMAT_R16G16_UNORM},
          {kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SNORM},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
          true},
         // k_16_16_16_16
         // VK_FORMAT_R16G16B16A16_UNORM and VK_FORMAT_R16G16B16A16_SNORM are
@@ -247,7 +254,7 @@ constexpr VulkanTextureCache::HostFormatPair
         // k_16_16_EXPAND
         {{kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
          {kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
          true},
         // k_16_16_16_16_EXPAND
         {{kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
@@ -262,7 +269,7 @@ constexpr VulkanTextureCache::HostFormatPair
         // k_16_16_FLOAT
         {{kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
          {kLoadShaderIndex32bpb, VK_FORMAT_R16G16_SFLOAT},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
          true},
         // k_16_16_16_16_FLOAT
         {{kLoadShaderIndex64bpb, VK_FORMAT_R16G16B16A16_SFLOAT},
@@ -276,7 +283,7 @@ constexpr VulkanTextureCache::HostFormatPair
         // k_32_32
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
         // k_32_32_32_32
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
@@ -289,7 +296,7 @@ constexpr VulkanTextureCache::HostFormatPair
         // k_32_32_FLOAT
         {{kLoadShaderIndex64bpb, VK_FORMAT_R32G32_SFLOAT},
          {kLoadShaderIndex64bpb, VK_FORMAT_R32G32_SFLOAT},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG,
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG,
          true},
         // k_32_32_32_32_FLOAT
         {{kLoadShaderIndex128bpb, VK_FORMAT_R32G32B32A32_SFLOAT},
@@ -303,7 +310,7 @@ constexpr VulkanTextureCache::HostFormatPair
         // k_32_AS_8_8
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
         // k_16_MPEG
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
@@ -311,7 +318,7 @@ constexpr VulkanTextureCache::HostFormatPair
         // k_16_16_MPEG
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
         // k_8_INTERLACED
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
@@ -323,7 +330,7 @@ constexpr VulkanTextureCache::HostFormatPair
         // k_32_AS_8_8_INTERLACED
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
         // k_16_INTERLACED
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
@@ -335,12 +342,12 @@ constexpr VulkanTextureCache::HostFormatPair
         // k_16_16_MPEG_INTERLACED
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
         // k_DXN
         // VK_FORMAT_BC5_UNORM_BLOCK is optional.
         {{kLoadShaderIndex128bpb, VK_FORMAT_BC5_UNORM_BLOCK, true},
          {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
         // k_8_8_8_8_AS_16_16_16_16
         {{kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_UNORM},
          {kLoadShaderIndex32bpb, VK_FORMAT_R8G8B8A8_SNORM},
@@ -372,13 +379,13 @@ constexpr VulkanTextureCache::HostFormatPair
         // instead.
         {{kLoadShaderIndexR11G11B10ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
          {kLoadShaderIndexR11G11B10ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
         // k_11_11_10_AS_16_16_16_16
         // TODO(Triang3l): 16_UNORM/SNORM are optional, convert to float16
         // instead.
         {{kLoadShaderIndexR10G11B11ToRGBA16, VK_FORMAT_R16G16B16A16_UNORM},
          {kLoadShaderIndexR10G11B11ToRGBA16SNorm, VK_FORMAT_R16G16B16A16_SNORM},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR},
         // k_32_32_32_FLOAT
         {{kLoadShaderIndexUnknown},
          {kLoadShaderIndexUnknown},
@@ -395,7 +402,7 @@ constexpr VulkanTextureCache::HostFormatPair
         // k_CTX1
         {{kLoadShaderIndexCTX1, VK_FORMAT_R8G8_UNORM},
          {kLoadShaderIndexUnknown},
-         xenos::XE_GPU_TEXTURE_SWIZZLE_RGGG},
+         xenos::XE_GPU_TEXTURE_SWIZZLE_RGRG},
         // k_DXT3A_AS_1_1_1_1
         {{kLoadShaderIndexDXT3AAs1111ToARGB4, VK_FORMAT_B4G4R4A4_UNORM_PACK16},
          {kLoadShaderIndexUnknown},
@@ -420,14 +427,14 @@ constexpr VulkanTextureCache::HostFormatPair
     VulkanTextureCache::kHostFormatGBGRUnaligned = {
         {kLoadShaderIndexGBGR8ToRGB8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
         {kLoadShaderIndexGBGR8ToRGB8, VK_FORMAT_R8G8B8A8_SNORM, false, true},
-        xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB,
+        xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR,
         true};
 
 constexpr VulkanTextureCache::HostFormatPair
     VulkanTextureCache::kHostFormatBGRGUnaligned = {
         {kLoadShaderIndexBGRG8ToRGB8, VK_FORMAT_R8G8B8A8_UNORM, false, true},
         {kLoadShaderIndexBGRG8ToRGB8, VK_FORMAT_R8G8B8A8_SNORM, false, true},
-        xenos::XE_GPU_TEXTURE_SWIZZLE_RGBB,
+        xenos::XE_GPU_TEXTURE_SWIZZLE_RGBR,
         true};
 
 VulkanTextureCache::~VulkanTextureCache() {
@@ -464,6 +471,15 @@ VulkanTextureCache::~VulkanTextureCache() {
     if (null_images_memory != VK_NULL_HANDLE) {
       dfn.vkFreeMemory(device, null_images_memory, nullptr);
     }
+  }
+  for (VkPipeline load_pipeline : load_pipelines_scaled_staging_) {
+    if (load_pipeline != VK_NULL_HANDLE) {
+      dfn.vkDestroyPipeline(device, load_pipeline, nullptr);
+    }
+  }
+  if (load_scaled_staging_pipeline_layout_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyPipelineLayout(device, load_scaled_staging_pipeline_layout_,
+                                nullptr);
   }
   for (VkPipeline load_pipeline : load_pipelines_scaled_) {
     if (load_pipeline != VK_NULL_HANDLE) {
@@ -637,35 +653,10 @@ VkImageView VulkanTextureCache::GetActiveBindingOrNullImageView(
   VkImageView image_view = VK_NULL_HANDLE;
   const TextureBinding* binding = GetValidTextureBinding(fetch_constant_index);
   if (binding && AreDimensionsCompatible(dimension, binding->key.dimension)) {
-    // Check for 3D texture sampled as 2D.
-    bool force_special_view =
-        (dimension == xenos::FetchOpDimension::k2D &&
-         binding->key.dimension == xenos::DataDimension::k3D);
-    bool signed_view =
-        texture_util::IsSignedViewBound(binding->swizzled_signs, is_signed);
-
-    if (force_special_view) {
-      // Get the appropriate texture for signed/unsigned.
-      // Respect swizzled_signs from fetch constant, not just shader request.
-      Texture* texture = nullptr;
-      bool use_signed =
-          signed_view && texture_util::IsAnySignSigned(binding->swizzled_signs);
-      if (use_signed && IsSignedVersionSeparateForFormat(binding->key)) {
-        texture = binding->texture_signed;
-      } else {
-        texture = binding->texture;
-      }
-      if (texture) {
-        image_view =
-            static_cast<VulkanTexture*>(texture)->GetOrCreate3DAs2DImageView(
-                use_signed, binding->host_swizzle);
-      }
-    } else {
-      const VulkanTextureBinding& vulkan_binding =
-          vulkan_texture_bindings_[fetch_constant_index];
-      image_view = signed_view ? vulkan_binding.image_view_signed
-                               : vulkan_binding.image_view_unsigned;
-    }
+    const VulkanTextureBinding& vulkan_binding =
+        vulkan_texture_bindings_[fetch_constant_index];
+    image_view = is_signed ? vulkan_binding.image_view_signed
+                           : vulkan_binding.image_view_unsigned;
   }
   if (image_view != VK_NULL_HANDLE) {
     return image_view;
@@ -698,12 +689,8 @@ VulkanTextureCache::SamplerParameters VulkanTextureCache::GetSamplerParameters(
   if (xenos::ClampModeUsesBorder(parameters.clamp_x) ||
       xenos::ClampModeUsesBorder(parameters.clamp_y) ||
       xenos::ClampModeUsesBorder(parameters.clamp_z)) {
-    if (binding.border_color_forced) {
-      parameters.border_color = binding.forced_border_color;
-    } else {
-      parameters.border_color = fetch.border_color;
-      parameters.force_bc_w_to_max = fetch.force_bc_w_to_max;
-    }
+    parameters.border_color = fetch.border_color;
+    parameters.force_bc_w_to_max = fetch.force_bc_w_to_max;
   } else {
     parameters.border_color = xenos::BorderColor::k_ABGR_Black;
   }
@@ -1060,6 +1047,13 @@ VkImageView VulkanTextureCache::RequestSwapTexture(
 
 bool VulkanTextureCache::IsScaledResolveSupportedForFormat(
     TextureKey key) const {
+  // Resolves can't write formats packing texels into blocks, so resolved data
+  // in them comes from a guest encoder, whose output rendered at a higher
+  // resolution doesn't form valid blocks. Such textures are loaded at 1x from
+  // samples of the scaled data instead.
+  if (FormatInfo::Get(key.format)->type == FormatType::kCompressed) {
+    return false;
+  }
   // Check if the format has a valid host format pair, meaning we can handle it
   const HostFormatPair& host_format_pair = GetHostFormatPair(key);
   return host_format_pair.format_unsigned.format != VK_FORMAT_UNDEFINED;
@@ -1278,7 +1272,6 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   bool is_3d = dimension == xenos::DataDimension::k3D;
   // Whether to use 3D tiling when reading from guest memory.
   // For 3D-as-2D wrappers, the host image is 2D but we need 3D tiling.
-  bool is_3d_tiling = is_3d || vulkan_texture.force_load_3d_tiling();
   uint32_t width = texture_key.GetWidth();
   uint32_t height = texture_key.GetHeight();
   uint32_t depth_or_array_size = texture_key.GetDepthOrArraySize();
@@ -1308,8 +1301,8 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
 
   // The loop counter can mean two things depending on whether the packed mip
   // tail is stored as mip 0, because in this case, it would be ambiguous since
-  // both the base and the mips would be on "level 0", but stored in separate
-  // places.
+  // both the base and the mips would be on "level 0", but loaded using separate
+  // layouts.
   uint32_t loop_level_first, loop_level_last;
   if (level_packed == 0) {
     // Packed mip tail is the level 0 - may need to load mip tails for the base,
@@ -1388,374 +1381,16 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
         level_guest_z_extent_texels;
     host_buffer_size += level_host_layout.slice_size_bytes * array_size;
   }
-  VulkanCommandProcessor::ScratchBufferAcquisition scratch_buffer_acquisition(
-      command_processor_.AcquireScratchGpuBuffer(
-          host_buffer_size, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-          VK_ACCESS_SHADER_WRITE_BIT));
-  VkBuffer scratch_buffer = scratch_buffer_acquisition.buffer();
-  if (scratch_buffer == VK_NULL_HANDLE) {
-    return false;
-  }
-
-  // Begin loading.
-  // TODO(Triang3l): Going from one descriptor to another on per-array-layer
-  // or even per-8-depth-slices level to stay within maxStorageBufferRange.
-  const ui::vulkan::VulkanDevice* const vulkan_device =
-      command_processor_.GetVulkanDevice();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  const VkDevice device = vulkan_device->device();
-  VulkanSharedMemory& vulkan_shared_memory =
-      static_cast<VulkanSharedMemory&>(shared_memory());
-  // Bind the whole shared memory buffer persistently when possible (passing the
-  // texture's byte offset via guest_offset) instead of allocating and writing
-  // per-load source descriptors. Scaled resolve textures read from separate
-  // scaled buffers, so they always use transient descriptors.
-  const bool use_persistent_source =
-      shared_memory_persistent_descriptor_set_ != VK_NULL_HANDLE &&
-      !texture_key.scaled_resolve;
-  std::array<VkWriteDescriptorSet, 3> write_descriptor_sets;
-  uint32_t write_descriptor_set_count = 0;
-  VkDescriptorSet descriptor_set_dest =
-      command_processor_.AllocateSingleTransientDescriptor(
-          VulkanCommandProcessor::SingleTransientDescriptorLayout ::
-              kStorageBuffer);
-  if (!descriptor_set_dest) {
-    return false;
-  }
-  VkDescriptorBufferInfo write_descriptor_set_dest_buffer_info;
-  {
-    write_descriptor_set_dest_buffer_info.buffer = scratch_buffer;
-    write_descriptor_set_dest_buffer_info.offset = 0;
-    write_descriptor_set_dest_buffer_info.range = host_buffer_size;
-    VkWriteDescriptorSet& write_descriptor_set_dest =
-        write_descriptor_sets[write_descriptor_set_count++];
-    write_descriptor_set_dest.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    write_descriptor_set_dest.pNext = nullptr;
-    write_descriptor_set_dest.dstSet = descriptor_set_dest;
-    write_descriptor_set_dest.dstBinding = 0;
-    write_descriptor_set_dest.dstArrayElement = 0;
-    write_descriptor_set_dest.descriptorCount = 1;
-    write_descriptor_set_dest.descriptorType =
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    write_descriptor_set_dest.pImageInfo = nullptr;
-    write_descriptor_set_dest.pBufferInfo =
-        &write_descriptor_set_dest_buffer_info;
-    write_descriptor_set_dest.pTexelBufferView = nullptr;
-  }
-  // TODO(Triang3l): Use a single 512 MB shared memory binding if possible.
-  VkDescriptorSet descriptor_set_source_base = VK_NULL_HANDLE;
-  VkDescriptorSet descriptor_set_source_mips = VK_NULL_HANDLE;
-  VkDescriptorBufferInfo write_descriptor_set_source_base_buffer_info;
-  VkDescriptorBufferInfo write_descriptor_set_source_mips_buffer_info;
-  if (level_first == 0) {
-    if (use_persistent_source) {
-      descriptor_set_source_base = shared_memory_persistent_descriptor_set_;
-    } else {
-      descriptor_set_source_base =
-          command_processor_.AllocateSingleTransientDescriptor(
-              VulkanCommandProcessor::SingleTransientDescriptorLayout ::
-                  kStorageBuffer);
-      if (!descriptor_set_source_base) {
-        return false;
-      }
-    }
-    if (texture_key.scaled_resolve) {
-      // For scaled textures, read from scaled resolve buffers
-      uint32_t guest_address = texture_key.base_page << 12;
-      uint32_t guest_size = vulkan_texture.GetGuestBaseSize();
-
-      // Ensure the scaled buffer exists
-      if (EnsureScaledResolveMemoryCommitted(guest_address, guest_size)) {
-        // Make the range current
-        if (MakeScaledResolveRangeCurrent(guest_address, guest_size)) {
-          VkBuffer scaled_buffer = GetCurrentScaledResolveBuffer();
-          if (scaled_buffer != VK_NULL_HANDLE) {
-            // Calculate offset within the scaled buffer
-            uint32_t draw_resolution_scale_area =
-                draw_resolution_scale_x() * draw_resolution_scale_y();
-            uint64_t scaled_offset =
-                uint64_t(guest_address) * draw_resolution_scale_area;
-            uint64_t buffer_relative_offset =
-                scaled_offset - GetCurrentScaledResolveBufferBaseOffset();
-
-            write_descriptor_set_source_base_buffer_info.buffer = scaled_buffer;
-            write_descriptor_set_source_base_buffer_info.offset =
-                buffer_relative_offset;
-            // Align because shaders use up to 16-byte loads for multiple
-            // blocks at once.
-            write_descriptor_set_source_base_buffer_info.range = xe::align(
-                guest_size * draw_resolution_scale_area, uint32_t(16));
-          } else {
-            XELOGE(
-                "Scaled resolve texture load: Failed to get current scaled "
-                "buffer for texture at 0x{:08X}",
-                guest_address);
-            return false;
-          }
-        } else {
-          XELOGE(
-              "Scaled resolve texture load: Failed to make range current for "
-              "texture at 0x{:08X}",
-              guest_address);
-          return false;
-        }
-      } else {
-        XELOGE(
-            "Scaled resolve texture load: Failed to ensure scaled memory for "
-            "texture at 0x{:08X}",
-            guest_address);
-        return false;
-      }
-    } else if (!use_persistent_source) {
-      // Regular unscaled texture - use shared memory
-      write_descriptor_set_source_base_buffer_info.buffer =
-          vulkan_shared_memory.buffer();
-      write_descriptor_set_source_base_buffer_info.offset =
-          texture_key.base_page << 12;
-      // Align (primarily the last row of linear textures) because shaders use
-      // up to 16-byte loads for multiple blocks at once.
-      write_descriptor_set_source_base_buffer_info.range =
-          xe::align(vulkan_texture.GetGuestBaseSize(), uint32_t(16));
-    }
-    if (!use_persistent_source) {
-      VkWriteDescriptorSet& write_descriptor_set_source_base =
-          write_descriptor_sets[write_descriptor_set_count++];
-      write_descriptor_set_source_base.sType =
-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-      write_descriptor_set_source_base.pNext = nullptr;
-      write_descriptor_set_source_base.dstSet = descriptor_set_source_base;
-      write_descriptor_set_source_base.dstBinding = 0;
-      write_descriptor_set_source_base.dstArrayElement = 0;
-      write_descriptor_set_source_base.descriptorCount = 1;
-      write_descriptor_set_source_base.descriptorType =
-          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      write_descriptor_set_source_base.pImageInfo = nullptr;
-      write_descriptor_set_source_base.pBufferInfo =
-          &write_descriptor_set_source_base_buffer_info;
-      write_descriptor_set_source_base.pTexelBufferView = nullptr;
-    }
-  }
-  // Set up the mips source: scaled resolve buffer or shared memory.
-  if (level_last != 0) {
-    if (use_persistent_source) {
-      descriptor_set_source_mips = shared_memory_persistent_descriptor_set_;
-    } else {
-      descriptor_set_source_mips =
-          command_processor_.AllocateSingleTransientDescriptor(
-              VulkanCommandProcessor::SingleTransientDescriptorLayout ::
-                  kStorageBuffer);
-      if (!descriptor_set_source_mips) {
-        return false;
-      }
-      if (texture_key.scaled_resolve) {
-        // Scaled resolved mips live in the scaled buffer, like the base.
-        uint32_t guest_address = texture_key.mip_page << 12;
-        uint32_t guest_size = vulkan_texture.GetGuestMipsSize();
-        if (EnsureScaledResolveMemoryCommitted(guest_address, guest_size) &&
-            MakeScaledResolveRangeCurrent(guest_address, guest_size)) {
-          VkBuffer scaled_buffer = GetCurrentScaledResolveBuffer();
-          if (scaled_buffer != VK_NULL_HANDLE) {
-            uint32_t draw_resolution_scale_area =
-                draw_resolution_scale_x() * draw_resolution_scale_y();
-            uint64_t scaled_offset =
-                uint64_t(guest_address) * draw_resolution_scale_area;
-            uint64_t buffer_relative_offset =
-                scaled_offset - GetCurrentScaledResolveBufferBaseOffset();
-            write_descriptor_set_source_mips_buffer_info.buffer = scaled_buffer;
-            write_descriptor_set_source_mips_buffer_info.offset =
-                buffer_relative_offset;
-            write_descriptor_set_source_mips_buffer_info.range = xe::align(
-                guest_size * draw_resolution_scale_area, uint32_t(16));
-          } else {
-            XELOGE(
-                "Scaled resolve texture load: Failed to get current scaled "
-                "buffer for mips at 0x{:08X}",
-                guest_address);
-            return false;
-          }
-        } else {
-          XELOGE(
-              "Scaled resolve texture load: Failed to make range current for "
-              "mips at 0x{:08X}",
-              guest_address);
-          return false;
-        }
-      } else {
-        // Regular unscaled texture - use shared memory
-        write_descriptor_set_source_mips_buffer_info.buffer =
-            vulkan_shared_memory.buffer();
-        write_descriptor_set_source_mips_buffer_info.offset =
-            texture_key.mip_page << 12;
-        // Align (primarily the last row of a linear packed mip tail) because
-        // shaders use up to 16-byte loads for multiple blocks at once.
-        write_descriptor_set_source_mips_buffer_info.range =
-            xe::align(vulkan_texture.GetGuestMipsSize(), uint32_t(16));
-      }
-      VkWriteDescriptorSet& write_descriptor_set_source_mips =
-          write_descriptor_sets[write_descriptor_set_count++];
-      write_descriptor_set_source_mips.sType =
-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-      write_descriptor_set_source_mips.pNext = nullptr;
-      write_descriptor_set_source_mips.dstSet = descriptor_set_source_mips;
-      write_descriptor_set_source_mips.dstBinding = 0;
-      write_descriptor_set_source_mips.dstArrayElement = 0;
-      write_descriptor_set_source_mips.descriptorCount = 1;
-      write_descriptor_set_source_mips.descriptorType =
-          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      write_descriptor_set_source_mips.pImageInfo = nullptr;
-      write_descriptor_set_source_mips.pBufferInfo =
-          &write_descriptor_set_source_mips_buffer_info;
-      write_descriptor_set_source_mips.pTexelBufferView = nullptr;
-    }
-  }
-  if (write_descriptor_set_count) {
-    dfn.vkUpdateDescriptorSets(device, write_descriptor_set_count,
-                               write_descriptor_sets.data(), 0, nullptr);
-  }
-  vulkan_shared_memory.Use(VulkanSharedMemory::Usage::kRead);
-
-  // Submit the copy buffer population commands.
-
-  DeferredCommandBuffer& command_buffer =
-      command_processor_.deferred_command_buffer();
-
-  // Debug annotation for texture load operation
-  command_processor_.PushDebugMarker(
-      "Texture Load: %ux%ux%u fmt:%s signed:%d scaled:%d", width, height,
-      depth_or_array_size, FormatInfo::GetName(guest_format),
-      host_format_is_signed ? 1 : 0, texture_key.scaled_resolve ? 1 : 0);
-
-  command_processor_.BindExternalComputePipeline(pipeline);
-
-  command_buffer.CmdVkBindDescriptorSets(
-      VK_PIPELINE_BIND_POINT_COMPUTE, load_pipeline_layout_,
-      kLoadDescriptorSetIndexDestination, 1, &descriptor_set_dest, 0, nullptr);
-
-  VkDescriptorSet descriptor_set_source_current = VK_NULL_HANDLE;
-
-  LoadConstants load_constants;
-  // 3 bits for each.
-  assert_true(texture_resolution_scale_x <= 7);
-  assert_true(texture_resolution_scale_y <= 7);
-  load_constants.is_tiled_3d_endian_scale =
-      uint32_t(texture_key.tiled) | (uint32_t(is_3d_tiling) << 1) |
-      (uint32_t(texture_key.endianness) << 2) |
-      (texture_resolution_scale_x << 4) | (texture_resolution_scale_y << 7);
-
-  uint32_t guest_x_blocks_per_group_log2 =
-      load_shader_info.GetGuestXBlocksPerGroupLog2();
-  for (uint32_t loop_level = loop_level_first; loop_level <= loop_level_last;
-       ++loop_level) {
-    bool is_base = loop_level == 0;
-    uint32_t level = (level_packed == 0) ? 0 : loop_level;
-
-    VkDescriptorSet descriptor_set_source =
-        is_base ? descriptor_set_source_base : descriptor_set_source_mips;
-    if (descriptor_set_source_current != descriptor_set_source) {
-      descriptor_set_source_current = descriptor_set_source;
-      command_buffer.CmdVkBindDescriptorSets(
-          VK_PIPELINE_BIND_POINT_COMPUTE, load_pipeline_layout_,
-          kLoadDescriptorSetIndexSource, 1, &descriptor_set_source, 0, nullptr);
-    }
-
-    // With the whole buffer bound persistently, guest_offset is relative to the
-    // buffer origin; with a per-load source descriptor, it's already offset to
-    // the texture's base or mip page, so it stays relative to that.
-    load_constants.guest_offset =
-        use_persistent_source
-            ? ((is_base ? texture_key.base_page : texture_key.mip_page) << 12)
-            : 0;
-    if (!is_base) {
-      load_constants.guest_offset +=
-          guest_layout.mip_offsets_bytes[level] *
-          (texture_resolution_scale_x * texture_resolution_scale_y);
-    }
-    const texture_util::TextureGuestLayout::Level& level_guest_layout =
-        is_base ? guest_layout.base : guest_layout.mips[level];
-    load_constants.guest_pitch_aligned =
-        level_guest_layout.row_pitch_bytes / bytes_per_block;
-    load_constants.guest_z_stride_block_rows_aligned =
-        level_guest_layout.z_slice_stride_block_rows;
-    assert_true(dimension != xenos::DataDimension::k3D ||
-                !(load_constants.guest_z_stride_block_rows_aligned &
-                  (xenos::kTextureTileWidthHeight - 1)));
-
-    uint32_t level_width, level_height, level_depth;
-    if (level == level_packed) {
-      // This is the packed mip tail, containing not only the specified level,
-      // but also other levels at different offsets - load the entire needed
-      // extents.
-      level_width = level_guest_layout.x_extent_blocks * block_width;
-      level_height = level_guest_layout.y_extent_blocks * block_height;
-      level_depth = level_guest_layout.z_extent;
-    } else {
-      level_width = std::max(width >> level, UINT32_C(1));
-      level_height = std::max(height >> level, UINT32_C(1));
-      level_depth = std::max(depth >> level, UINT32_C(1));
-    }
-    load_constants.size_blocks[0] = (level_width + (block_width - 1)) /
-                                    block_width * texture_resolution_scale_x;
-    load_constants.size_blocks[1] = (level_height + (block_height - 1)) /
-                                    block_height * texture_resolution_scale_y;
-    load_constants.size_blocks[2] = level_depth;
-    load_constants.height_texels = level_height;
-
-    uint32_t group_count_x =
-        (load_constants.size_blocks[0] +
-         ((UINT32_C(1) << guest_x_blocks_per_group_log2) - 1)) >>
-        guest_x_blocks_per_group_log2;
-    uint32_t group_count_y =
-        (load_constants.size_blocks[1] +
-         ((UINT32_C(1) << kLoadGuestYBlocksPerGroupLog2) - 1)) >>
-        kLoadGuestYBlocksPerGroupLog2;
-
-    // TODO(Triang3l): host_offset relative to the storage buffer origin.
-    const HostLayout& level_host_layout =
-        is_base ? host_layout_base : host_layout_mips[level];
-    load_constants.host_offset = uint32_t(level_host_layout.offset_bytes);
-    load_constants.host_pitch = load_shader_info.bytes_per_host_block *
-                                level_host_layout.x_pitch_blocks;
-
-    command_buffer.CmdVkPushConstants(load_pipeline_layout_,
-                                      VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                      sizeof(load_constants), &load_constants);
-
-    uint32_t level_array_slice_stride_bytes_scaled =
-        level_guest_layout.array_slice_stride_bytes *
-        (texture_resolution_scale_x * texture_resolution_scale_y);
-    for (uint32_t slice = 0; slice < array_size; ++slice) {
-      if (slice != 0) {
-        command_buffer.CmdVkPushConstants(
-            load_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
-            offsetof(LoadConstants, guest_offset),
-            sizeof(load_constants.guest_offset), &load_constants.guest_offset);
-        command_buffer.CmdVkPushConstants(
-            load_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
-            offsetof(LoadConstants, host_offset),
-            sizeof(load_constants.host_offset), &load_constants.host_offset);
-      }
-      command_processor_.SubmitBarriers(true);
-      // Debug: show dispatch info with source offset
-      command_processor_.InsertDebugMarker(
-          "Dispatch: guest_off=0x%X host_off=0x%X groups=%ux%ux%u",
-          load_constants.guest_offset, load_constants.host_offset,
-          group_count_x, group_count_y, load_constants.size_blocks[2]);
-      command_buffer.CmdVkDispatch(group_count_x, group_count_y,
-                                   load_constants.size_blocks[2]);
-      load_constants.guest_offset += level_array_slice_stride_bytes_scaled;
-      load_constants.host_offset +=
-          uint32_t(level_host_layout.slice_size_bytes);
-    }
-  }
-
-  // Move the loaded blocks into the texture. The shader fills an integer
-  // staging image an order of magnitude faster than vkCmdCopyBufferToImage
-  // fills the destination on NVIDIA, and the image-to-image copy that follows
-  // leaves the destination a plain sampled image that keeps its compression.
+  // The loaded blocks go into the texture through an integer staging image,
+  // which a shader fills an order of magnitude faster than
+  // vkCmdCopyBufferToImage fills the destination on NVIDIA. The image-to-image
+  // copy that follows leaves the destination a plain sampled image that keeps
+  // its compression.
   //
   // Plan the levels first. Each level's scratch layout is worked out once here
   // and reused by the copy below, and levels are stacked down the staging image
-  // so the whole chain dispatches without barriers between them. A level whose
+  // so the whole chain dispatches without barriers between them, with array
+  // layers following each other down it every blit_staging_rows. A level whose
   // extent is not a whole number of blocks cannot be expressed as a copy out of
   // the staging image (the destination always receives a multiple of the block
   // size), so a compressed texture's smallest levels - and everything under
@@ -1831,12 +1466,608 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     }
   }
   VkImage blit_staging_image = VK_NULL_HANDLE;
+  // Resolution-scaled loads of whole levels can write the staging image
+  // themselves, without the scratch buffer and the blit.
+  VkPipeline staging_load_pipeline =
+      texture_key.scaled_resolve ? load_pipelines_scaled_staging_[load_shader]
+                                 : VK_NULL_HANDLE;
+  bool load_to_staging = staging_load_pipeline != VK_NULL_HANDLE &&
+                         blit_staging_format != VK_FORMAT_UNDEFINED &&
+                         level_first + blit_level_count == level_last + 1 &&
+                         level_last < level_packed && array_size == 1;
+  uint32_t staging_load_columns = 0;
+  if (load_to_staging) {
+    for (uint32_t i = 0; i < blit_level_count; ++i) {
+      const BlitLevel& blit_level = blit_levels[i];
+      const HostLayout& level_host_layout =
+          blit_level.level ? host_layout_mips[blit_level.level]
+                           : host_layout_base;
+      // The load writes every row and column of the level in the host layout,
+      // at byte offsets that have to fit in 32 bits.
+      uint64_t level_pitch_bytes =
+          uint64_t(load_shader_info.bytes_per_host_block *
+                   level_host_layout.x_pitch_blocks);
+      if (level_host_layout.y_pitch_blocks != blit_level.size_blocks_y ||
+          (uint64_t(blit_level.dest_offset_y) + blit_level.size_blocks_y) *
+                  level_pitch_bytes >
+              UINT32_MAX) {
+        load_to_staging = false;
+        break;
+      }
+      staging_load_columns =
+          std::max(staging_load_columns, level_host_layout.x_pitch_blocks);
+    }
+  }
+  uint32_t blit_shader_index =
+      GetScratchBlitShaderIndex(load_shader_info.bytes_per_host_block);
+  VkImageView staging_load_view = VK_NULL_HANDLE;
+  if (load_to_staging) {
+    VkImage staging_load_image;
+    if (AcquireScratchBlitStagingImage(blit_shader_index, blit_staging_format,
+                                       staging_load_columns, blit_staging_rows,
+                                       staging_load_image, staging_load_view)) {
+      blit_staging_image = staging_load_image;
+    } else {
+      load_to_staging = false;
+    }
+  }
 
-  if (blit_staging_format != VK_FORMAT_UNDEFINED) {
-    uint32_t blit_shader_index =
-        GetScratchBlitShaderIndex(load_shader_info.bytes_per_host_block);
+  // Textures over scaled resolve data not loaded scaled, such as packed-block,
+  // 3D, stacked tables and ones with another element size than the resolved
+  // pixels, are loaded at 1x from a copy of their memory placed after the host
+  // data in the scratch buffer, with one sample of each resolved pixel written
+  // over the scaled pages.
+  struct NativeSource {
+    uint32_t guest_address = 0;
+    uint32_t guest_size = 0;
+    VkDeviceSize offset = 0;
+    std::vector<ScaledResolveRun> runs;
+  };
+  // Base and mips.
+  NativeSource native_sources[2];
+  bool native_from_scaled = false;
+  VkDeviceSize scratch_buffer_size = host_buffer_size;
+  if (IsDrawResolutionScaled() && !texture_key.scaled_resolve) {
+    for (uint32_t i = 0; i < 2; ++i) {
+      bool is_base = !i;
+      if (is_base ? level_first != 0 : level_last == 0) {
+        continue;
+      }
+      NativeSource& native_source = native_sources[i];
+      native_source.guest_address =
+          (is_base ? texture_key.base_page : texture_key.mip_page) << 12;
+      native_source.guest_size = is_base ? vulkan_texture.GetGuestBaseSize()
+                                         : vulkan_texture.GetGuestMipsSize();
+      GetScaledResolveRuns(native_source.guest_address,
+                           native_source.guest_size, native_source.runs);
+      native_from_scaled |= !native_source.runs.empty();
+    }
+    if (native_from_scaled) {
+      // Whole pages, as the downscaling writes them.
+      for (NativeSource& native_source : native_sources) {
+        if (native_source.guest_size) {
+          native_source.offset =
+              xe::align(scratch_buffer_size, VkDeviceSize(4096));
+          scratch_buffer_size =
+              native_source.offset +
+              xe::align(native_source.guest_size, UINT32_C(4096));
+        }
+      }
+    }
+  }
+  VulkanCommandProcessor::ScratchBufferAcquisition scratch_buffer_acquisition;
+  VkBuffer scratch_buffer = VK_NULL_HANDLE;
+  if (!load_to_staging) {
+    scratch_buffer_acquisition = command_processor_.AcquireScratchGpuBuffer(
+        scratch_buffer_size,
+        native_from_scaled ? VK_PIPELINE_STAGE_TRANSFER_BIT
+                           : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        native_from_scaled ? VK_ACCESS_TRANSFER_WRITE_BIT
+                           : VK_ACCESS_SHADER_WRITE_BIT);
+    scratch_buffer = scratch_buffer_acquisition.buffer();
+    if (scratch_buffer == VK_NULL_HANDLE) {
+      return false;
+    }
+  }
+
+  // Begin loading.
+  // TODO(Triang3l): Going from one descriptor to another on per-array-layer
+  // or even per-8-depth-slices level to stay within maxStorageBufferRange.
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  VulkanSharedMemory& vulkan_shared_memory =
+      static_cast<VulkanSharedMemory&>(shared_memory());
+  // Bind the whole shared memory buffer persistently when possible (passing the
+  // texture's byte offset via guest_offset) instead of allocating and writing
+  // per-load source descriptors. Scaled resolve textures read from separate
+  // scaled buffers, so they always use transient descriptors.
+  const bool use_persistent_source =
+      shared_memory_persistent_descriptor_set_ != VK_NULL_HANDLE &&
+      !texture_key.scaled_resolve && !native_from_scaled;
+  std::array<VkWriteDescriptorSet, 4> write_descriptor_sets;
+  uint32_t write_descriptor_set_count = 0;
+  // Loads writing the staging image take it in the source's set.
+  VulkanCommandProcessor::SingleTransientDescriptorLayout
+      descriptor_set_source_layout =
+          load_to_staging
+              ? VulkanCommandProcessor::SingleTransientDescriptorLayout::
+                    kStorageBufferAndStorageImage
+              : VulkanCommandProcessor::SingleTransientDescriptorLayout::
+                    kStorageBuffer;
+  VkDescriptorImageInfo write_descriptor_set_staging_image_info;
+  write_descriptor_set_staging_image_info.sampler = VK_NULL_HANDLE;
+  write_descriptor_set_staging_image_info.imageView = staging_load_view;
+  write_descriptor_set_staging_image_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+  auto write_staging_image_descriptor = [&](VkDescriptorSet descriptor_set) {
+    VkWriteDescriptorSet& write_descriptor_set =
+        write_descriptor_sets[write_descriptor_set_count++];
+    write_descriptor_set.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_descriptor_set.pNext = nullptr;
+    write_descriptor_set.dstSet = descriptor_set;
+    write_descriptor_set.dstBinding = 1;
+    write_descriptor_set.dstArrayElement = 0;
+    write_descriptor_set.descriptorCount = 1;
+    write_descriptor_set.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    write_descriptor_set.pImageInfo = &write_descriptor_set_staging_image_info;
+    write_descriptor_set.pBufferInfo = nullptr;
+    write_descriptor_set.pTexelBufferView = nullptr;
+  };
+  VkDescriptorSet descriptor_set_dest = VK_NULL_HANDLE;
+  VkDescriptorBufferInfo write_descriptor_set_dest_buffer_info;
+  if (!load_to_staging) {
+    descriptor_set_dest = command_processor_.AllocateSingleTransientDescriptor(
+        VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+            kStorageBuffer);
+    if (!descriptor_set_dest) {
+      return false;
+    }
+    write_descriptor_set_dest_buffer_info.buffer = scratch_buffer;
+    write_descriptor_set_dest_buffer_info.offset = 0;
+    write_descriptor_set_dest_buffer_info.range = host_buffer_size;
+    VkWriteDescriptorSet& write_descriptor_set_dest =
+        write_descriptor_sets[write_descriptor_set_count++];
+    write_descriptor_set_dest.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_descriptor_set_dest.pNext = nullptr;
+    write_descriptor_set_dest.dstSet = descriptor_set_dest;
+    write_descriptor_set_dest.dstBinding = 0;
+    write_descriptor_set_dest.dstArrayElement = 0;
+    write_descriptor_set_dest.descriptorCount = 1;
+    write_descriptor_set_dest.descriptorType =
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write_descriptor_set_dest.pImageInfo = nullptr;
+    write_descriptor_set_dest.pBufferInfo =
+        &write_descriptor_set_dest_buffer_info;
+    write_descriptor_set_dest.pTexelBufferView = nullptr;
+  }
+  // TODO(Triang3l): Use a single 512 MB shared memory binding if possible.
+  VkDescriptorSet descriptor_set_source_base = VK_NULL_HANDLE;
+  VkDescriptorSet descriptor_set_source_mips = VK_NULL_HANDLE;
+  VkDescriptorBufferInfo write_descriptor_set_source_base_buffer_info;
+  VkDescriptorBufferInfo write_descriptor_set_source_mips_buffer_info;
+  if (level_first == 0) {
+    if (use_persistent_source) {
+      descriptor_set_source_base = shared_memory_persistent_descriptor_set_;
+    } else {
+      descriptor_set_source_base =
+          command_processor_.AllocateSingleTransientDescriptor(
+              descriptor_set_source_layout);
+      if (!descriptor_set_source_base) {
+        return false;
+      }
+    }
+    if (native_from_scaled) {
+      write_descriptor_set_source_base_buffer_info.buffer = scratch_buffer;
+      write_descriptor_set_source_base_buffer_info.offset =
+          native_sources[0].offset;
+      write_descriptor_set_source_base_buffer_info.range =
+          xe::align(native_sources[0].guest_size, uint32_t(16));
+    } else if (texture_key.scaled_resolve) {
+      // For scaled textures, read from scaled resolve buffers
+      uint32_t guest_address = texture_key.base_page << 12;
+      uint32_t guest_size = vulkan_texture.GetGuestBaseSize();
+
+      // Ensure the scaled buffer exists
+      if (EnsureScaledResolveMemoryCommitted(guest_address, guest_size)) {
+        // Make the range current
+        if (MakeScaledResolveRangeCurrent(guest_address, guest_size)) {
+          VkBuffer scaled_buffer = GetCurrentScaledResolveBuffer();
+          if (scaled_buffer != VK_NULL_HANDLE) {
+            // Calculate offset within the scaled buffer
+            uint32_t draw_resolution_scale_area =
+                draw_resolution_scale_x() * draw_resolution_scale_y();
+            uint64_t scaled_offset =
+                uint64_t(guest_address) * draw_resolution_scale_area;
+            uint64_t buffer_relative_offset =
+                scaled_offset - GetCurrentScaledResolveBufferBaseOffset();
+
+            write_descriptor_set_source_base_buffer_info.buffer = scaled_buffer;
+            write_descriptor_set_source_base_buffer_info.offset =
+                buffer_relative_offset;
+            // Align because shaders use up to 16-byte loads for multiple
+            // blocks at once.
+            write_descriptor_set_source_base_buffer_info.range = xe::align(
+                guest_size * draw_resolution_scale_area, uint32_t(16));
+          } else {
+            XELOGE(
+                "Scaled resolve texture load: Failed to get current scaled "
+                "buffer for texture at 0x{:08X}",
+                guest_address);
+            return false;
+          }
+        } else {
+          XELOGE(
+              "Scaled resolve texture load: Failed to make range current for "
+              "texture at 0x{:08X}",
+              guest_address);
+          return false;
+        }
+      } else {
+        XELOGE(
+            "Scaled resolve texture load: Failed to ensure scaled memory for "
+            "texture at 0x{:08X}",
+            guest_address);
+        return false;
+      }
+    } else if (!use_persistent_source) {
+      // Regular unscaled texture - use shared memory
+      write_descriptor_set_source_base_buffer_info.buffer =
+          vulkan_shared_memory.buffer();
+      write_descriptor_set_source_base_buffer_info.offset =
+          texture_key.base_page << 12;
+      // Align (primarily the last row of linear textures) because shaders use
+      // up to 16-byte loads for multiple blocks at once.
+      write_descriptor_set_source_base_buffer_info.range =
+          xe::align(vulkan_texture.GetGuestBaseSize(), uint32_t(16));
+    }
+    if (!use_persistent_source) {
+      VkWriteDescriptorSet& write_descriptor_set_source_base =
+          write_descriptor_sets[write_descriptor_set_count++];
+      write_descriptor_set_source_base.sType =
+          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      write_descriptor_set_source_base.pNext = nullptr;
+      write_descriptor_set_source_base.dstSet = descriptor_set_source_base;
+      write_descriptor_set_source_base.dstBinding = 0;
+      write_descriptor_set_source_base.dstArrayElement = 0;
+      write_descriptor_set_source_base.descriptorCount = 1;
+      write_descriptor_set_source_base.descriptorType =
+          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      write_descriptor_set_source_base.pImageInfo = nullptr;
+      write_descriptor_set_source_base.pBufferInfo =
+          &write_descriptor_set_source_base_buffer_info;
+      write_descriptor_set_source_base.pTexelBufferView = nullptr;
+      if (load_to_staging) {
+        write_staging_image_descriptor(descriptor_set_source_base);
+      }
+    }
+  }
+  // Set up the mips source: scaled resolve buffer or shared memory.
+  if (level_last != 0) {
+    if (use_persistent_source) {
+      descriptor_set_source_mips = shared_memory_persistent_descriptor_set_;
+    } else {
+      descriptor_set_source_mips =
+          command_processor_.AllocateSingleTransientDescriptor(
+              descriptor_set_source_layout);
+      if (!descriptor_set_source_mips) {
+        return false;
+      }
+      if (native_from_scaled) {
+        write_descriptor_set_source_mips_buffer_info.buffer = scratch_buffer;
+        write_descriptor_set_source_mips_buffer_info.offset =
+            native_sources[1].offset;
+        write_descriptor_set_source_mips_buffer_info.range =
+            xe::align(native_sources[1].guest_size, uint32_t(16));
+      } else if (texture_key.scaled_resolve) {
+        // Scaled resolved mips live in the scaled buffer, like the base.
+        uint32_t guest_address = texture_key.mip_page << 12;
+        uint32_t guest_size = vulkan_texture.GetGuestMipsSize();
+        if (EnsureScaledResolveMemoryCommitted(guest_address, guest_size) &&
+            MakeScaledResolveRangeCurrent(guest_address, guest_size)) {
+          VkBuffer scaled_buffer = GetCurrentScaledResolveBuffer();
+          if (scaled_buffer != VK_NULL_HANDLE) {
+            uint32_t draw_resolution_scale_area =
+                draw_resolution_scale_x() * draw_resolution_scale_y();
+            uint64_t scaled_offset =
+                uint64_t(guest_address) * draw_resolution_scale_area;
+            uint64_t buffer_relative_offset =
+                scaled_offset - GetCurrentScaledResolveBufferBaseOffset();
+            write_descriptor_set_source_mips_buffer_info.buffer = scaled_buffer;
+            write_descriptor_set_source_mips_buffer_info.offset =
+                buffer_relative_offset;
+            write_descriptor_set_source_mips_buffer_info.range = xe::align(
+                guest_size * draw_resolution_scale_area, uint32_t(16));
+          } else {
+            XELOGE(
+                "Scaled resolve texture load: Failed to get current scaled "
+                "buffer for mips at 0x{:08X}",
+                guest_address);
+            return false;
+          }
+        } else {
+          XELOGE(
+              "Scaled resolve texture load: Failed to make range current for "
+              "mips at 0x{:08X}",
+              guest_address);
+          return false;
+        }
+      } else {
+        // Regular unscaled texture - use shared memory
+        write_descriptor_set_source_mips_buffer_info.buffer =
+            vulkan_shared_memory.buffer();
+        write_descriptor_set_source_mips_buffer_info.offset =
+            texture_key.mip_page << 12;
+        // Align (primarily the last row of a linear packed mip tail) because
+        // shaders use up to 16-byte loads for multiple blocks at once.
+        write_descriptor_set_source_mips_buffer_info.range =
+            xe::align(vulkan_texture.GetGuestMipsSize(), uint32_t(16));
+      }
+      VkWriteDescriptorSet& write_descriptor_set_source_mips =
+          write_descriptor_sets[write_descriptor_set_count++];
+      write_descriptor_set_source_mips.sType =
+          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      write_descriptor_set_source_mips.pNext = nullptr;
+      write_descriptor_set_source_mips.dstSet = descriptor_set_source_mips;
+      write_descriptor_set_source_mips.dstBinding = 0;
+      write_descriptor_set_source_mips.dstArrayElement = 0;
+      write_descriptor_set_source_mips.descriptorCount = 1;
+      write_descriptor_set_source_mips.descriptorType =
+          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      write_descriptor_set_source_mips.pImageInfo = nullptr;
+      write_descriptor_set_source_mips.pBufferInfo =
+          &write_descriptor_set_source_mips_buffer_info;
+      write_descriptor_set_source_mips.pTexelBufferView = nullptr;
+      if (load_to_staging) {
+        write_staging_image_descriptor(descriptor_set_source_mips);
+      }
+    }
+  }
+  if (write_descriptor_set_count) {
+    dfn.vkUpdateDescriptorSets(device, write_descriptor_set_count,
+                               write_descriptor_sets.data(), 0, nullptr);
+  }
+  vulkan_shared_memory.Use(VulkanSharedMemory::Usage::kRead);
+
+  // Submit the copy buffer population commands.
+
+  DeferredCommandBuffer& command_buffer =
+      command_processor_.deferred_command_buffer();
+
+  if (native_from_scaled) {
+    std::array<VkBufferCopy, 2> copy_regions;
+    uint32_t copy_region_count = 0;
+    for (const NativeSource& native_source : native_sources) {
+      if (native_source.guest_size) {
+        VkBufferCopy& copy_region = copy_regions[copy_region_count++];
+        copy_region.srcOffset = native_source.guest_address;
+        copy_region.dstOffset = native_source.offset;
+        copy_region.size = xe::align(native_source.guest_size, uint32_t(16));
+      }
+    }
+    command_processor_.SubmitBarriers(true);
+    command_buffer.CmdVkCopyBuffer(vulkan_shared_memory.buffer(),
+                                   scratch_buffer, copy_region_count,
+                                   copy_regions.data());
+    command_processor_.PushBufferMemoryBarrier(
+        scratch_buffer, 0, VK_WHOLE_SIZE,
+        scratch_buffer_acquisition.SetStageMask(
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        scratch_buffer_acquisition.SetAccessMask(VK_ACCESS_SHADER_WRITE_BIT),
+        VK_ACCESS_SHADER_WRITE_BIT);
+    command_processor_.SubmitBarriers(true);
+    // Guest math rounding positions down can take a sample at or before the 1x
+    // pixel center into the previous pixel, so the first one past the center
+    // is kept.
+    uint32_t scale_area = draw_resolution_scale_x() * draw_resolution_scale_y();
+    for (const NativeSource& native_source : native_sources) {
+      for (const ScaledResolveRun& run : native_source.runs) {
+        if (!EnsureScaledResolveMemoryCommitted(run.start_unscaled,
+                                                run.length_unscaled) ||
+            !MakeScaledResolveRangeCurrent(run.start_unscaled,
+                                           run.length_unscaled)) {
+          return false;
+        }
+        VkBuffer scaled_buffer = GetCurrentScaledResolveBuffer();
+        if (scaled_buffer == VK_NULL_HANDLE ||
+            !command_processor_.RecordResolveDownscale(
+                scaled_buffer,
+                uint64_t(run.start_unscaled) * scale_area -
+                    GetCurrentScaledResolveBufferBaseOffset(),
+                run.pixel_size_log2, run.length_unscaled >> 10, true,
+                scratch_buffer,
+                native_source.offset +
+                    (run.start_unscaled - native_source.guest_address))) {
+          return false;
+        }
+      }
+    }
+    command_processor_.PushBufferMemoryBarrier(
+        scratch_buffer, 0, VK_WHOLE_SIZE,
+        scratch_buffer_acquisition.SetStageMask(
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        scratch_buffer_acquisition.SetAccessMask(VK_ACCESS_SHADER_WRITE_BIT),
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+  }
+
+  // The staging image stays in GENERAL for life. vkCmdCopyImage reads that
+  // layout and STORAGE usage rules out compression anyway, so a TRANSFER_SRC
+  // round trip would only cost a transition of the whole image, which is grown
+  // to the largest upload of its size class.
+  auto begin_staging_write = [&]() {
     ScratchBlitStagingImage& blit_staging =
         scratch_blit_staging_[blit_shader_index];
+    bool staging_initialized = blit_staging.layout == VK_IMAGE_LAYOUT_GENERAL;
+    command_processor_.PushImageMemoryBarrier(
+        blit_staging.image, ui::vulkan::util::InitializeSubresourceRange(),
+        staging_initialized ? VK_PIPELINE_STAGE_TRANSFER_BIT
+                            : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        staging_initialized ? VK_ACCESS_TRANSFER_READ_BIT : 0,
+        VK_ACCESS_SHADER_WRITE_BIT, blit_staging.layout,
+        VK_IMAGE_LAYOUT_GENERAL);
+    blit_staging.layout = VK_IMAGE_LAYOUT_GENERAL;
+  };
+  auto end_staging_write = [&]() {
+    command_processor_.PushImageMemoryBarrier(
+        scratch_blit_staging_[blit_shader_index].image,
+        ui::vulkan::util::InitializeSubresourceRange(),
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+  };
+
+  // Debug annotation for texture load operation
+  command_processor_.PushDebugMarker(
+      "Texture Load: %ux%ux%u fmt:%s signed:%d scaled:%d", width, height,
+      depth_or_array_size, FormatInfo::GetName(guest_format),
+      host_format_is_signed ? 1 : 0, texture_key.scaled_resolve ? 1 : 0);
+
+  VkPipelineLayout load_pipeline_layout =
+      load_to_staging ? load_scaled_staging_pipeline_layout_
+                      : load_pipeline_layout_;
+  // The staging load layout has only the source's set.
+  uint32_t load_descriptor_set_index_source =
+      load_to_staging ? 0 : kLoadDescriptorSetIndexSource;
+  if (load_to_staging) {
+    begin_staging_write();
+    command_processor_.BindExternalComputePipeline(staging_load_pipeline);
+  } else {
+    command_processor_.BindExternalComputePipeline(pipeline);
+    command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                           load_pipeline_layout_,
+                                           kLoadDescriptorSetIndexDestination,
+                                           1, &descriptor_set_dest, 0, nullptr);
+  }
+
+  VkDescriptorSet descriptor_set_source_current = VK_NULL_HANDLE;
+
+  LoadConstants load_constants;
+  // 3 bits for each.
+  assert_true(texture_resolution_scale_x <= 7);
+  assert_true(texture_resolution_scale_y <= 7);
+  load_constants.is_tiled_3d_endian_scale =
+      uint32_t(texture_key.tiled) | (uint32_t(is_3d) << 1) |
+      (uint32_t(texture_key.endianness) << 2) |
+      (texture_resolution_scale_x << 4) | (texture_resolution_scale_y << 7);
+
+  uint32_t guest_x_blocks_per_group_log2 =
+      load_shader_info.GetGuestXBlocksPerGroupLog2();
+  for (uint32_t loop_level = loop_level_first; loop_level <= loop_level_last;
+       ++loop_level) {
+    bool is_base = loop_level == 0;
+    uint32_t level = (level_packed == 0) ? 0 : loop_level;
+
+    VkDescriptorSet descriptor_set_source =
+        is_base ? descriptor_set_source_base : descriptor_set_source_mips;
+    if (descriptor_set_source_current != descriptor_set_source) {
+      descriptor_set_source_current = descriptor_set_source;
+      command_buffer.CmdVkBindDescriptorSets(
+          VK_PIPELINE_BIND_POINT_COMPUTE, load_pipeline_layout,
+          load_descriptor_set_index_source, 1, &descriptor_set_source, 0,
+          nullptr);
+    }
+
+    // With the whole buffer bound persistently, guest_offset is relative to the
+    // buffer origin; with a per-load source descriptor, it's already offset to
+    // the texture's base or mip page, so it stays relative to that.
+    load_constants.guest_offset =
+        use_persistent_source
+            ? ((is_base ? texture_key.base_page : texture_key.mip_page) << 12)
+            : 0;
+    if (!is_base) {
+      load_constants.guest_offset +=
+          guest_layout.mip_offsets_bytes[level] *
+          (texture_resolution_scale_x * texture_resolution_scale_y);
+    }
+    const texture_util::TextureGuestLayout::Level& level_guest_layout =
+        is_base ? guest_layout.base : guest_layout.mips[level];
+    load_constants.guest_pitch_aligned =
+        level_guest_layout.row_pitch_bytes / bytes_per_block;
+    load_constants.guest_z_stride_block_rows_aligned =
+        level_guest_layout.z_slice_stride_block_rows;
+    assert_true(dimension != xenos::DataDimension::k3D ||
+                !(load_constants.guest_z_stride_block_rows_aligned &
+                  (xenos::kTextureTileWidthHeight - 1)));
+
+    uint32_t level_width, level_height, level_depth;
+    if (level == level_packed) {
+      // This is the packed mip tail, containing not only the specified level,
+      // but also other levels at different offsets - load the entire needed
+      // extents.
+      level_width = level_guest_layout.x_extent_blocks * block_width;
+      level_height = level_guest_layout.y_extent_blocks * block_height;
+      level_depth = level_guest_layout.z_extent;
+    } else {
+      level_width = std::max(width >> level, UINT32_C(1));
+      level_height = std::max(height >> level, UINT32_C(1));
+      level_depth = std::max(depth >> level, UINT32_C(1));
+    }
+    load_constants.size_blocks[0] = (level_width + (block_width - 1)) /
+                                    block_width * texture_resolution_scale_x;
+    load_constants.size_blocks[1] = (level_height + (block_height - 1)) /
+                                    block_height * texture_resolution_scale_y;
+    load_constants.size_blocks[2] = level_depth;
+    load_constants.height_texels = level_height;
+
+    uint32_t group_count_x =
+        (load_constants.size_blocks[0] +
+         ((UINT32_C(1) << guest_x_blocks_per_group_log2) - 1)) >>
+        guest_x_blocks_per_group_log2;
+    uint32_t group_count_y =
+        (load_constants.size_blocks[1] +
+         ((UINT32_C(1) << kLoadGuestYBlocksPerGroupLog2) - 1)) >>
+        kLoadGuestYBlocksPerGroupLog2;
+
+    // TODO(Triang3l): host_offset relative to the storage buffer origin.
+    const HostLayout& level_host_layout =
+        is_base ? host_layout_base : host_layout_mips[level];
+    load_constants.host_pitch = load_shader_info.bytes_per_host_block *
+                                level_host_layout.x_pitch_blocks;
+    // The staging image takes the rows of the level where they are stacked.
+    load_constants.host_offset =
+        load_to_staging ? blit_levels[level - level_first].dest_offset_y *
+                              load_constants.host_pitch
+                        : uint32_t(level_host_layout.offset_bytes);
+
+    command_buffer.CmdVkPushConstants(load_pipeline_layout,
+                                      VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                      sizeof(load_constants), &load_constants);
+
+    uint32_t level_array_slice_stride_bytes_scaled =
+        level_guest_layout.array_slice_stride_bytes *
+        (texture_resolution_scale_x * texture_resolution_scale_y);
+    for (uint32_t slice = 0; slice < array_size; ++slice) {
+      if (slice != 0) {
+        command_buffer.CmdVkPushConstants(
+            load_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+            offsetof(LoadConstants, guest_offset),
+            sizeof(load_constants.guest_offset), &load_constants.guest_offset);
+        command_buffer.CmdVkPushConstants(
+            load_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+            offsetof(LoadConstants, host_offset),
+            sizeof(load_constants.host_offset), &load_constants.host_offset);
+      }
+      command_processor_.SubmitBarriers(true);
+      // Debug: show dispatch info with source offset
+      command_processor_.InsertDebugMarker(
+          "Dispatch: guest_off=0x%X host_off=0x%X groups=%ux%ux%u",
+          load_constants.guest_offset, load_constants.host_offset,
+          group_count_x, group_count_y, load_constants.size_blocks[2]);
+      command_buffer.CmdVkDispatch(group_count_x, group_count_y,
+                                   load_constants.size_blocks[2]);
+      load_constants.guest_offset += level_array_slice_stride_bytes_scaled;
+      load_constants.host_offset +=
+          uint32_t(level_host_layout.slice_size_bytes);
+    }
+  }
+  if (load_to_staging) {
+    end_staging_write();
+  }
+
+  if (!load_to_staging && blit_staging_format != VK_FORMAT_UNDEFINED) {
     VkImage staging_image;
     VkImageView staging_view;
     // The staging image first - a set allocated for an upload that then falls
@@ -1844,7 +2075,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     VkDescriptorSet blit_descriptor_set = VK_NULL_HANDLE;
     if (AcquireScratchBlitStagingImage(
             blit_shader_index, blit_staging_format, blit_staging_columns,
-            blit_staging_rows, array_size, staging_image, staging_view)) {
+            blit_staging_rows * array_size, staging_image, staging_view)) {
       blit_descriptor_set =
           command_processor_.AllocateSingleTransientDescriptor(
               VulkanCommandProcessor::SingleTransientDescriptorLayout::
@@ -1888,25 +2119,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
           scratch_buffer_acquisition.SetAccessMask(VK_ACCESS_SHADER_READ_BIT),
           VK_ACCESS_SHADER_READ_BIT);
-      // The staging image stays in GENERAL for life. vkCmdCopyImage reads
-      // that layout and STORAGE usage rules out compression anyway, so a
-      // TRANSFER_SRC round trip would only cost a transition of the whole
-      // image, which is grown to the largest upload of its size class.
-      bool staging_initialized = blit_staging.layout == VK_IMAGE_LAYOUT_GENERAL;
-      command_processor_.PushImageMemoryBarrier(
-          staging_image,
-          // Only the initialising transition needs every layer.
-          staging_initialized
-              ? ui::vulkan::util::InitializeSubresourceRange(
-                    VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, array_size)
-              : ui::vulkan::util::InitializeSubresourceRange(),
-          staging_initialized ? VK_PIPELINE_STAGE_TRANSFER_BIT
-                              : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-          staging_initialized ? VK_ACCESS_TRANSFER_READ_BIT : 0,
-          VK_ACCESS_SHADER_WRITE_BIT, blit_staging.layout,
-          VK_IMAGE_LAYOUT_GENERAL);
-      blit_staging.layout = VK_IMAGE_LAYOUT_GENERAL;
+      begin_staging_write();
       command_processor_.SubmitBarriers(true);
 
       command_processor_.BindExternalComputePipeline(
@@ -1923,6 +2136,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
         blit_constants.pitch_blocks = blit_level.pitch_blocks;
         blit_constants.slice_blocks = blit_level.slice_blocks;
         blit_constants.dest_offset_y = blit_level.dest_offset_y;
+        blit_constants.dest_layer_rows = blit_staging_rows;
         blit_constants.size_blocks[0] = blit_level.size_blocks_x;
         blit_constants.size_blocks[1] = blit_level.size_blocks_y;
         command_buffer.CmdVkPushConstants(
@@ -1933,13 +2147,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
                                      array_size);
       }
 
-      command_processor_.PushImageMemoryBarrier(
-          staging_image,
-          ui::vulkan::util::InitializeSubresourceRange(
-              VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, array_size),
-          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-          VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-          VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+      end_staging_write();
       blit_staging_image = staging_image;
     }
   }
@@ -1996,29 +2204,32 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     // Size-compatible formats - the staging image is an integer image with one
     // texel per host block, so this moves the blocks without conversion. For a
     // compressed destination the extent is in staging texels and the
-    // destination receives extent times the block dimensions.
-    std::array<VkImageCopy, xenos::kTextureMaxMips> blit_copy_regions;
-    for (uint32_t i = 0; i < blit_level_count; ++i) {
-      const BlitLevel& blit_level = blit_levels[i];
-      VkImageCopy& blit_copy_region = blit_copy_regions[i];
-      blit_copy_region = {};
-      blit_copy_region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      blit_copy_region.srcSubresource.mipLevel = 0;
-      blit_copy_region.srcSubresource.baseArrayLayer = 0;
-      blit_copy_region.srcSubresource.layerCount = array_size;
-      blit_copy_region.srcOffset.y = int32_t(blit_level.dest_offset_y);
-      blit_copy_region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      blit_copy_region.dstSubresource.mipLevel = blit_level.level;
-      blit_copy_region.dstSubresource.baseArrayLayer = 0;
-      blit_copy_region.dstSubresource.layerCount = array_size;
-      blit_copy_region.extent.width = blit_level.size_blocks_x;
-      blit_copy_region.extent.height = blit_level.size_blocks_y;
-      blit_copy_region.extent.depth = 1;
+    // destination receives extent times the block dimensions. The layers are
+    // rows apart in the staging image, so each takes a region of its own.
+    VkImageCopy* blit_copy_regions = command_buffer.CmdCopyImageEmplace(
+        blit_staging_image, VK_IMAGE_LAYOUT_GENERAL, vulkan_texture.image(),
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit_level_count * array_size);
+    for (uint32_t layer = 0; layer < array_size; ++layer) {
+      for (uint32_t i = 0; i < blit_level_count; ++i) {
+        const BlitLevel& blit_level = blit_levels[i];
+        VkImageCopy& blit_copy_region =
+            blit_copy_regions[layer * blit_level_count + i];
+        blit_copy_region = {};
+        blit_copy_region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit_copy_region.srcSubresource.mipLevel = 0;
+        blit_copy_region.srcSubresource.baseArrayLayer = 0;
+        blit_copy_region.srcSubresource.layerCount = 1;
+        blit_copy_region.srcOffset.y =
+            int32_t(layer * blit_staging_rows + blit_level.dest_offset_y);
+        blit_copy_region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit_copy_region.dstSubresource.mipLevel = blit_level.level;
+        blit_copy_region.dstSubresource.baseArrayLayer = layer;
+        blit_copy_region.dstSubresource.layerCount = 1;
+        blit_copy_region.extent.width = blit_level.size_blocks_x;
+        blit_copy_region.extent.height = blit_level.size_blocks_y;
+        blit_copy_region.extent.depth = 1;
+      }
     }
-    command_buffer.CmdVkCopyImage(blit_staging_image, VK_IMAGE_LAYOUT_GENERAL,
-                                  vulkan_texture.image(),
-                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                  blit_level_count, blit_copy_regions.data());
   }
   if (copy_level_first <= level_last) {
     VkBufferImageCopy* copy_regions =
@@ -2224,10 +2435,8 @@ void VulkanTextureCache::UpdateTextureBindingsImpl(
 
 VulkanTextureCache::VulkanTexture::VulkanTexture(
     VulkanTextureCache& texture_cache, const TextureKey& key, VkImage image,
-    VmaAllocation allocation, bool track_usage)
-    : Texture(texture_cache, key, track_usage),
-      image_(image),
-      allocation_(allocation) {
+    VmaAllocation allocation)
+    : Texture(texture_cache, key), image_(image), allocation_(allocation) {
   VmaAllocationInfo allocation_info;
   vmaGetAllocationInfo(texture_cache.vma_allocator_, allocation_,
                        &allocation_info);
@@ -2244,15 +2453,6 @@ VulkanTextureCache::VulkanTexture::~VulkanTexture() {
   for (const auto& view_pair : views_) {
     dfn.vkDestroyImageView(device, view_pair.second, nullptr);
   }
-  // Clean up 3D-as-2D image views. The texture_3d_as_2d_ wrapper will clean
-  // itself up via unique_ptr destructor.
-  if (image_view_3d_as_2d_unsigned_ != VK_NULL_HANDLE) {
-    dfn.vkDestroyImageView(device, image_view_3d_as_2d_unsigned_, nullptr);
-  }
-  if (image_view_3d_as_2d_signed_ != VK_NULL_HANDLE) {
-    dfn.vkDestroyImageView(device, image_view_3d_as_2d_signed_, nullptr);
-  }
-  // texture_3d_as_2d_ is a unique_ptr and will destroy its image/allocation.
   vmaDestroyImage(vulkan_texture_cache.vma_allocator_, image_, allocation_);
 }
 
@@ -2347,148 +2547,12 @@ VkImageView VulkanTextureCache::VulkanTexture::GetView(bool is_signed,
   return view;
 }
 
-VkImageView VulkanTextureCache::VulkanTexture::GetOrCreate3DAs2DImageView(
-    bool is_signed, uint32_t host_swizzle) {
-  if (!cvars::gpu_3d_to_2d_texture) {
-    return VK_NULL_HANDLE;
-  }
-
-  // Return cached view if available.
-  VkImageView& cached_view =
-      is_signed ? image_view_3d_as_2d_signed_ : image_view_3d_as_2d_unsigned_;
-  if (cached_view != VK_NULL_HANDLE) {
-    return cached_view;
-  }
-
-  VulkanTextureCache& vulkan_texture_cache =
-      static_cast<VulkanTextureCache&>(texture_cache());
-
-  // Create the 2D texture wrapper if it doesn't exist.
-  if (!texture_3d_as_2d_) {
-    const HostFormatPair& host_format_pair =
-        vulkan_texture_cache.GetHostFormatPair(key());
-    VkFormat format = host_format_pair.format_unsigned.format;
-    if (format == VK_FORMAT_UNDEFINED) {
-      return VK_NULL_HANDLE;
-    }
-
-    VkImageCreateInfo image_create_info = {};
-    image_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    image_create_info.imageType = VK_IMAGE_TYPE_2D;
-    image_create_info.format = format;
-    image_create_info.extent.width = key().GetWidth();
-    image_create_info.extent.height = key().GetHeight();
-    if (key().scaled_resolve) {
-      image_create_info.extent.width *=
-          vulkan_texture_cache.draw_resolution_scale_x();
-      image_create_info.extent.height *=
-          vulkan_texture_cache.draw_resolution_scale_y();
-    }
-    image_create_info.extent.depth = 1;
-    image_create_info.mipLevels = 1;
-    image_create_info.arrayLayers = 1;
-    image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
-    image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    image_create_info.usage =
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    VmaAllocationCreateInfo allocation_create_info = {};
-    allocation_create_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-
-    VkImage image_2d;
-    VmaAllocation allocation_2d;
-    if (vmaCreateImage(vulkan_texture_cache.vma_allocator_, &image_create_info,
-                       &allocation_create_info, &image_2d, &allocation_2d,
-                       nullptr) != VK_SUCCESS) {
-      XELOGE("VulkanTexture: Failed to create 3D-as-2D image");
-      return VK_NULL_HANDLE;
-    }
-
-    // Create a modified key for the 2D wrapper with depth=1 and
-    // mip_max_level=0. Keep dimension as k3D so guest layout uses 3D tiling
-    // math to correctly read slice 0 from the 3D-tiled guest memory.
-    TextureKey key_2d = key();
-    key_2d.depth_or_array_size_minus_1 = 0;
-    key_2d.mip_max_level = 0;
-
-    // Create the wrapper first so LoadTextureData can work with it.
-    texture_3d_as_2d_.reset(new VulkanTexture(vulkan_texture_cache, key_2d,
-                                              image_2d, allocation_2d, false));
-
-    if (!vulkan_texture_cache.LoadTextureData(*texture_3d_as_2d_)) {
-      XELOGE("VulkanTexture: Failed to load 3D-as-2D texture data");
-      texture_3d_as_2d_.reset();
-      return VK_NULL_HANDLE;
-    }
-
-    // LoadTextureData leaves the texture in TRANSFER_DST state.
-    // Transition to shader read state.
-    DeferredCommandBuffer& command_buffer =
-        vulkan_texture_cache.command_processor_.deferred_command_buffer();
-    VkImageMemoryBarrier barrier_to_shader = {};
-    barrier_to_shader.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrier_to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier_to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    barrier_to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barrier_to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    barrier_to_shader.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier_to_shader.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier_to_shader.image = texture_3d_as_2d_->image();
-    barrier_to_shader.subresourceRange =
-        ui::vulkan::util::InitializeSubresourceRange();
-    command_buffer.CmdVkPipelineBarrier(
-        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        0, 0, nullptr, 0, nullptr, 1, &barrier_to_shader);
-    texture_3d_as_2d_->SetUsage(Usage::kGuestShaderSampled);
-  }
-
-  // Create the image view.
-  const ui::vulkan::VulkanDevice* const vulkan_device =
-      vulkan_texture_cache.command_processor_.GetVulkanDevice();
-  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-  const VkDevice device = vulkan_device->device();
-
-  const HostFormatPair& host_format_pair =
-      vulkan_texture_cache.GetHostFormatPair(key());
-  VkFormat format = (is_signed ? host_format_pair.format_signed
-                               : host_format_pair.format_unsigned)
-                        .format;
-  if (format == VK_FORMAT_UNDEFINED) {
-    return VK_NULL_HANDLE;
-  }
-
-  VkImageViewCreateInfo view_create_info = {};
-  view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-  view_create_info.image = texture_3d_as_2d_->image();
-  // Use 2D_ARRAY to match shader expectations (Dim = 2D, Arrayed = 1).
-  view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-  view_create_info.format = format;
-  view_create_info.components.r = GetComponentSwizzle(host_swizzle, 0);
-  view_create_info.components.g = GetComponentSwizzle(host_swizzle, 1);
-  view_create_info.components.b = GetComponentSwizzle(host_swizzle, 2);
-  view_create_info.components.a = GetComponentSwizzle(host_swizzle, 3);
-  view_create_info.subresourceRange =
-      ui::vulkan::util::InitializeSubresourceRange();
-  view_create_info.subresourceRange.layerCount = 1;
-
-  if (dfn.vkCreateImageView(device, &view_create_info, nullptr, &cached_view) !=
-      VK_SUCCESS) {
-    XELOGE("VulkanTexture: Failed to create 3D-as-2D image view");
-    return VK_NULL_HANDLE;
-  }
-
-  return cached_view;
-}
-
 VulkanTextureCache::VulkanTextureCache(
     const RegisterFile& register_file, VulkanSharedMemory& shared_memory,
     uint32_t draw_resolution_scale_x, uint32_t draw_resolution_scale_y,
     VulkanCommandProcessor& command_processor,
     VkPipelineStageFlags guest_shader_pipeline_stages)
-    : TextureCache(register_file, shared_memory,
-                   &command_processor.trace_writer(), draw_resolution_scale_x,
+    : TextureCache(register_file, shared_memory, draw_resolution_scale_x,
                    draw_resolution_scale_y),
       command_processor_(command_processor),
       guest_shader_pipeline_stages_(guest_shader_pipeline_stages) {}
@@ -3501,12 +3565,6 @@ VkFormat VulkanTextureCache::GetScratchBlitStagingFormat(
   if (host_format.load_shader == kLoadShaderIndexUnknown) {
     return VK_FORMAT_UNDEFINED;
   }
-  // Depth is loaded into a depth format, which has no colour-aspect integer
-  // alias of the same texel size to copy from.
-  if (host_format.load_shader == kLoadShaderIndexDepthUnorm ||
-      host_format.load_shader == kLoadShaderIndexDepthFloat) {
-    return VK_FORMAT_UNDEFINED;
-  }
   uint32_t shader_index = GetScratchBlitShaderIndex(
       GetLoadShaderInfo(host_format.load_shader).bytes_per_host_block);
   // A null pipeline means the device could not store to that aliased format,
@@ -3527,10 +3585,10 @@ VkFormat VulkanTextureCache::GetScratchBlitStagingFormat(
 
 bool VulkanTextureCache::AcquireScratchBlitStagingImage(
     uint32_t shader_index, VkFormat format, uint32_t width, uint32_t height,
-    uint32_t layers, VkImage& image_out, VkImageView& view_out) {
+    VkImage& image_out, VkImageView& view_out) {
   ScratchBlitStagingImage& staging = scratch_blit_staging_[shader_index];
   if (staging.image != VK_NULL_HANDLE && staging.width >= width &&
-      staging.height >= height && staging.layers >= layers) {
+      staging.height >= height) {
     image_out = staging.image;
     view_out = staging.view;
     return true;
@@ -3542,33 +3600,29 @@ bool VulkanTextureCache::AcquireScratchBlitStagingImage(
   const VkDevice device = vulkan_device->device();
 
   // Only ever grow, so a title alternating between sizes stops reallocating.
-  // Width, height and layers grow independently and converge on the cross
-  // product of the largest of each, so cap it - past the cap the upload falls
-  // back to the copy rather than being sized to the request, which would
-  // reallocate on every alternation and leave each replaced image resident
-  // until the submission completes. Declining leaves the image as it is, so
-  // uploads that still fit keep reusing it. A 4096x4096 mipped 32bpp texture
-  // stacks to exactly 128 MiB, so the cap has to be above that.
+  // Width and height grow independently and converge on the product of the
+  // largest of each, so cap it - past the cap the upload falls back to the copy
+  // rather than being sized to the request, which would reallocate on every
+  // alternation and leave each replaced image resident until the submission
+  // completes. Declining leaves the image as it is, so uploads that still fit
+  // keep reusing it. A 4096x4096 mipped 32bpp texture stacks to exactly 128
+  // MiB, so the cap has to be above that.
   static constexpr VkDeviceSize kStagingMaxBytes = 256 * 1024 * 1024;
   const VkDeviceSize texel_bytes = VkDeviceSize(4) << shader_index;
   uint32_t new_width = std::max(width, staging.width);
   uint32_t new_height = std::max(height, staging.height);
-  uint32_t new_layers = std::max(layers, staging.layers);
-  if (VkDeviceSize(new_width) * new_height * new_layers * texel_bytes >
-      kStagingMaxBytes) {
+  if (VkDeviceSize(new_width) * new_height * texel_bytes > kStagingMaxBytes) {
     return false;
   }
   const ui::vulkan::VulkanDevice::Properties& device_properties =
       vulkan_device->properties();
   if (new_width > device_properties.maxImageDimension2D ||
-      new_height > device_properties.maxImageDimension2D ||
-      new_layers > device_properties.maxImageArrayLayers) {
+      new_height > device_properties.maxImageDimension2D) {
     return false;
   }
   // This is the per-draw upload path, so a size that already failed is not
   // tried again.
-  VkDeviceSize new_bytes =
-      VkDeviceSize(new_width) * new_height * new_layers * texel_bytes;
+  VkDeviceSize new_bytes = VkDeviceSize(new_width) * new_height * texel_bytes;
   if (staging.failed_bytes && new_bytes >= staging.failed_bytes) {
     return false;
   }
@@ -3581,7 +3635,7 @@ bool VulkanTextureCache::AcquireScratchBlitStagingImage(
   image_create_info.extent.height = new_height;
   image_create_info.extent.depth = 1;
   image_create_info.mipLevels = 1;
-  image_create_info.arrayLayers = new_layers;
+  image_create_info.arrayLayers = 1;
   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
   image_create_info.usage =
@@ -3595,21 +3649,20 @@ bool VulkanTextureCache::AcquireScratchBlitStagingImage(
           ui::vulkan::util::MemoryPurpose::kDeviceLocal, new_image,
           new_memory)) {
     XELOGE(
-        "VulkanTextureCache: Failed to create a {}x{}x{} texture blit staging "
+        "VulkanTextureCache: Failed to create a {}x{} texture blit staging "
         "image",
-        new_width, new_height, new_layers);
+        new_width, new_height);
     staging.failed_bytes = new_bytes;
     return false;
   }
   VkImageViewCreateInfo view_create_info = {};
   view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
   view_create_info.image = new_image;
-  // Always an array view, so one shader serves plain 2D, arrays and cubes.
-  view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+  view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
   view_create_info.format = format;
   view_create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
   view_create_info.subresourceRange.levelCount = 1;
-  view_create_info.subresourceRange.layerCount = new_layers;
+  view_create_info.subresourceRange.layerCount = 1;
   VkImageView new_view;
   if (dfn.vkCreateImageView(device, &view_create_info, nullptr, &new_view) !=
       VK_SUCCESS) {
@@ -3629,7 +3682,6 @@ bool VulkanTextureCache::AcquireScratchBlitStagingImage(
   staging.view = new_view;
   staging.width = new_width;
   staging.height = new_height;
-  staging.layers = new_layers;
   staging.layout = VK_IMAGE_LAYOUT_UNDEFINED;
   // The shortage that stopped an earlier allocation is over.
   staging.failed_bytes = 0;
@@ -3703,6 +3755,59 @@ void VulkanTextureCache::InitializeScratchBlit() {
           "VulkanTextureCache: Failed to create texture blit pipeline {}, "
           "those uploads will use the copy instead",
           i);
+    }
+  }
+
+  // Resolution-scaled loads writing the staging image themselves, with the
+  // source in the same set.
+  if (!IsDrawResolutionScaled()) {
+    return;
+  }
+  push_constant_range.size = uint32_t(sizeof(LoadConstants));
+  if (dfn.vkCreatePipelineLayout(device, &pipeline_layout_create_info, nullptr,
+                                 &load_scaled_staging_pipeline_layout_) !=
+      VK_SUCCESS) {
+    XELOGE(
+        "VulkanTextureCache: Failed to create the staging texture load "
+        "pipeline layout, scaled loads will use the blit");
+    return;
+  }
+  struct {
+    LoadShaderIndex load_shader;
+    const uint32_t* code;
+    size_t code_size;
+  } static const kStagingLoadShaders[] = {
+      {kLoadShaderIndex32bpb, shaders::texture_load_32bpb_scaled_staging_cs,
+       sizeof(shaders::texture_load_32bpb_scaled_staging_cs)},
+      {kLoadShaderIndex64bpb, shaders::texture_load_64bpb_scaled_staging_cs,
+       sizeof(shaders::texture_load_64bpb_scaled_staging_cs)},
+      {kLoadShaderIndex128bpb, shaders::texture_load_128bpb_scaled_staging_cs,
+       sizeof(shaders::texture_load_128bpb_scaled_staging_cs)},
+      {kLoadShaderIndexDepthUnorm,
+       shaders::texture_load_depth_unorm_scaled_staging_cs,
+       sizeof(shaders::texture_load_depth_unorm_scaled_staging_cs)},
+      {kLoadShaderIndexDepthFloat,
+       shaders::texture_load_depth_float_scaled_staging_cs,
+       sizeof(shaders::texture_load_depth_float_scaled_staging_cs)},
+  };
+  for (const auto& staging_load_shader : kStagingLoadShaders) {
+    LoadShaderIndex load_shader = staging_load_shader.load_shader;
+    // Only where the load is used and the device stores to the staging format.
+    if (load_pipelines_scaled_[load_shader] == VK_NULL_HANDLE ||
+        scratch_blit_pipelines_[GetScratchBlitShaderIndex(
+            GetLoadShaderInfo(load_shader).bytes_per_host_block)] ==
+            VK_NULL_HANDLE) {
+      continue;
+    }
+    load_pipelines_scaled_staging_[load_shader] =
+        ui::vulkan::util::CreateComputePipeline(
+            vulkan_device, load_scaled_staging_pipeline_layout_,
+            staging_load_shader.code, staging_load_shader.code_size);
+    if (load_pipelines_scaled_staging_[load_shader] == VK_NULL_HANDLE) {
+      XELOGW(
+          "VulkanTextureCache: Failed to create the staging texture load "
+          "pipeline for shader {}, those loads will use the blit instead",
+          uint32_t(load_shader));
     }
   }
 }
@@ -3803,7 +3908,7 @@ bool VulkanTextureCache::EnsureScaledResolveMemoryCommitted(
         (buffer.range_start_scaled + buffer.range_length_scaled) >=
             (start_scaled + length_scaled)) {
       // This buffer covers the requested range - store the REQUESTED range,
-      // not the buffer's range (matching D3D12 behavior)
+      // not the buffer's range
       scaled_resolve_current_range_start_scaled_ = start_scaled;
       scaled_resolve_current_range_length_scaled_ = length_scaled;
       range_covered = true;
@@ -3814,7 +3919,7 @@ bool VulkanTextureCache::EnsureScaledResolveMemoryCommitted(
   if (!range_covered) {
     // Need to create a new buffer or extend an existing one
     // For simplicity and to avoid fragmentation, we'll use a fixed-size buffer
-    // approach similar to D3D12 (but smaller - 256MB chunks instead of 2GB)
+    // approach with 256MB chunks
     constexpr uint64_t kBufferSize = 256 * 1024 * 1024;  // 256MB per buffer
 
     // Round up the range to cover complete buffer chunks

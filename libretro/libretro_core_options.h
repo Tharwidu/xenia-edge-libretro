@@ -16,15 +16,14 @@
 struct xenia_core_state;
 
 // Core option keys ??? Graphics
-#define XENIA_OPT_RENDER_TARGET_PATH    "xenia_render_target_path"
 #define XENIA_OPT_DRAW_RESOLUTION_SCALE "xenia_draw_resolution_scale"
 #define XENIA_OPT_ANISOTROPIC_FILTERING "xenia_anisotropic_filtering"
 #define XENIA_OPT_LSTICK_DEADZONE       "xenia_left_stick_deadzone"
 #define XENIA_OPT_RSTICK_DEADZONE       "xenia_right_stick_deadzone"
 #define XENIA_OPT_ASYNC_SHADERS         "xenia_async_shader_compilation"
 #define XENIA_OPT_READBACK_RESOLVE      "xenia_readback_resolve"
-#define XENIA_OPT_GPU_BACKEND           "xenia_gpu_backend"
 #define XENIA_OPT_AUTO_PROFILE          "xenia_auto_profile"
+#define XENIA_OPT_ONLINE_PLAY           "xenia_online_play"
 #define XENIA_OPT_AUTO_DISC_SWAP        "xenia_auto_disc_swap"
 #define XENIA_OPT_INSTALL_DISC_CONTENT  "xenia_install_disc_content"
 #define XENIA_OPT_KEYBOARD_PROMPTS      "xenia_keyboard_prompts"
@@ -50,8 +49,6 @@ struct xenia_core_state;
 #define XENIA_OPT_MUTE                  "xenia_mute"
 #define XENIA_OPT_XMA_DECODER           "xenia_xma_decoder"
 #define XENIA_OPT_DEDICATED_XMA_THREAD  "xenia_dedicated_xma_thread"
-#define XENIA_OPT_ENABLE_XMP            "xenia_enable_xmp"
-#define XENIA_OPT_XMP_DEFAULT_VOLUME    "xenia_xmp_default_volume"
 
 // Core option keys ??? Emulation
 #define XENIA_OPT_TIME_SCALAR           "xenia_time_scalar"
@@ -65,14 +62,10 @@ struct xenia_core_state;
 #define XENIA_OPT_PROTECT_ZERO          "xenia_protect_zero"
 #define XENIA_OPT_CLEAR_MEMORY_PAGE     "xenia_clear_memory_page_state"
 #define XENIA_OPT_DISABLE_CTX_PROMOTION "xenia_disable_context_promotion"
-#define XENIA_OPT_MOUNT_CACHE           "xenia_mount_cache"
-#define XENIA_OPT_MOUNT_SCRATCH         "xenia_mount_scratch"
-#define XENIA_OPT_INCOMPATIBLE_TU       "xenia_allow_incompatible_title_update"
 
 // Core option keys ??? Backend tuning
 #define XENIA_OPT_VK_SPARSE_MEMORY      "xenia_vulkan_sparse_shared_memory"
 #define XENIA_OPT_TILED_SHARED_MEMORY   "xenia_tiled_shared_memory"
-#define XENIA_OPT_D3D12_BINDLESS        "xenia_d3d12_bindless"
 
 // Core option keys ??? Audio / input additions
 #define XENIA_OPT_VOLUME                "xenia_volume"
@@ -84,7 +77,6 @@ struct xenia_core_state;
 #define XENIA_OPT_LOG_LEVEL             "xenia_log_level"
 
 // Core option value constants
-#define XENIA_GRAPHICS_D3D12   "d3d12"
 #define XENIA_GRAPHICS_VULKAN  "vulkan"
 
 #define XENIA_LOG_LEVEL_ERROR  "error"
@@ -101,24 +93,6 @@ static struct retro_core_option_v2_definition xenia_core_options_v2_defs[] = {
     /* ================================================================ */
     /* --- Graphics ---                                                  */
     /* ================================================================ */
-    {
-        XENIA_OPT_RENDER_TARGET_PATH,
-        "Render Target Path",
-        "RT Path",
-        "Select render target emulation mode.\n"
-        "Auto: use the config file, so a per-title config can set this.\n"
-        "Performance: host render targets with fixed-function blending.\n"
-        "Accuracy: pixel shader interlock / rasterizer-ordered views. Requires restart.",
-        NULL,
-        "Graphics",
-        {
-            { "auto",        "Auto (from config)" },
-            { "performance", "Performance" },
-            { "accuracy",    "Accuracy" },
-            { NULL, NULL }
-        },
-        "auto"
-    },
     {
         XENIA_OPT_DRAW_RESOLUTION_SCALE,
         "Draw Resolution Scale (Restart)",
@@ -173,27 +147,6 @@ static struct retro_core_option_v2_definition xenia_core_options_v2_defs[] = {
             { "auto",     "Auto (from config)" },
             { "enabled",  "Enabled" },
             { "disabled", "Disabled" },
-            { NULL, NULL }
-        },
-        "auto"
-    },
-    {
-        XENIA_OPT_GPU_BACKEND,
-        "GPU Backend",
-        "Backend",
-        "Graphics backend for Xenia's internal rendering.\n"
-        "Auto: follow the frontend's preferred context; Vulkan when the\n"
-        "frontend cannot express one (e.g. RetroArch 1.7.5 / EmuVR).\n"
-        "Vulkan: best under Wine/Proton; no Agility SDK requirement.\n"
-        "D3D12: Windows only; requires the DirectX 12 Agility runtime. Requires restart.",
-        NULL,
-        "Graphics",
-        {
-            { "auto",   "Auto" },
-            { "vulkan", "Vulkan" },
-#ifdef _WIN32
-            { "d3d12",  "Direct3D 12" },
-#endif
             { NULL, NULL }
         },
         "auto"
@@ -477,45 +430,6 @@ static struct retro_core_option_v2_definition xenia_core_options_v2_defs[] = {
         },
         "auto"
     },
-    {
-        XENIA_OPT_ENABLE_XMP,
-        "Music Player (XMP)",
-        "XMP",
-        "Enable the Xbox Music Player for background music playback.",
-        NULL,
-        "Audio",
-        {
-            { "auto",     "Auto (from config)" },
-            { "enabled",  "Enabled" },
-            { "disabled", "Disabled" },
-            { NULL, NULL }
-        },
-        "auto"
-    },
-    {
-        XENIA_OPT_XMP_DEFAULT_VOLUME,
-        "Music Player Volume",
-        "XMP Volume",
-        "Default music volume if the game doesn't set it.",
-        NULL,
-        "Audio",
-        {
-            { "auto",     "Auto (from config)" },
-            { "0",   "0%" },
-            { "10",  "10%" },
-            { "20",  "20%" },
-            { "30",  "30%" },
-            { "40",  "40%" },
-            { "50",  "50%" },
-            { "60",  "60%" },
-            { "70",  "70% (Default)" },
-            { "80",  "80%" },
-            { "90",  "90%" },
-            { "100", "100%" },
-            { NULL, NULL }
-        },
-        "auto"
-    },
     /* ================================================================ */
     /* --- Emulation ---                                                 */
     /* ================================================================ */
@@ -689,6 +603,28 @@ static struct retro_core_option_v2_definition xenia_core_options_v2_defs[] = {
             { NULL, NULL }
         },
         "enabled"
+    },
+    {
+        XENIA_OPT_ONLINE_PLAY,
+        "Online Play",
+        "Online Play",
+        "Who a game's multiplayer sessions can reach.\n"
+        "Local network: other Xenia Edge instances on this network only.\n"
+        "Internet: also players elsewhere. Sessions are listed on public "
+        "servers (Nostr relays), which see your IP address, as do the players "
+        "you connect to, and your router is asked to open ports (UPnP).\n"
+        "Off: no networking.\n"
+        "Auto: use the config file. Requires restart.",
+        NULL,
+        "Emulation",
+        {
+            { "lan",      "Local network" },
+            { "internet", "Internet" },
+            { "off",      "Off" },
+            { "auto",     "Auto (from config)" },
+            { NULL, NULL }
+        },
+        "lan"
     },
     {
         XENIA_OPT_KEYBOARD_PROMPTS,
@@ -909,36 +845,6 @@ static struct retro_core_option_v2_definition xenia_core_options_v2_defs[] = {
         },
         "auto"
     },
-    {
-        XENIA_OPT_MOUNT_CACHE,
-        "Mount Cache Partition",
-        "Cache Mount",
-        "Enable cache partition mount. Required by some games. Requires restart.",
-        NULL,
-        "Compatibility",
-        {
-            { "auto",     "Auto (from config)" },
-            { "enabled",  "Enabled" },
-            { "disabled", "Disabled" },
-            { NULL, NULL }
-        },
-        "auto"
-    },
-    {
-        XENIA_OPT_MOUNT_SCRATCH,
-        "Mount Scratch Partition",
-        "Scratch Mount",
-        "Enable scratch partition mount. Required by some games. Requires restart.",
-        NULL,
-        "Compatibility",
-        {
-            { "auto",     "Auto (from config)" },
-            { "disabled", "Disabled" },
-            { "enabled",  "Enabled" },
-            { NULL, NULL }
-        },
-        "auto"
-    },
     /* ================================================================ */
     /* --- Debug ---                                                     */
     /* ================================================================ */
@@ -1034,23 +940,6 @@ static struct retro_core_option_v2_definition xenia_core_options_v2_defs[] = {
         "auto"
     },
     {
-        XENIA_OPT_INCOMPATIBLE_TU,
-        "Allow Mismatched Title Updates (Restart)",
-        "Mismatched TU",
-        "Apply a title update whose signature does not match the game. Needed "
-        "for some update/region combinations; disable to be strict. "
-        "Requires restart.",
-        NULL,
-        "Emulation",
-        {
-            { "auto",     "Auto (from config)" },
-            { "enabled",  "Enabled" },
-            { "disabled", "Disabled" },
-            { NULL, NULL }
-        },
-        "auto"
-    },
-    {
         XENIA_OPT_VK_SPARSE_MEMORY,
         "Vulkan Sparse Shared Memory (Restart)",
         "VK Sparse Mem",
@@ -1084,36 +973,13 @@ static struct retro_core_option_v2_definition xenia_core_options_v2_defs[] = {
         },
         "auto"
     },
-#ifdef _WIN32
-    // D3D12 is a Windows-only backend here, so this option would be inert
-    // everywhere else. Listing it only where it does something keeps the menu
-    // honest, and its cvar does not exist in a Linux build anyway.
-    {
-        XENIA_OPT_D3D12_BINDLESS,
-        "D3D12 Bindless Resources (Restart)",
-        "D3D12 Bindless",
-        "Use bindless resources on the Direct3D 12 backend where the hardware "
-        "supports them. Usually faster; disable to rule it out when "
-        "diagnosing D3D12 rendering faults. No effect on Vulkan. "
-        "Requires restart.",
-        NULL,
-        "Backend Tuning",
-        {
-            { "auto",     "Auto (from config)" },
-            { "enabled",  "Enabled" },
-            { "disabled", "Disabled" },
-            { NULL, NULL }
-        },
-        "auto"
-    },
-#endif  // _WIN32
     /* Terminator */
     { NULL, NULL, NULL, NULL, NULL, NULL, {{0}}, NULL }
 };
 
 static struct retro_core_option_v2_category xenia_core_option_categories[] = {
     { "Graphics", "Graphics Settings",
-      "GPU backend, resolution scale, render target path, filtering." },
+      "Resolution scale, filtering, readback." },
     { "Video", "Video Settings",
       "Display resolution, aspect ratio, video standard, gamma." },
     { "Audio", "Audio Settings",
@@ -1121,7 +987,7 @@ static struct retro_core_option_v2_category xenia_core_option_categories[] = {
     { "Emulation", "Emulation Settings",
       "Speed, language, country, licenses, patches." },
     { "Compatibility", "Compatibility Settings",
-      "Per-game hacks, memory, cache/scratch mounts." },
+      "Per-game hacks, memory." },
     { "Debug", "Debug Settings",
       "Log verbosity." },
     { NULL, NULL, NULL }

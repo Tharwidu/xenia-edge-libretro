@@ -8,7 +8,10 @@
  */
 
 #include <cmath>
+#include <optional>
+#include <string>
 
+#include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/ui/imgui_host_notification.h"
@@ -24,7 +27,7 @@ ImGuiHostNotification::ImGuiHostNotification(ui::ImGuiDrawer* imgui_drawer,
                                              uint8_t position_id)
     : ImGuiNotification(imgui_drawer, NotificationType::Host, title,
                         description, user_index, position_id) {
-  SetCreationTime(Clock::QueryHostUptimeMillis() + notification_initial_delay);
+  SetCreationTime(Clock::QueryHostUptimeMillis());
   imgui_drawer->AddNotification(this);
 }
 
@@ -32,19 +35,13 @@ ImGuiHostNotification::~ImGuiHostNotification() {}
 
 const ImVec2 ImGuiHostNotification::CalculateNotificationSize(ImVec2 text_size,
                                                               float scale) {
-  const ImVec2 result = ImVec2(text_size.x * scale, text_size.y * scale);
-
-  return result;
+  // The global font scale already follows the window size.
+  return text_size;
 }
 
 void HostNotificationWindow::OnDraw(ImGuiIO& io) {
-  if (IsNotificationClosingTime() || IsMarkedForDeletion()) {
+  if (IsNotificationClosingTime()) {
     delete this;
-    return;
-  }
-
-  // Adding 200ms of delay in case of notification spam.
-  if (Clock::QueryHostUptimeMillis() < GetCreationTime()) {
     return;
   }
 
@@ -56,10 +53,10 @@ void HostNotificationWindow::OnDraw(ImGuiIO& io) {
   const float window_scale =
       std::fminf(screen_size.x / default_drawing_resolution.x,
                  screen_size.y / default_drawing_resolution.y);
-  const float font_size = io.Fonts->Fonts[0]->FontSize;
-  const ImVec2 text_size = io.Fonts->Fonts[0]->CalcTextSizeA(
-      font_size * window_scale, FLT_MAX, -1.0f,
-      longest_notification_text_line.data());
+  const ImVec2 text_size =
+      ImGui::CalcTextSize(longest_notification_text_line.data(),
+                          longest_notification_text_line.data() +
+                              longest_notification_text_line.size());
 
   const ImVec2 notification_size =
       CalculateNotificationSize(text_size, window_scale);
@@ -72,12 +69,22 @@ void HostNotificationWindow::OnDraw(ImGuiIO& io) {
     return;
   }
 
-  ImGui::SetNextWindowPos(notification_position);
+  std::optional<float>& stack_top = GetDrawer()->host_notification_top();
+  if (stack_top) {
+    ImGui::SetNextWindowPos(
+        ImVec2(notification_position.x,
+               *stack_top - ImGui::GetStyle().ItemSpacing.y),
+        ImGuiCond_Always, ImVec2(0.f, 1.f));
+  } else {
+    ImGui::SetNextWindowPos(notification_position);
+  }
 
-  ImGui::Begin("Notification Window", NULL, NOTIFY_TOAST_FLAGS);
+  // Each one needs a window of its own to be shown along with the others.
+  const std::string window_name =
+      fmt::format("Notification Window##{}", fmt::ptr(this));
+  ImGui::Begin(window_name.c_str(), NULL, NOTIFY_TOAST_FLAGS);
   {
-    ImGui::SetWindowFontScale(window_scale);
-
+    stack_top = ImGui::GetWindowPos().y;
     ImGui::Text("%s", GetTitle().data());
     ImGui::Separator();
     ImGui::Text("%s", GetDescription().data());

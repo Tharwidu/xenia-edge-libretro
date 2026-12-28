@@ -31,15 +31,22 @@ if(_ui_exclude AND _ui_srcs)
 endif()
 target_link_libraries(xenia-ui PUBLIC xenia-base)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android" AND NOT XENIA_BUILD_LIBRETRO)
-  target_link_libraries(xenia-ui PUBLIC xe-wxWidgets)
+  # mbedtls: download SHA-256 checks in http_download_wx.cc.
+  target_link_libraries(xenia-ui PUBLIC xe-wxWidgets PRIVATE mbedtls)
 endif()
 if(WIN32)
-  target_link_libraries(xenia-ui PRIVATE dxgi)
+  # winhttp: IPv6 fast fallback in http_download_wx.cc.
+  target_link_libraries(xenia-ui PRIVATE dxgi winhttp)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # xcb / X11 / X11-xcb: Vulkan surface creation in window_wx.cc.
   # fontconfig: imgui_drawer.cc font lookup.
   # GTK3: XCB handle extraction in window_wx.cc (gtk_widget_realize, etc.).
+  # curl: root certificates in http_download_wx.cc.
   target_link_libraries(xenia-ui PRIVATE xcb X11 X11-xcb fontconfig ${GTK3_LIBRARIES})
+  if(NOT XENIA_BUILD_LIBRETRO)
+    find_package(CURL REQUIRED)
+    target_link_libraries(xenia-ui PRIVATE CURL::libcurl)
+  endif()
 elseif(APPLE)
   # xe_platform_sources globs *.cc only; .mm sources need explicit listing.
   target_sources(xenia-ui PRIVATE
@@ -57,6 +64,11 @@ xe_embed_binary_assets(xenia-ui
     "${PROJECT_SOURCE_DIR}/assets/font" font)
 xe_embed_binary_assets(xenia-ui
     "${PROJECT_SOURCE_DIR}/assets/icon" app_icon)
+# The system files installer, a wx file, writes these.
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Android")
+  xe_embed_binary_assets(xenia-ui
+      "${PROJECT_SOURCE_DIR}/assets/system_font" system_font)
+endif()
 
 # Compile assets/locale/<lang>/xenia.po -> <lang>/xenia.mo at configure
 # time, then bundle the staging tree into the binary. wx_locale.cc decodes

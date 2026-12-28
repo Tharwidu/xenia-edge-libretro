@@ -139,29 +139,30 @@ class LibretroAudioMixer {
 // AudioDriver: captures SubmitFrame() into this client's ring (no real device).
 class LibretroAudioDriver : public AudioDriver {
  public:
-  LibretroAudioDriver(LibretroAudioStream* stream, uint32_t frequency,
-                      uint32_t channels, bool need_format_conversion);
+  LibretroAudioDriver(LibretroAudioMixer* mixer, LibretroAudioStream* stream,
+                      uint32_t frequency, uint32_t channels,
+                      bool need_format_conversion);
   ~LibretroAudioDriver() override;
 
   bool Initialize() override;
+  // Hands the mixer slot back. AudioSystem::DestroyDriver, which is not
+  // virtual, calls this before deleting the driver.
   void Shutdown() override;
 
   void SubmitFrame(float* samples) override;
-  void Pause() override;
-  void Resume() override;
   void SetVolume(float volume) override;
 
   uint32_t channel_samples() const { return channel_samples_; }
   LibretroAudioStream* stream() const { return stream_; }
 
  private:
+  LibretroAudioMixer* mixer_ = nullptr;
   LibretroAudioStream* stream_ = nullptr;
   uint32_t frame_frequency_ = 48000;
   uint32_t frame_channels_ = 6;
   bool need_format_conversion_ = true;
   uint32_t channel_samples_ = kChannelSamplesDefault;
   float volume_ = 1.0f;
-  bool paused_ = false;
 };
 
 // AudioSystem that creates LibretroAudioDriver instances.
@@ -177,7 +178,6 @@ class LibretroAudioSystem : public AudioSystem {
   AudioDriver* CreateDriver(xe::threading::Semaphore* semaphore,
                              uint32_t frequency, uint32_t channels,
                              bool need_format_conversion) override;
-  void DestroyDriver(AudioDriver* driver) override;
 
   LibretroAudioMixer* mixer() { return &mixer_; }
 

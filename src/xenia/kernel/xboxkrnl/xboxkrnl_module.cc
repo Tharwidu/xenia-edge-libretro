@@ -78,6 +78,12 @@ XboxkrnlModule::XboxkrnlModule(Emulator* emulator, KernelState* kernel_state)
 #include "xboxkrnl_module_export_groups.inc"
 #undef XE_MODULE_EXPORT_GROUP
 
+  PlacePersistedDisplay();
+
+  // A call to an address with no code goes to the title's exception handlers.
+  kernel_state->processor()->set_code_fault_hook(&DispatchCodeFetchFault);
+  kernel_state->processor()->set_data_fault_hook(&DispatchDataFault);
+
   // KeDebugMonitorData (?*)
   // Set to a valid value when a remote debugger is attached.
   // Offset 0x18 is a 4b pointer to a handler function that seems to take two
@@ -204,6 +210,17 @@ XboxkrnlModule::XboxkrnlModule(Emulator* emulator, KernelState* kernel_state)
   std::memcpy(lpXboxKrnlVersion, kernel_state_->GetKernelVersion(),
               sizeof(KernelVersion));
 
+  // XboxKrnlBaseVersion (8b)
+  // The base kernel the updates apply to, 2.0.1888.0 whatever XboxKrnlVersion
+  // is.
+  uint32_t pXboxKrnlBaseVersion =
+      memory_->SystemHeapAlloc(sizeof(KernelVersion));
+  export_resolver_->SetVariableMapping(
+      "xboxkrnl.exe", ordinals::XboxKrnlBaseVersion, pXboxKrnlBaseVersion);
+  const KernelVersion base_version(kBaseKernelBuildVersion);
+  std::memcpy(memory_->TranslateVirtual(pXboxKrnlBaseVersion), &base_version,
+              sizeof(KernelVersion));
+
   export_resolver_->SetVariableMapping("xboxkrnl.exe",
                                        ordinals::KeTimeStampBundle,
                                        kernel_state->GetKeTimestampBundle());
@@ -260,6 +277,10 @@ void XboxkrnlModule::RegisterExportTable(
 }
 
 XboxkrnlModule::~XboxkrnlModule() { xeMmForgetSegmentArrays(); }
+
+XboxkrnlModule* GetXboxkrnlModule() {
+  return kernel_state()->GetKernelModule<XboxkrnlModule>("xboxkrnl.exe").get();
+}
 
 }  // namespace xboxkrnl
 }  // namespace kernel

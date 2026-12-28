@@ -10,6 +10,7 @@
 #ifndef XENIA_GPU_VULKAN_DEFERRED_COMMAND_BUFFER_H_
 #define XENIA_GPU_VULKAN_DEFERRED_COMMAND_BUFFER_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -128,6 +129,20 @@ class DeferredCommandBuffer {
         WriteCommand(Command::kVkBindPipeline, sizeof(ArgsVkBindPipeline)));
     args.pipeline_bind_point = pipeline_bind_point;
     args.pipeline = pipeline;
+  }
+
+  // Binds what |pipeline| holds when the commands are executed, which must be
+  // final by then. Draws are dropped until the next bind if it's null or
+  // |placeholder_pipeline|, which a failed creation leaves.
+  void CmdVkBindPipelineLate(
+      VkPipelineBindPoint pipeline_bind_point,
+      const std::atomic<VkPipeline>* pipeline,
+      const std::atomic<VkPipeline>* placeholder_pipeline) {
+    auto& args = *reinterpret_cast<ArgsVkBindPipelineLate*>(WriteCommand(
+        Command::kVkBindPipelineLate, sizeof(ArgsVkBindPipelineLate)));
+    args.pipeline_bind_point = pipeline_bind_point;
+    args.pipeline = pipeline;
+    args.placeholder_pipeline = placeholder_pipeline;
   }
 
   void CmdVkBindVertexBuffers(uint32_t first_binding, uint32_t binding_count,
@@ -450,6 +465,21 @@ class DeferredCommandBuffer {
     args.depth_bias_slope_factor = depth_bias_slope_factor;
   }
 
+  // VK_EXT_depth_bias_control.
+  void CmdVkSetDepthBias2EXT(
+      float depth_bias_constant_factor, float depth_bias_clamp,
+      float depth_bias_slope_factor,
+      VkDepthBiasRepresentationEXT depth_bias_representation,
+      bool depth_bias_exact) {
+    auto& args = *reinterpret_cast<ArgsVkSetDepthBias2EXT*>(WriteCommand(
+        Command::kVkSetDepthBias2EXT, sizeof(ArgsVkSetDepthBias2EXT)));
+    args.depth_bias_constant_factor = depth_bias_constant_factor;
+    args.depth_bias_clamp = depth_bias_clamp;
+    args.depth_bias_slope_factor = depth_bias_slope_factor;
+    args.depth_bias_representation = depth_bias_representation;
+    args.depth_bias_exact = depth_bias_exact ? VK_TRUE : VK_FALSE;
+  }
+
   void CmdVkSetScissor(uint32_t first_scissor, uint32_t scissor_count,
                        const VkRect2D* scissors) {
     constexpr size_t header_size =
@@ -536,6 +566,7 @@ class DeferredCommandBuffer {
     kVkBindDescriptorSets,
     kVkBindIndexBuffer,
     kVkBindPipeline,
+    kVkBindPipelineLate,
     kVkBindVertexBuffers,
     kVkBeginQuery,
     kVkEndQuery,
@@ -560,6 +591,7 @@ class DeferredCommandBuffer {
     kVkPushConstants,
     kVkSetBlendConstants,
     kVkSetDepthBias,
+    kVkSetDepthBias2EXT,
     kVkSetScissor,
     kVkSetStencilCompareMask,
     kVkSetStencilReference,
@@ -627,6 +659,12 @@ class DeferredCommandBuffer {
   struct ArgsVkBindPipeline {
     VkPipelineBindPoint pipeline_bind_point;
     VkPipeline pipeline;
+  };
+
+  struct ArgsVkBindPipelineLate {
+    VkPipelineBindPoint pipeline_bind_point;
+    const std::atomic<VkPipeline>* pipeline;
+    const std::atomic<VkPipeline>* placeholder_pipeline;
   };
 
   struct ArgsVkBindVertexBuffers {
@@ -793,6 +831,14 @@ class DeferredCommandBuffer {
     float depth_bias_constant_factor;
     float depth_bias_clamp;
     float depth_bias_slope_factor;
+  };
+
+  struct ArgsVkSetDepthBias2EXT {
+    float depth_bias_constant_factor;
+    float depth_bias_clamp;
+    float depth_bias_slope_factor;
+    VkDepthBiasRepresentationEXT depth_bias_representation;
+    VkBool32 depth_bias_exact;
   };
 
   struct ArgsVkSetScissor {

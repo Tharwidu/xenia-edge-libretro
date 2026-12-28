@@ -10,13 +10,20 @@
 #include "xenia/kernel/xconfig.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
+#include <iterator>
+#include <span>
 
+#include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
+#include "xenia/base/system.h"
+#include "xenia/base/xxhash.h"
 #include "xenia/config.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xam/xam_state.h"
+#include "xenia/net/xnet_secure.h"
 
 // XConfig settings are kept as cvars so they flow through Xenia's existing
 // (per-game) config system. This class is only a guest-facing facade: reads
@@ -67,9 +74,6 @@ DEFINE_bool(allow_nui_initialization, false,
             " require avatar implementation.",
             "Console");
 
-DEFINE_int32(xmp_default_volume, 70,
-             "Default music volume if game doesn't set it [0-100].", "Console");
-
 DECLARE_bool(widescreen);
 DECLARE_int32(video_standard);
 DECLARE_bool(use_50Hz_mode);
@@ -82,13 +86,22 @@ namespace {
 
 constexpr uint16_t kMaxSettingSize = 0x40;
 
+// A Microsoft block from while the 360 was made. XLink Kai only forwards
+// frames from console vendors.
+constexpr uint8_t kMacPrefix[] = {0x00, 0x1D, 0xD8};
+
 // Fills |out| (>= kMaxSettingSize bytes) with the guest-formatted bytes of the
 // requested setting and returns its size, or 0 if the setting is unhandled.
 uint16_t BuildSetting(X_CONFIG_CATEGORY category, uint16_t setting,
-                      uint8_t* out) {
+                      XConfig& config, uint8_t* out) {
   switch (category) {
     case XCONFIG_SECURED_CATEGORY:
       switch (setting) {
+        case XCONFIG_SECURED_MAC_ADDRESS: {
+          const auto& mac_address = config.mac_address();
+          std::copy(mac_address.begin(), mac_address.end(), out);
+          return uint16_t(mac_address.size());
+        }
         case XCONFIG_SECURED_AV_REGION: {
           uint32_t region = 0;
           switch (cvars::video_standard) {
@@ -216,11 +229,13 @@ uint16_t BuildSetting(X_CONFIG_CATEGORY category, uint16_t setting,
         case XCONFIG_USER_VIDEO_OUTPUT_BLACK_LEVELS:
           xe::store_and_swap<uint32_t>(out, X_BLACK_LEVEL::LevelNormal);
           return 4;
-        case XCONFIG_USER_MUSIC_VOLUME: {
-          const float volume = cvars::xmp_default_volume / 100.0f;
-          xe::store_and_swap<float>(out, volume);
+        // XMP's saved playback mode and volume, with flags saying neither was
+        // saved.
+        case XCONFIG_USER_MUSIC_PLAYBACK_MODE:
+        case XCONFIG_USER_MUSIC_VOLUME:
+        case XCONFIG_USER_MUSIC_FLAGS:
+          xe::store_and_swap<uint32_t>(out, 0);
           return 4;
-        }
       }
       break;
     case XCONFIG_CONSOLE_CATEGORY:
@@ -237,6 +252,13 @@ uint16_t BuildSetting(X_CONFIG_CATEGORY category, uint16_t setting,
         case XCONFIG_CONSOLE_KEYBOARD_LAYOUT:
           xe::store_and_swap<int16_t>(out, X_KEYBOARD_LAYOUT::KeyboardDefault);
           return 2;
+        case XCONFIG_CONSOLE_CLOSED_CAPTIONING:
+          // Captions off.
+          out[0] = 0;
+          return 1;
+        case XCONFIG_CONSOLE_CLOSED_CAPTIONING_SETTINGS:
+          xe::store_and_swap<uint32_t>(out, 0);
+          return 4;
       }
       break;
     default:
@@ -256,10 +278,58 @@ void StoreConsoleSetting(T& live, const char* name, T value) {
 
 }  // namespace
 
+std::array<uint8_t, 6> ConsoleMacAddress(std::string_view identity) {
+  const uint64_t hash = XXH3_64bits(identity.data(), identity.size());
+  std::array<uint8_t, 6> mac;
+  std::copy(std::begin(kMacPrefix), std::end(kMacPrefix), mac.begin());
+  for (size_t i = std::size(kMacPrefix); i < mac.size(); ++i) {
+    mac[i] = uint8_t(hash >> (i * 8));
+  }
+  return mac;
+}
+
+// Not before a title asks: the profiles signed in at boot sign in while the
+// kernel is still being built.
+void XConfig::ResolveOwner() {
+  std::call_once(owner_once_, [this]() {
+    auto xam_state = kernel_state()->xam_state();
+    auto profile_manager = xam_state ? xam_state->profile_manager() : nullptr;
+    if (auto profile = profile_manager
+                           ? profile_manager->GetProfile(XUserIndexAny)
+                           : nullptr) {
+      owner_xuid_ = profile->xuid();
+    }
+    // Fixed like a console's, as some titles encrypt saves with it. Instances
+    // on one machine need different profiles signed in to play over the
+    // network.
+    const std::string identity =
+        owner_xuid_ ? fmt::format("{:016X}", owner_xuid_) : xe::GetMachineId();
+    if (!identity.empty()) {
+      mac_address_ = ConsoleMacAddress(identity);
+      return;
+    }
+    XELOGW(
+        "XConfig: No machine id, so the console MAC address is new each run");
+    std::copy(std::begin(kMacPrefix), std::end(kMacPrefix),
+              mac_address_.begin());
+    net::Random(std::span(mac_address_).subspan(std::size(kMacPrefix)));
+  });
+}
+
+uint64_t XConfig::owner_xuid() {
+  ResolveOwner();
+  return owner_xuid_;
+}
+
+const std::array<uint8_t, 6>& XConfig::mac_address() {
+  ResolveOwner();
+  return mac_address_;
+}
+
 void XConfig::ReadSetting(const X_CONFIG_CATEGORY category,
                           const uint16_t setting_id, void* buffer) {
   uint8_t scratch[kMaxSettingSize] = {};
-  const uint16_t size = BuildSetting(category, setting_id, scratch);
+  const uint16_t size = BuildSetting(category, setting_id, *this, scratch);
   if (size) {
     std::memcpy(buffer, scratch, size);
   }
@@ -268,7 +338,7 @@ void XConfig::ReadSetting(const X_CONFIG_CATEGORY category,
 uint16_t XConfig::GetSettingSize(const X_CONFIG_CATEGORY category,
                                  const uint16_t setting_id) {
   uint8_t scratch[kMaxSettingSize];
-  return BuildSetting(category, setting_id, scratch);
+  return BuildSetting(category, setting_id, *this, scratch);
 }
 
 void XConfig::WriteSetting(const X_CONFIG_CATEGORY category,
@@ -335,14 +405,6 @@ void XConfig::WriteSetting(const X_CONFIG_CATEGORY category,
                                     (xe::load_and_swap<uint32_t>(buffer) &
                                      X_RETAIL_FLAGS::KinectInitialized) != 0);
           return;
-        case XCONFIG_USER_MUSIC_VOLUME: {
-          const float volume = xe::load_and_swap<float>(buffer);
-          StoreConsoleSetting<int32_t>(
-              cvars::xmp_default_volume, "xmp_default_volume",
-              std::clamp(static_cast<int32_t>(std::lround(volume * 100.0f)), 0,
-                         100));
-          return;
-        }
       }
       break;
     default:

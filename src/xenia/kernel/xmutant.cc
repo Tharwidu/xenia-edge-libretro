@@ -9,7 +9,6 @@
 
 #include "xenia/kernel/xmutant.h"
 
-#include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
@@ -61,21 +60,16 @@ void RemoveMutantOwned(Memory* memory, XMutant* mutant) {
 XMutant::XMutant(KernelState* kernel_state, bool host_object)
     : XObject(kernel_state, kObjectType, host_object) {}
 
-XMutant::XMutant() : XObject(kObjectType) {}
-
 XMutant::~XMutant() = default;
 
 void XMutant::Initialize(bool initial_owner) {
   assert_false(free_signal_);
 
-  // Skip on the Restore path -- RestoreObject already populated guest_object_.
-  if (guest_object() == 0) {
-    CreateNative<X_KMUTANT>();
-    auto* kmutant = memory()->TranslateVirtual<X_KMUTANT*>(guest_object());
-    // Don't touch header.wait_list: SetNativePointer stashes the handle there.
-    kmutant->header.type = X_OBJECT_TYPES::MutantObject;
-    kmutant->header.signal_state = initial_owner ? 0 : 1;
-  }
+  CreateNative<X_KMUTANT>();
+  auto* kmutant = memory()->TranslateVirtual<X_KMUTANT*>(guest_object());
+  // Don't touch header.wait_list: SetNativePointer stashes the handle there.
+  kmutant->header.type = X_OBJECT_TYPES::MutantObject;
+  kmutant->header.signal_state = initial_owner ? 0 : 1;
 
   free_signal_ = xe::threading::Semaphore::Create(initial_owner ? 0 : 1, 1);
   assert_not_null(free_signal_);
@@ -145,15 +139,18 @@ X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon,
 
   --recursion_count_;
   bool freed = recursion_count_ == 0;
-  if (freed) {
-    // Clear ownership first: a waiter acquiring on another host thread must not
-    // be stranded, and SyncFromGuest must not read this release as a guest one.
-    owning_thread_ = nullptr;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    if (freed) {
+      // Clear ownership first: a waiter acquiring on another host thread must
+      // not be stranded.
+      owning_thread_ = nullptr;
+    }
+    auto& signal_state = memory()
+                             ->TranslateVirtual<X_KMUTANT*>(guest_object())
+                             ->header.signal_state;
+    signal_state = signal_state + 1;
   }
-  auto& signal_state = memory()
-                           ->TranslateVirtual<X_KMUTANT*>(guest_object())
-                           ->header.signal_state;
-  signal_state = signal_state + 1;
 
   if (freed) {
     RemoveMutantOwned(memory(), this);
@@ -161,44 +158,6 @@ X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon,
     WakeCooperativeWaiters();
   }
   return X_STATUS_SUCCESS;
-}
-
-bool XMutant::Save(ByteStream* stream) {
-  if (!SaveObject(stream)) {
-    return false;
-  }
-
-  XThread* owner = owning_thread_.load();
-  uint32_t owning_thread_handle = owner ? owner->handle() : 0;
-  stream->Write<uint32_t>(owning_thread_handle);
-  XELOGD("XMutant {:08X} (owner: {:08X})", handle(), owning_thread_handle);
-
-  return true;
-}
-
-object_ref<XMutant> XMutant::Restore(KernelState* kernel_state,
-                                     ByteStream* stream) {
-  auto mutant = new XMutant();
-  mutant->kernel_state_ = kernel_state;
-
-  if (!mutant->RestoreObject(stream)) {
-    delete mutant;
-    return nullptr;
-  }
-
-  mutant->Initialize(false);
-
-  auto owning_thread_handle = stream->Read<uint32_t>();
-  if (owning_thread_handle) {
-    // Do NOT pre-set owning_thread_: the queued Wait at thread start needs to
-    // hit the first-acquire branch in WaitCallback. Pre-setting it would land
-    // in the recursive branch and skip the chain insert.
-    auto owner_thread = kernel_state->object_table()->LookupObject<XThread>(
-        owning_thread_handle);
-    owner_thread->AcquireMutantOnStartup(retain_object(mutant));
-  }
-
-  return object_ref<XMutant>(mutant);
 }
 
 void XMutant::AbandonAllOwnedByThread(KernelState* ks, XThread* thread) {
@@ -262,15 +221,15 @@ void XMutant::WaitCallback() {
   if (!self) {
     return;
   }
-  // Header before ownership: SyncFromGuest samples ownership first, so an
-  // acquire in flight never looks like a guest-side release. Only the acquirer
-  // runs here, so the load/store pair needs no exchange.
-  auto& signal_state = memory()
-                           ->TranslateVirtual<X_KMUTANT*>(guest_object())
-                           ->header.signal_state;
-  signal_state = signal_state - 1;
-  XThread* prev = owning_thread_.load();
-  owning_thread_.store(self);
+  XThread* prev;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    auto& signal_state = memory()
+                             ->TranslateVirtual<X_KMUTANT*>(guest_object())
+                             ->header.signal_state;
+    signal_state = signal_state - 1;
+    prev = owning_thread_.exchange(self);
+  }
   if (prev != self) {
     recursion_count_ = 1;
     InsertMutantOwned(memory(), self, this);
@@ -286,32 +245,32 @@ void XMutant::SyncFromGuest() {
   // Only the guest-says-free direction is actionable: an acquire has to name an
   // owner thread and a header write names none. A title reaches here by
   // re-initializing a KMUTANT in place.
-  XThread* owner = owning_thread_.load();
-  if (!owner) {
-    return;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    XThread* owner = owning_thread_.load();
+    if (!owner) {
+      return;
+    }
+    auto* kmutant = memory()->TranslateVirtual<X_KMUTANT*>(guest_object());
+    if (static_cast<int32_t>(kmutant->header.signal_state) < 1) {
+      return;
+    }
+    // Losing the swap means the owner's exit abandoned the mutant, which
+    // doesn't take the lock.
+    if (!owning_thread_.compare_exchange_strong(owner, nullptr)) {
+      return;
+    }
+    recursion_count_ = 0;
+    RemoveMutantOwned(memory(), this);
+    free_signal_->Release(1, nullptr);
   }
-  auto* kmutant = memory()->TranslateVirtual<X_KMUTANT*>(guest_object());
-  if (static_cast<int32_t>(kmutant->header.signal_state) < 1) {
-    return;
-  }
-  // A release clears ownership before it bumps the header, so losing the swap
-  // means this free came from the kernel rather than the guest.
-  if (!owning_thread_.compare_exchange_strong(owner, nullptr)) {
-    return;
-  }
-  recursion_count_ = 0;
-  RemoveMutantOwned(memory(), this);
-  free_signal_->Release(1, nullptr);
   WakeCooperativeWaiters();
 }
 
 void XMutant::CooperativeWaitBegin(XThread* thread) { waiters_.Add(thread); }
 
-void XMutant::CooperativeWaitEnd(XThread* thread) {
-  // Poke the new front so it re-polls now.
-  if (waiters_.Remove(thread)) {
-    WakeCooperativeWaiters();
-  }
+bool XMutant::CooperativeWaitEnd(XThread* thread) {
+  return waiters_.Remove(thread);
 }
 
 bool XMutant::CooperativeMayAcquire(XThread* thread) {

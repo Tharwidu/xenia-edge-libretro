@@ -29,6 +29,7 @@
 #include <wx/tooltip.h>
 
 #include "third_party/tomlplusplus/toml.hpp"
+#include "xenia/app/emulator_window.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/config.h"
@@ -78,23 +79,10 @@ std::string TrimWhitespace(std::string s) {
   return s.substr(a, b - a + 1);
 }
 
-bool IsIntCvar(cvar::IConfigVar* var) {
-  return dynamic_cast<cvar::ConfigVar<int32_t>*>(var) ||
-         dynamic_cast<cvar::ConfigVar<uint32_t>*>(var) ||
-         dynamic_cast<cvar::ConfigVar<int64_t>*>(var) ||
-         dynamic_cast<cvar::ConfigVar<uint64_t>*>(var);
-}
-
 std::string GetCurrentValue(cvar::IConfigVar* var) {
-  if (auto* s = dynamic_cast<cvar::ConfigVar<std::string>*>(var)) {
-    return ui::CvarValueToDisplayName(var->name(), s->GetTypedConfigValue());
-  }
-  if (auto* p = dynamic_cast<cvar::ConfigVar<std::filesystem::path>*>(var)) {
-    return xe::path_to_utf8(p->GetTypedConfigValue());
-  }
   // Integer cvars shown as string dropdowns (e.g. user_language) display their
   // option name rather than the raw id.
-  return ui::CvarValueToDisplayName(var->name(), var->config_value());
+  return ui::CvarValueToDisplayName(var->name(), ui::GetConfigValueText(var));
 }
 
 }  // namespace
@@ -260,8 +248,6 @@ void AdvancedSettingsDialog::BuildCategoryPage(
 wxWindow* AdvancedSettingsDialog::CreateEditor(wxWindow* parent,
                                                VarInfo* info) {
   std::string trimmed = TrimWhitespace(info->current_value);
-  const auto& enums = ui::GetKnownEnumOptions();
-  auto enum_it = enums.find(info->name);
 
   if (trimmed == "true" || trimmed == "false") {
     auto* check = new wxCheckBox(parent, wxID_ANY, "");
@@ -280,9 +266,9 @@ wxWindow* AdvancedSettingsDialog::CreateEditor(wxWindow* parent,
     return check;
   }
 
-  if (enum_it != enums.end()) {
-    const auto choices =
-        ui::GetEnumChoices(info->name, enum_it->second, info->pending_value);
+  const auto choices =
+      emulator_window_->GetSettingChoices(info->name, info->pending_value);
+  if (!choices.empty()) {
     auto* combo = new wxChoice(parent, wxID_ANY);
     for (const auto& choice : choices) {
       combo->Append(wxString::FromUTF8(choice));
@@ -318,16 +304,6 @@ wxWindow* AdvancedSettingsDialog::CreateEditor(wxWindow* parent,
         if (dlg.ShowModal() == wxID_OK) {
           picked = dlg.GetPath();
         }
-      } else if (path_info && path_info->kind == ui::CvarPathKind::kFileSave) {
-        wxFileDialog dlg(
-            this,
-            wxString::Format(_("Select %s"), wxString::FromUTF8(info->name)),
-            wxEmptyString, text->GetValue(),
-            wxString::FromUTF8(path_info->wildcard),
-            wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
-        if (dlg.ShowModal() == wxID_OK) {
-          picked = dlg.GetPath();
-        }
       } else {
         wxDirDialog dlg(this,
                         wxString::Format(_("Select directory for %s"),
@@ -347,7 +323,7 @@ wxWindow* AdvancedSettingsDialog::CreateEditor(wxWindow* parent,
     return container;
   }
 
-  if (IsIntCvar(info->var)) {
+  if (ui::IsIntCvar(info->var)) {
     auto* spin = new wxSpinCtrl(
         parent, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS,
         std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
@@ -430,37 +406,14 @@ void AdvancedSettingsDialog::Save() {
       continue;
     }
     auto* var = info.var;
-    std::string trimmed = TrimWhitespace(info.pending_value);
+    // Device names can start or end with spaces.
+    std::string trimmed = dynamic_cast<wxChoice*>(info.editor)
+                              ? info.pending_value
+                              : TrimWhitespace(info.pending_value);
     toml::table tbl;
-    bool inserted = true;
-    try {
-      if (dynamic_cast<cvar::ConfigVar<bool>*>(var)) {
-        tbl.insert(var->name(), trimmed == "true");
-      } else if (dynamic_cast<cvar::ConfigVar<std::string>*>(var)) {
-        tbl.insert(var->name(),
-                   ui::DisplayNameToCvarValue(var->name(), trimmed));
-      } else if (dynamic_cast<cvar::ConfigVar<std::filesystem::path>*>(var)) {
-        tbl.insert(var->name(), trimmed);
-      } else if (IsIntCvar(var)) {
-        // Dropdown int cvars hold an option name; convert back to its id.
-        trimmed = ui::DisplayNameToCvarValue(var->name(), trimmed);
-        int64_t val = (trimmed.size() > 2 && trimmed[0] == '0' &&
-                       (trimmed[1] == 'x' || trimmed[1] == 'X'))
-                          ? std::stoll(trimmed, nullptr, 16)
-                          : std::stoll(trimmed);
-        tbl.insert(var->name(), val);
-      } else if (dynamic_cast<cvar::ConfigVar<float>*>(var) ||
-                 dynamic_cast<cvar::ConfigVar<double>*>(var)) {
-        tbl.insert(var->name(), std::stod(trimmed));
-      } else {
-        tbl.insert(var->name(), trimmed);
-      }
-    } catch (...) {
+    if (!ui::InsertEditedValue(tbl, var, trimmed)) {
       XELOGE("AdvancedSettingsDialog: failed to parse {}: {}", info.name,
              info.pending_value);
-      inserted = false;
-    }
-    if (!inserted) {
       continue;
     }
     if (auto* node = tbl.get(var->name())) {

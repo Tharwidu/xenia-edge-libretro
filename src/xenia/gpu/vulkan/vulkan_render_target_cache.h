@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -69,6 +70,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       xenos::ColorRenderTargetFormat color_3_view_format
           : xenos::kColorRenderTargetFormatBits;    // 24
       uint32_t color_rts_use_transfer_formats : 1;  // 25
+      // Each 7e3 color render target has its 2-bit alpha companion attached at
+      // color location 4 + index.
+      uint32_t alpha_7e3_companions : 1;  // 26
+      // Color render targets with a 16-bit float format that the draw writes
+      // without blending, attached through their 16-bit unorm view for the
+      // Xenos float16 bits, whose exponent 31 is infinity or NaN on the host.
+      uint32_t color_float16_as_unorm16 : xenos::kMaxColorRenderTargets;  // 30
     };
     uint32_t key = 0;
     struct Hasher {
@@ -109,14 +117,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   // Transient descriptor set layouts must be initialized in the command
   // processor.
-  bool Initialize(uint32_t shared_memory_binding_count);
+  bool Initialize();
   void Shutdown(bool from_destructor = false);
   void ClearCache() override;
 
   void CompletedSubmissionUpdated();
   void EndSubmission();
-
-  Path GetPath() const override { return path_; }
 
   VkBuffer edram_buffer() const { return edram_buffer_; }
 
@@ -136,11 +142,18 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   bool Update(bool is_rasterization_done,
               reg::RB_DEPTHCONTROL normalized_depth_control,
-              uint32_t normalized_color_mask, const Shader& vertex_shader,
+              uint32_t normalized_color_mask,
+              uint32_t color_targets_written_on_every_path,
+              const Shader& vertex_shader,
               int32_t window_offset_tiles) override;
   // Binding information for the last successful update.
   RenderPassKey last_update_render_pass_key() const {
     return last_update_render_pass_key_;
+  }
+  // The color render targets with a 2-bit alpha companion in the render pass.
+  static uint32_t GetAlpha7e3Companions(RenderPassKey key);
+  uint32_t last_update_alpha_7e3_companions() const {
+    return GetAlpha7e3Companions(last_update_render_pass_key_);
   }
   VkRenderPass last_update_render_pass() const {
     return last_update_render_pass_;
@@ -164,13 +177,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // configuration.
   bool IsFixedRG16TruncatedToMinus1To1() const {
     // TODO(Triang3l): Not float16 condition.
-    return GetPath() == Path::kHostRenderTargets &&
-           !cvars::snorm16_render_target_full_range;
+    return !cvars::snorm16_render_target_full_range;
   }
   bool IsFixedRGBA16TruncatedToMinus1To1() const {
     // TODO(Triang3l): Not float16 condition.
-    return GetPath() == Path::kHostRenderTargets &&
-           !cvars::snorm16_render_target_full_range;
+    return !cvars::snorm16_render_target_full_range;
   }
 
   bool depth_unorm24_vulkan_format_supported() const {
@@ -179,6 +190,16 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   bool depth_float24_round() const { return depth_float24_round_; }
   bool depth_float24_convert_in_pixel_shader() const {
     return depth_float24_convert_in_pixel_shader_;
+  }
+  // Converting needs sampleRateShading, the float24 modes run per sample.
+  bool alpha_7e3_companions_supported() const {
+    return alpha_7e3_companions_supported_;
+  }
+  bool float16_as_unorm16_supported() const {
+    return float16_as_unorm16_supported_;
+  }
+  bool depth_float24_conversion_supported() const {
+    return depth_float24_conversion_supported_;
   }
   bool gamma_render_target_as_unorm16() const {
     return gamma_render_target_as_unorm16_;
@@ -213,16 +234,17 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // A render pass managed by the render target cache may be ended and resumed
   // at any time (to allow for things like copying and texture loading).
   VkRenderPass GetHostRenderTargetsRenderPass(RenderPassKey key);
-  VkRenderPass GetFragmentShaderInterlockRenderPass() const {
-    assert_true(GetPath() == Path::kPixelShaderInterlock);
-    return fsi_render_pass_;
-  }
 
   VkFormat GetDepthVulkanFormat(xenos::DepthRenderTargetFormat format) const;
   VkFormat GetColorVulkanFormat(xenos::ColorRenderTargetFormat format) const;
   VkFormat GetColorOwnershipTransferVulkanFormat(
       xenos::ColorRenderTargetFormat format,
       bool* is_integer_out = nullptr) const;
+  // VK_FORMAT_UNDEFINED for formats other than the 16-bit float ones.
+  static VkFormat GetFloat16AsUnorm16VulkanFormat(
+      xenos::ColorRenderTargetFormat format);
+  VkFormat GetRenderPassColorVulkanFormat(RenderPassKey key,
+                                          uint32_t color_rt_index) const;
 
  protected:
   bool IsGammaFormatHostStorageSeparate() const override;
@@ -230,35 +252,33 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint32_t GetMaxRenderTargetWidth() const override;
   uint32_t GetMaxRenderTargetHeight() const override;
 
-  RenderTarget* CreateRenderTarget(RenderTargetKey key) override;
+  RenderTarget* CreateRenderTarget(RenderTargetKey key,
+                                   uint32_t height) override;
+  RenderTarget* GrowRenderTarget(
+      RenderTarget* source, uint32_t height,
+      const std::vector<Transfer>& transfers) override;
+  void RenderTargetReused(RenderTarget& render_target,
+                          RenderTargetKey old_key) override;
 
   bool IsHostDepthEncodingDifferent(
       xenos::DepthRenderTargetFormat format) const override;
-
-  void RequestPixelShaderInterlockBarrier() override;
+  bool IsDepthFloat24ConversionSupported() const override {
+    return depth_float24_conversion_supported();
+  }
 
  private:
   enum class EdramBufferUsage {
     // There's no need for combined fragment and compute usages.
-    // With host render targets, the usual usage sequence is as follows:
+    // The usual usage sequence is as follows:
     // - Optionally compute writes - host depth copy storing for EDRAM range
     //   ownership transfers.
     // - Optionally fragment reads - host depth copy storing for EDRAM range
     //   ownership transfers.
     // - Compute writes - copying from host render targets during resolving.
     // - Compute reads - writing to the shared memory during resolving.
-    // With the render backend implementation based on fragment shader
-    // interlocks, it's:
-    // - Fragment reads and writes - depth / stencil and color operations.
-    // - Compute reads - writing to the shared memory during resolving.
-    // So, fragment reads and compute reads normally don't follow each other,
-    // and there's no need to amortize the cost of a read > read barrier in an
-    // exceptional situation by using a wider barrier in the normal scenario.
 
     // Host depth copy storing.
     kFragmentRead,
-    // Fragment shader interlock depth / stencil and color operations.
-    kFragmentReadWrite,
     // Resolve - copying to the shared memory.
     kComputeRead,
     // Resolve - copying from host render targets.
@@ -267,17 +287,6 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     kTransferRead,
     // Trace playback.
     kTransferWrite,
-  };
-
-  enum class EdramBufferModificationStatus {
-    // The values are ordered by how strong the barrier conditions are.
-    // No uncommitted shader writes.
-    kUnmodified,
-    // Need to commit before the next fragment shader interlock usage with
-    // overlap.
-    kViaFragmentShaderInterlock,
-    // Need to commit before any next fragment shader interlock usage.
-    kViaUnordered,
   };
 
   enum ResolveCopyDescriptorSet : uint32_t {
@@ -300,17 +309,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                                        VkPipelineStageFlags& stage_mask_out,
                                        VkAccessFlags& access_mask_out);
   void UseEdramBuffer(EdramBufferUsage new_usage);
-  void MarkEdramBufferModified(
-      EdramBufferModificationStatus modification_status =
-          EdramBufferModificationStatus::kViaUnordered);
-  void CommitEdramBufferShaderWrites(
-      EdramBufferModificationStatus commit_status =
-          EdramBufferModificationStatus::kViaFragmentShaderInterlock);
 
   VulkanCommandProcessor& command_processor_;
   TraceWriter& trace_writer_;
-
-  Path path_ = Path::kHostRenderTargets;
 
   // Cached SPIR-V version based on device capabilities.
   unsigned int spirv_version_;
@@ -336,8 +337,6 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // happens once per replay.
   VkBuffer edram_snapshot_restore_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory edram_snapshot_restore_buffer_memory_ = VK_NULL_HANDLE;
-  EdramBufferModificationStatus edram_buffer_modification_status_ =
-      EdramBufferModificationStatus::kUnmodified;
   VkDescriptorPool edram_storage_buffer_descriptor_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet edram_storage_buffer_descriptor_set_;
 
@@ -354,20 +353,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   std::array<VkPipeline, size_t(draw_util::ResolveCopyShaderIndex::kCount)>
       resolve_copy_native_pipelines_{};
 
-  // On the fragment shader interlock path, the render pass key is used purely
-  // for passing parameters to pipeline setup - there's always only one render
-  // pass.
   RenderPassKey last_update_render_pass_key_;
   VkRenderPass last_update_render_pass_ = VK_NULL_HANDLE;
-  // The pitch is not used on the fragment shader interlock path.
   uint32_t last_update_framebuffer_pitch_tiles_at_32bpp_ = 0;
-  // The attachments are not used on the fragment shader interlock path.
   const RenderTarget* const*
       last_update_framebuffer_attachments_[1 + xenos::kMaxColorRenderTargets] =
           {};
   const Framebuffer* last_update_framebuffer_ = VK_NULL_HANDLE;
-
-  // For host render targets.
 
   // Can only be destroyed when framebuffers referencing it are destroyed!
   class VulkanRenderTarget final : public RenderTarget {
@@ -389,14 +381,15 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     // Takes ownership of the Vulkan objects passed to the constructor.
-    VulkanRenderTarget(RenderTargetKey key,
+    VulkanRenderTarget(RenderTargetKey key, uint32_t height,
                        VulkanRenderTargetCache& render_target_cache,
                        VkImage image, VkDeviceMemory memory,
                        VkImageView view_depth_color,
                        VkImageView view_depth_stencil, VkImageView view_stencil,
                        VkImageView view_color_transfer_separate,
+                       VkImageView view_color_float16_as_unorm16,
                        size_t descriptor_set_index_transfer_source)
-        : RenderTarget(key),
+        : RenderTarget(key, height),
           render_target_cache_(render_target_cache),
           image_(image),
           memory_(memory),
@@ -404,6 +397,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
           view_depth_stencil_(view_depth_stencil),
           view_stencil_(view_stencil),
           view_color_transfer_separate_(view_color_transfer_separate),
+          view_color_float16_as_unorm16_(view_color_float16_as_unorm16),
           descriptor_set_index_transfer_source_(
               descriptor_set_index_transfer_source) {}
     ~VulkanRenderTarget();
@@ -419,6 +413,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       return view_color_transfer_separate_ != VK_NULL_HANDLE
                  ? view_color_transfer_separate_
                  : view_depth_color_;
+    }
+    VkImageView view_color_float16_as_unorm16() const {
+      return view_color_float16_as_unorm16_;
     }
     VkDescriptorSet GetDescriptorSetTransferSource() const {
       ui::vulkan::SingleLayoutDescriptorSetPool& descriptor_set_pool =
@@ -465,6 +462,30 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       temporary_sort_index_ = index;
     }
 
+    // A 7e3 render target's alpha also kept in a 2-bit image, whose blending
+    // rounds like the console's. Created on first use.
+    struct Alpha7e3Companion {
+      VkImage image = VK_NULL_HANDLE;
+      VkDeviceMemory memory = VK_NULL_HANDLE;
+      VkImageView view = VK_NULL_HANDLE;
+      size_t descriptor_set_index = SIZE_MAX;
+      // The framebuffer is only for render passes, not dynamic rendering.
+      Framebuffer framebuffer;
+      VkPipelineStageFlags stage_mask = 0;
+      VkAccessFlags access_mask = 0;
+      VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    };
+    // Which of the two images has an alpha the other lacks.
+    enum class Alpha7e3Newer {
+      kNeither,
+      kFloat16,
+      kCompanion,
+    };
+    Alpha7e3Companion& alpha_7e3() { return alpha_7e3_; }
+    const Alpha7e3Companion& alpha_7e3() const { return alpha_7e3_; }
+    Alpha7e3Newer alpha_7e3_newer() const { return alpha_7e3_newer_; }
+    void SetAlpha7e3Newer(Alpha7e3Newer newer) { alpha_7e3_newer_ = newer; }
+
    private:
     VulkanRenderTargetCache& render_target_cache_;
 
@@ -478,6 +499,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     VkImageView view_depth_stencil_;
     VkImageView view_stencil_;
     VkImageView view_color_transfer_separate_;
+    VkImageView view_color_float16_as_unorm16_;
 
     // 2 sampled images for depth / stencil, 1 sampled image for color.
     size_t descriptor_set_index_transfer_source_;
@@ -488,27 +510,68 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
     // Temporary storage for indices in operations like transfers and dumps.
     uint32_t temporary_sort_index_ = 0;
+
+    Alpha7e3Companion alpha_7e3_;
+    Alpha7e3Newer alpha_7e3_newer_ = Alpha7e3Newer::kFloat16;
   };
+
+  // Render targets replaced by grown ones, with the submission last using them.
+  std::deque<std::pair<uint64_t, std::unique_ptr<RenderTarget>>>
+      retired_render_targets_;
+
+  // Ends the render pass and drops every framebuffer.
+  void DestroyFramebuffersWhenIdle();
 
   // Pushes the barrier to the new usage and records it.
   void TransitionRenderTarget(VulkanRenderTarget& render_target,
                               VkPipelineStageFlags dst_stage_mask,
                               VkAccessFlags dst_access_mask,
                               VkImageLayout new_layout);
+  void TransitionAlpha7e3Companion(VulkanRenderTarget& render_target,
+                                   VkPipelineStageFlags dst_stage_mask,
+                                   VkAccessFlags dst_access_mask,
+                                   VkImageLayout new_layout);
+
+  bool EnsureAlpha7e3Companion(VulkanRenderTarget& render_target);
+  VkRenderPass GetAlpha7e3CompanionRenderPass(xenos::MsaaSamples msaa_samples);
+  VkPipeline GetAlpha7e3CopyPipeline(bool to_companion,
+                                     xenos::MsaaSamples msaa_samples);
+  // Copies the alpha of a 7e3 render target from one of its two images to the
+  // other, within the rectangles in guest pixels, or all of it if rectangles
+  // is null. Copying to the companion can also clear its alpha within a
+  // rectangle in host pixels.
+  bool CopyAlpha7e3(VulkanRenderTarget& render_target, bool to_companion,
+                    const Transfer::Rectangle* rectangles = nullptr,
+                    uint32_t rectangle_count = 0,
+                    const VkClearRect* clear_rectangle = nullptr,
+                    float clear_alpha = 0.0f);
+  // Before the float16 image of a 7e3 render target is drawn to without the
+  // companion, puts the current alpha in all of it. With overwritten, its
+  // alpha becomes newer than the companion's.
+  void UpdateFloat16Alpha7e3(VulkanRenderTarget& render_target,
+                             bool overwritten);
+  // Before the float16 image of a 7e3 render target is read within the EDRAM
+  // tile range, puts the current alpha there.
+  void UpdateFloat16Alpha7e3Range(VulkanRenderTarget& render_target,
+                                  uint32_t start_tiles, uint32_t end_tiles);
+  void UpdateFloat16Alpha7e3ForDump(const ResolveCopyDumpRectangle& rectangle,
+                                    uint32_t dump_base, uint32_t dump_pitch);
 
   struct FramebufferKey {
     RenderPassKey render_pass_key;
 
     // Same as RenderTargetKey::pitch_tiles_at_32bpp.
     uint32_t pitch_tiles_at_32bpp : 8;  // 8
-    // [0, 2047].
-    uint32_t depth_base_tiles : xenos::kEdramBaseTilesBits;    // 19
-    uint32_t color_0_base_tiles : xenos::kEdramBaseTilesBits;  // 30
+    // Below the EDRAM tile count.
+    uint32_t depth_base_tiles : xenos::kEdramBaseTilesBits;  // 21
 
-    uint32_t color_1_base_tiles : xenos::kEdramBaseTilesBits;  // 43
-    uint32_t color_2_base_tiles : xenos::kEdramBaseTilesBits;  // 54
+    uint32_t color_0_base_tiles : xenos::kEdramBaseTilesBits;  // 45
+    uint32_t color_1_base_tiles : xenos::kEdramBaseTilesBits;  // 58
 
-    uint32_t color_3_base_tiles : xenos::kEdramBaseTilesBits;  // 75
+    uint32_t color_2_base_tiles : xenos::kEdramBaseTilesBits;  // 77
+    uint32_t color_3_base_tiles : xenos::kEdramBaseTilesBits;  // 90
+    // IsScaleNativeForPitch, which a learned class changes for a pitch.
+    uint32_t scale_native : 1;  // 91
 
     // Including all the padding, for a stable hash.
     FramebufferKey() { Reset(); }
@@ -651,12 +714,19 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // samples. If there was a failure to create a pipeline, returns nullptr.
   VkPipeline const* GetTransferPipelines(TransferPipelineKey key);
 
+  // The clear of the render target to an EDRAM clear value - RB_DEPTH_CLEAR for
+  // depth, RB_COLOR_CLEAR for 32bpp color, RB_COLOR_CLEAR_LO in the low and
+  // RB_COLOR_CLEAR in the high 32 bits for 64bpp color.
+  static VkClearAttachment GetClearAttachment(RenderTargetKey key,
+                                              uint64_t clear_value);
+
   // Do ownership transfers for render targets - each render target / vector may
-  // be null / empty in case there's nothing to do for them.
+  // be null / empty in case there's nothing to do for them. Transfers from
+  // cleared EDRAM become clears to the same value.
   // resolve_clear_rectangle is expected to be provided by
   // PrepareHostRenderTargetsResolveClear which should do all the needed size
-  // bound checks.
-  void PerformTransfersAndResolveClears(
+  // bound checks. Returns false if any transfer or clear has been dropped.
+  bool PerformTransfersAndResolveClears(
       uint32_t render_target_count, RenderTarget* const* render_targets,
       const std::vector<Transfer>* render_target_transfers,
       const uint64_t* render_target_resolve_clear_values = nullptr,
@@ -689,7 +759,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   void EndEdramSnapshotReadback() override;
 
  public:
-  void RestoreEdramSnapshot(const void* snapshot);
+  void RestoreEdramSnapshot(const void* snapshot, size_t size_bytes);
 
  private:
   bool gamma_render_target_as_unorm16_ = false;
@@ -697,9 +767,33 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   bool depth_unorm24_vulkan_format_supported_ = false;
   bool depth_float24_round_ = false;
   bool depth_float24_convert_in_pixel_shader_ = false;
+  bool depth_float24_conversion_supported_ = false;
 
   bool msaa_2x_attachments_supported_ = false;
   bool msaa_2x_no_attachments_supported_ = false;
+
+  bool float16_as_unorm16_supported_ = false;
+
+  bool alpha_7e3_companions_supported_ = false;
+  // Set 0 - the source sampled image.
+  VkPipelineLayout alpha_7e3_copy_pipeline_layout_ = VK_NULL_HANDLE;
+  // Indexed by whether the copy is to the companion, then whether the images
+  // are multisampled. VK_NULL_HANDLE if failed to create.
+  VkShaderModule alpha_7e3_copy_shaders_[2][2] = {};
+  bool alpha_7e3_copy_shaders_created_[2][2] = {};
+  // Indexed by the guest sample count, for render passes, not dynamic
+  // rendering.
+  VkRenderPass
+      alpha_7e3_companion_render_passes_[size_t(xenos::MsaaSamples::k4X) + 1] =
+          {};
+  // Indexed by whether the copy is to the companion, then the guest sample
+  // count. VK_NULL_HANDLE if failed to create.
+  VkPipeline alpha_7e3_copy_pipelines_[2][size_t(xenos::MsaaSamples::k4X) + 1] =
+      {};
+  bool alpha_7e3_copy_pipelines_created_[2][size_t(xenos::MsaaSamples::k4X) +
+                                            1] = {};
+  // Temporary storage for PerformTransfersAndResolveClears.
+  std::vector<Transfer::Rectangle> alpha_7e3_rectangles_;
 
   // Indexed by subpass_has_attachments, then whether MSAA is 4x.
   // sampleLocationsCount is 0 when using the default sample locations.
@@ -752,15 +846,6 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // Temporary storage for DumpRenderTargets.
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
   std::vector<DumpInvocation> dump_invocations_;
-
-  // For pixel (fragment) shader interlock.
-
-  VkRenderPass fsi_render_pass_ = VK_NULL_HANDLE;
-  Framebuffer fsi_framebuffer_;
-
-  VkPipelineLayout resolve_fsi_clear_pipeline_layout_ = VK_NULL_HANDLE;
-  VkPipeline resolve_fsi_clear_32bpp_pipeline_ = VK_NULL_HANDLE;
-  VkPipeline resolve_fsi_clear_64bpp_pipeline_ = VK_NULL_HANDLE;
 };
 
 }  // namespace vulkan

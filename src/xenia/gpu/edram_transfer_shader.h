@@ -24,8 +24,8 @@ namespace gpu {
 // Emits the fragment shader that moves ownership of an EDRAM range from one
 // host render target to another, reading the previous owner as a texture and
 // writing the new one as an attachment. Backend-independent: the result is
-// SPIR-V, which Vulkan consumes directly and Metal takes through spirv_to_dxil
-// and Apple's Metal Shader Converter.
+// SPIR-V, which Vulkan consumes directly and Metal compiles to AIR with
+// spirv2air.
 //
 // The vertex half is a passthrough over rectangle positions, which the backends
 // supply themselves - it carries no part of the transfer's addressing.
@@ -174,9 +174,6 @@ union EdramTransferShaderKey {
     // as it doesn't matter in this case.
     xenos::MsaaSamples host_depth_source_msaa_samples : xenos::kMsaaSamplesBits;
     uint32_t source_resource_format : xenos::kRenderTargetFormatBits;
-    // Decode (not bit-reinterpret) a 7e3 -> plain 8_8_8_8 reuse. See
-    // IsTransferValueConverted7e3And8888.
-    uint32_t value_convert : 1;
     // Scale classes of the two sides. The shader bakes each side's tile
     // size and conversion between the scale spaces.
     uint32_t dest_scale_native : 1;
@@ -207,6 +204,10 @@ union EdramTransferShaderKey {
   }
 };
 
+// Render target pitches in tiles, 64bpp doubling the 8-bit 32bpp pitch, fit in
+// 9 bits, which leaves room for both pitches and a 13-bit base in one dword.
+constexpr uint32_t kEdramTransferPitchTilesBits = 9;
+
 // What a kEdramTransferUsedPushConstantDwordAddress or
 // kEdramTransferUsedPushConstantDwordHostDepthAddress dword holds. The used
 // dwords are packed densely, in the order the enum declares them.
@@ -214,8 +215,8 @@ union EdramTransferAddressConstant {
   uint32_t constant;
   struct {
     // All in tiles.
-    uint32_t dest_pitch : xenos::kEdramPitchTilesBits;
-    uint32_t source_pitch : xenos::kEdramPitchTilesBits;
+    uint32_t dest_pitch : kEdramTransferPitchTilesBits;
+    uint32_t source_pitch : kEdramTransferPitchTilesBits;
     // Destination base in tiles minus source base in tiles (not vice versa
     // because this is a transform of the coordinate system, not addresses
     // themselves), wrapped, the shader wraps the sum anyway.
@@ -246,6 +247,9 @@ struct EdramTransferShaderOptions {
   // against.
   uint32_t resolution_scale_x = 1;
   uint32_t resolution_scale_y = 1;
+
+  // The EDRAM tile count the tile addressing wraps at.
+  uint32_t edram_tile_count = xenos::kEdramTileCount;
 
   // Whether the host can give 2x MSAA render targets real 2-sample attachments
   // rather than emulating them on 4-sample ones, which decides where guest 2x

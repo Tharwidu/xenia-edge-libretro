@@ -24,6 +24,7 @@
 #include <wx/filedlg.h>
 #include <wx/font.h>
 #include <wx/image.h>
+#include <wx/modalhook.h>
 #include <wx/msgdlg.h>
 #include <wx/notebook.h>
 #include <wx/panel.h>
@@ -44,13 +45,16 @@
 
 #include "xenia/app/emulator_window.h"
 #include "xenia/app/game_library.h"
+#include "xenia/app/title_update_check.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/string.h"
 #include "xenia/base/system.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/xam/content_manager.h"
+#include "xenia/kernel/xam/indie_game.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam_state.h"
@@ -59,7 +63,10 @@
 #include "xenia/ui/game_config_panel_wx.h"
 #include "xenia/ui/icon_decode.h"
 #include "xenia/ui/patches_panel_wx.h"
+#include "xenia/ui/title_update_dialog_wx.h"
+#include "xenia/ui/wx_locale.h"
 #include "xenia/vfs/devices/xcontent_container_device.h"
+#include "xenia/vfs/xbox_original_data.h"
 
 namespace xe {
 namespace app {
@@ -103,10 +110,9 @@ wxBitmap MakeCloseBitmap(const wxWindow* win, int size_px, int lightness) {
   return wxBitmap(image);
 }
 
-struct ContentItem {
-  wxString name;
-  uint64_t size_bytes = 0;
-};
+constexpr char kXboxOriginalCompatUrl[] =
+    "https://consolemods.org/wiki/"
+    "Xbox_360:Original_Xbox_Games_Compatibility_List";
 
 kernel::xam::XamState* XamStateOf(EmulatorWindow* emulator_window) {
   auto* emulator = emulator_window ? emulator_window->emulator() : nullptr;
@@ -167,24 +173,34 @@ wxString FormatLastPlayed(time_t timestamp) {
 std::vector<ContentItem> ListContentItems(kernel::xam::ContentManager* manager,
                                           const std::filesystem::path& root,
                                           uint64_t xuid, uint32_t title_id,
-                                          XContentType content_type) {
+                                          XContentType content_type,
+                                          std::string_view file_name_prefix) {
   std::vector<ContentItem> items;
   if (manager) {
     for (const auto& data :
          manager->ListContent(0, xuid, title_id, content_type)) {
+      if (!xe::utf8::starts_with_case(data.file_name(), file_name_prefix)) {
+        continue;
+      }
       const auto display_name = xe::to_utf8(data.display_name());
       ContentItem item;
       item.name = wxString::FromUTF8(display_name.empty() ? data.file_name()
                                                           : display_name);
-      item.size_bytes = PathSize(root / xe::to_path(data.file_name()));
+      item.path = root / xe::to_path(data.file_name());
+      item.size_bytes = PathSize(item.path);
       items.push_back(std::move(item));
     }
     return items;
   }
   for (const auto& info : xe::filesystem::ListFiles(root)) {
+    if (!xe::utf8::starts_with_case(xe::path_to_utf8(info.name),
+                                    file_name_prefix)) {
+      continue;
+    }
     ContentItem item;
     item.name = wxString::FromUTF8(xe::path_to_utf8(info.name));
-    item.size_bytes = PathSize(info.path / info.name);
+    item.path = info.path / info.name;
+    item.size_bytes = PathSize(item.path);
     items.push_back(std::move(item));
   }
   return items;
@@ -244,7 +260,14 @@ GameInfoPanel::GameInfoPanel(wxWindow* parent, EmulatorWindow* emulator_window)
   SetSizer(sizer);
 
   refresh_timer_.SetOwner(this);
-  Bind(wxEVT_TIMER, [this](wxTimerEvent&) { Rebuild(); });
+  Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+    // A rebuild would destroy the controls an open dialog was started from.
+    if (wxModalDialogHook::GetOpenCount()) {
+      refresh_timer_.StartOnce(kRefreshDelayMs);
+      return;
+    }
+    Rebuild();
+  });
 
   Rebuild();
 }
@@ -265,6 +288,35 @@ void GameInfoPanel::ShowTitle(const LibraryKey& key, CompatState compat,
   compat_ = compat;
   stats_ = stats;
   refresh_timer_.StartOnce(kRefreshDelayMs);
+}
+
+void GameInfoPanel::SetOnline(std::optional<OnlineCount> online) {
+  if (online == online_) {
+    return;
+  }
+  const bool fields_change = online.has_value() != online_.has_value();
+  online_ = online;
+  if (!players_online_ || fields_change) {
+    // The header gains or loses the fields with the next rebuild.
+    if (fields_change && key_.title_id) {
+      refresh_timer_.StartOnce(kRefreshDelayMs);
+    }
+    return;
+  }
+  players_online_->SetLabel(wxString::Format("%u", online_->players));
+  online_sessions_->SetLabel(wxString::Format("%u", online_->sessions));
+}
+
+void GameInfoPanel::RefreshPeakPlayers() {
+  auto* library = emulator_window_ ? emulator_window_->game_library() : nullptr;
+  const LibraryEntry* entry = library ? library->Find(key_) : nullptr;
+  const uint32_t peak = entry ? entry->peak_players : 0;
+  if (peak_players_) {
+    peak_players_->SetLabel(wxString::Format("%u", peak));
+  } else if (peak && key_.title_id) {
+    // The header gains the field with the next rebuild.
+    refresh_timer_.StartOnce(kRefreshDelayMs);
+  }
 }
 
 void GameInfoPanel::ShowNoSelection() {
@@ -288,6 +340,9 @@ void GameInfoPanel::EndPage(wxScrolledWindow* page, wxBoxSizer* sizer) {
 
 void GameInfoPanel::Rebuild() {
   Freeze();
+  players_online_ = nullptr;
+  online_sessions_ = nullptr;
+  peak_players_ = nullptr;
   discs_header_ = nullptr;
   disc_list_ = nullptr;
   remove_button_ = nullptr;
@@ -334,6 +389,7 @@ void GameInfoPanel::BuildPage(int page) {
 
   auto* window = pages_[page];
   auto* sizer = BeginPage(window);
+  const bool original_xbox = IsOriginalXbox();
   switch (page) {
     case kPageInfo:
       BuildDetailsSection(window, sizer);
@@ -341,6 +397,10 @@ void GameInfoPanel::BuildPage(int page) {
       break;
     case kPageContent:
       BuildDiscsSection(window, sizer);
+      if (original_xbox) {
+        BuildXboxOriginalContent(window, sizer);
+        break;
+      }
       BuildContentSection(window, sizer, _("Title Updates (%zu)"),
                           {{XContentType::kInstaller, 0}}, wxString(),
                           /*allow_import=*/true);
@@ -349,12 +409,37 @@ void GameInfoPanel::BuildPage(int page) {
                           /*allow_import=*/true);
       break;
     case kPageSaves: {
+      if (original_xbox) {
+        BuildXboxOriginalSaves(window, sizer);
+        break;
+      }
+      auto* profiles = profile_manager();
+      auto* primary = profiles ? profiles->GetProfile(uint8_t(0)) : nullptr;
+      const LibraryEntry* entry = Entry();
+      if (entry && entry->content_type == XContentType::kMarketplaceContent) {
+        // An indie game saves as the XNA title launcher's XNA content, under
+        // names that start with the game's virtual title id.
+        const auto game =
+            entry->paths.empty()
+                ? std::nullopt
+                : kernel::xam::ReadIndieGame(entry->default_path().path);
+        std::vector<ContentLocation> locations;
+        if (game && !game->virtual_title_id.empty()) {
+          if (primary) {
+            locations.push_back({XContentType::kXNA, primary->xuid(),
+                                 kernel::kXN_2002, game->virtual_title_id});
+          }
+          locations.push_back({XContentType::kXNA, 0, kernel::kXN_2002,
+                               game->virtual_title_id});
+        }
+        BuildContentSection(window, sizer, _("Saves (%zu)"),
+                            std::move(locations), wxString());
+        break;
+      }
       // Saves live under the signed-in profile. Some titles write into the
       // shared profile's save folder instead, and a few put install data
       // there, but the folder is a save location whatever lands in it, so it
       // is listed here rather than with installed content.
-      auto* profiles = profile_manager();
-      auto* primary = profiles ? profiles->GetProfile(uint8_t(0)) : nullptr;
       std::vector<ContentLocation> locations;
       if (primary) {
         locations.push_back({XContentType::kSavedGame, primary->xuid()});
@@ -431,6 +516,19 @@ void GameInfoPanel::BuildHeader(wxWindow* parent, wxBoxSizer* sizer) {
            FormatLastPlayed(stats_.last_played));
   AddField(parent, fields, _("Achievements"), achievements);
   AddField(parent, fields, _("Gamerscore"), gamerscore);
+  if (online_) {
+    players_online_ = static_cast<wxStaticText*>(
+        AddField(parent, fields, _("Players Online"),
+                 wxString::Format("%u", online_->players)));
+    online_sessions_ = static_cast<wxStaticText*>(
+        AddField(parent, fields, _("Online Sessions"),
+                 wxString::Format("%u", online_->sessions)));
+  }
+  if (entry && entry->peak_players) {
+    peak_players_ = static_cast<wxStaticText*>(
+        AddField(parent, fields, _("Peak Players Seen"),
+                 wxString::Format("%u", entry->peak_players)));
+  }
 
   row->Add(column, 1, wxALIGN_CENTER_VERTICAL);
   sizer->Add(row, 0, wxEXPAND);
@@ -456,12 +554,37 @@ void GameInfoPanel::BuildDetailsSection(wxWindow* parent, wxBoxSizer* sizer) {
   AddField(parent, grid, _("Version"),
            wxString::FromUTF8(VersionToString(key_.version)),
            /*selectable=*/true);
-  auto* status = AddField(parent, grid, _("Status"), CompatStateName(compat_));
-  status->SetForegroundColour(CompatColor(compat_));
+  // The compatibility database only knows Xbox 360 titles.
+  if (!IsOriginalXbox()) {
+    auto* status =
+        AddField(parent, grid, _("Status"), CompatStateName(compat_));
+    status->SetForegroundColour(CompatColor(compat_));
+  }
+}
+
+const LibraryEntry* GameInfoPanel::Entry() const {
+  auto* library = emulator_window_ ? emulator_window_->game_library() : nullptr;
+  return library ? library->Find(key_) : nullptr;
+}
+
+bool GameInfoPanel::IsOriginalXbox() const {
+  const LibraryEntry* entry = Entry();
+  return entry && entry->content_type == XContentType::kXboxTitle;
 }
 
 void GameInfoPanel::BuildCompatSection(wxWindow* parent, wxBoxSizer* sizer) {
   AddSectionHeader(parent, sizer, _("Compatibility"), {});
+
+  // The database only knows Xbox 360 titles, so an original Xbox game links
+  // to the list ConsoleMods keeps of them.
+  if (IsOriginalXbox()) {
+    auto* button = new wxButton(parent, wxID_ANY, "ConsoleMods");
+    button->Bind(wxEVT_BUTTON, [](wxCommandEvent&) {
+      xe::LaunchWebBrowser(kXboxOriginalCompatUrl);
+    });
+    sizer->Add(button, 0, wxBOTTOM, 2);
+    return;
+  }
 
   if (GetCompatState(key_.title_id) == CompatState::kUnknown) {
     AddNoteRow(parent, sizer,
@@ -628,17 +751,32 @@ void GameInfoPanel::BuildContentSection(wxWindow* parent, wxBoxSizer* sizer,
   auto* profiles = profile_manager();
   std::filesystem::path root;
   std::vector<ContentItem> items;
+  auto title_of = [this](const ContentLocation& location) {
+    return location.title_id ? location.title_id : key_.title_id;
+  };
   if (note.empty() && profiles && !locations.empty()) {
-    root = profiles->GetProfileContentPath(
-        locations.front().xuid, key_.title_id, locations.front().content_type);
     for (const auto& location : locations) {
-      auto found = ListContentItems(
-          content_manager(),
-          profiles->GetProfileContentPath(location.xuid, key_.title_id,
-                                          location.content_type),
-          location.xuid, key_.title_id, location.content_type);
+      const auto path = profiles->GetProfileContentPath(
+          location.xuid, title_of(location), location.content_type);
+      auto found = ListContentItems(content_manager(), path, location.xuid,
+                                    title_of(location), location.content_type,
+                                    location.file_name_prefix);
+      // The folder opened is the first that holds any of them, or the one
+      // package a name filter leaves when it's a folder.
+      if (root.empty() && !found.empty()) {
+        std::error_code ec;
+        root = !location.file_name_prefix.empty() && found.size() == 1 &&
+                       std::filesystem::is_directory(found.front().path, ec)
+                   ? found.front().path
+                   : path;
+      }
       items.insert(items.end(), std::make_move_iterator(found.begin()),
                    std::make_move_iterator(found.end()));
+    }
+    if (root.empty()) {
+      root = profiles->GetProfileContentPath(locations.front().xuid,
+                                             title_of(locations.front()),
+                                             locations.front().content_type);
     }
   }
 
@@ -650,6 +788,11 @@ void GameInfoPanel::BuildContentSection(wxWindow* parent, wxBoxSizer* sizer,
     AddNoteRow(parent, sizer, note);
     return;
   }
+  AddContentRows(parent, sizer, items);
+}
+
+void GameInfoPanel::AddContentRows(wxWindow* parent, wxBoxSizer* sizer,
+                                   const std::vector<ContentItem>& items) {
   if (items.empty()) {
     AddNoteRow(parent, sizer, _("Nothing installed."));
     return;
@@ -665,25 +808,84 @@ void GameInfoPanel::BuildContentSection(wxWindow* parent, wxBoxSizer* sizer,
   sizer->Add(grid, 0, wxEXPAND);
 }
 
-void GameInfoPanel::BuildPatchesSection(wxWindow* parent, wxBoxSizer* sizer) {
-  auto files = patcher::EnumerateBundledPatchesForTitle(key_.title_id);
+std::filesystem::path GameInfoPanel::XboxOriginalTitleDir(
+    std::string_view area) const {
   auto* emulator = emulator_window_ ? emulator_window_->emulator() : nullptr;
-  std::filesystem::path patches_dir;
-  if (emulator) {
-    patches_dir = emulator->storage_root() / "patches";
-    for (auto& local :
-         patcher::EnumerateLocalPatchesForTitle(patches_dir, key_.title_id)) {
-      // A file named like a bundled one is its saved copy, not a new patch.
-      const bool is_saved_bundled =
-          std::any_of(files.begin(), files.end(),
-                      [&local](const patcher::PatchSourceFile& bundled) {
-                        return bundled.filename == local.filename;
-                      });
-      if (!is_saved_bundled) {
-        files.push_back(std::move(local));
-      }
-    }
+  if (!emulator) {
+    return {};
   }
+  // Each folder is matched in any case. A missing one leaves the rest empty.
+  std::filesystem::path dir;
+  if (area == "UDATA") {
+    // The signed-in profile's, as the game would get.
+    auto* profiles = profile_manager();
+    auto* profile = profiles ? profiles->GetProfile(XUserIndexAny) : nullptr;
+    dir = vfs::FindXboxOriginalSaves(emulator->compatibility_path(),
+                                     profile ? profile->xuid() : 0);
+  } else {
+    dir = vfs::FindXboxOriginalPath(
+        vfs::FindXboxOriginalPath(emulator->compatibility_path(), "Xbox1"),
+        area);
+  }
+  return vfs::FindXboxOriginalPath(dir, fmt::format("{:08X}", key_.title_id));
+}
+
+void GameInfoPanel::BuildXboxOriginalSaves(wxWindow* parent,
+                                           wxBoxSizer* sizer) {
+  const auto title_dir = XboxOriginalTitleDir("UDATA");
+  std::vector<ContentItem> items;
+  for (const auto& save : vfs::ListXboxOriginalSaves(title_dir)) {
+    items.push_back({wxString::FromUTF8(save.name), PathSize(save.path)});
+  }
+  // The folder is XeFu's to make, so it is offered only once it exists.
+  AddSectionHeader(parent, sizer,
+                   wxString::Format(_("Saves (%zu)"), items.size()), title_dir);
+  AddContentRows(parent, sizer, items);
+}
+
+void GameInfoPanel::BuildXboxOriginalContent(wxWindow* parent,
+                                             wxBoxSizer* sizer) {
+  const auto title_dir = XboxOriginalTitleDir("TDATA");
+  const auto update_dir = title_dir.empty()
+                              ? std::filesystem::path()
+                              : vfs::FindXboxOriginalPath(title_dir, "$u");
+  // The game looks for an update only through this file.
+  std::vector<ContentItem> updates;
+  if (!update_dir.empty() &&
+      !vfs::FindXboxOriginalPath(update_dir, "ContentMeta.xbx").empty()) {
+    updates.push_back({"Title update", PathSize(update_dir)});
+  }
+  AddSectionHeader(parent, sizer,
+                   wxString::Format(_("Title Updates (%zu)"), updates.size()),
+                   update_dir);
+  AddContentRows(parent, sizer, updates);
+
+  const auto content_dir = title_dir.empty()
+                               ? std::filesystem::path()
+                               : vfs::FindXboxOriginalPath(title_dir, "$c");
+  const XLanguage language =
+      XLanguageFromLocaleCode(ui::GetActiveLocaleCanonicalName());
+  std::vector<ContentItem> packages;
+  for (const auto& package :
+       vfs::ListXboxOriginalContent(content_dir, language)) {
+    const std::string name = package.name.empty()
+                                 ? xe::path_to_utf8(package.path.filename())
+                                 : package.name;
+    packages.push_back({wxString::FromUTF8(name), PathSize(package.path)});
+  }
+  AddSectionHeader(
+      parent, sizer,
+      wxString::Format(_("Installed Content (%zu)"), packages.size()),
+      content_dir);
+  AddContentRows(parent, sizer, packages);
+}
+
+void GameInfoPanel::BuildPatchesSection(wxWindow* parent, wxBoxSizer* sizer) {
+  auto* emulator = emulator_window_ ? emulator_window_->emulator() : nullptr;
+  const std::filesystem::path patches_dir =
+      emulator ? emulator->patches_path() : std::filesystem::path();
+  const auto files =
+      patcher::EnumeratePatchesForTitle(patches_dir, key_.title_id);
 
   AddSectionHeader(parent, sizer, _("Patches"), patches_dir);
   if (files.empty()) {
@@ -716,8 +918,13 @@ void GameInfoPanel::ImportContent(
   if (!profiles || locations.empty()) {
     return;
   }
+  // The title update dialog picks a file too, besides downloading one.
+  if (locations.front().content_type == XContentType::kInstaller &&
+      AddTitleUpdate()) {
+    return;
+  }
   wxFileDialog picker(wxGetTopLevelParent(this), _("Select content packages"),
-                      wxString(), wxString(), _("All Files (*.*)|*.*"),
+                      wxString(), wxString(), _("All Files") + wxT("|*"),
                       wxFD_OPEN | wxFD_MULTIPLE | wxFD_FILE_MUST_EXIST);
   if (picker.ShowModal() != wxID_OK) {
     return;
@@ -758,18 +965,18 @@ void GameInfoPanel::ImportContent(
           wxString::Format(_("%s is a different kind of content."), name));
       continue;
     }
-    // A title update's header describes the release it patches rather than
-    // itself, so its version names that release the same way ours does. Media
-    // id cannot: a set has one per disc, and the update carries only the disc
-    // it was built against. An unknown on either side skips the check rather
-    // than refusing on missing information.
-    const uint32_t version =
-        header->content_metadata.execution_info.version_value;
-    if (data.content_type == XContentType::kInstaller && key_.version &&
-        version && version != key_.version) {
-      rejected.Add(wxString::Format(
-          _("%s is for a different release of this game."), name));
-      continue;
+    if (data.content_type == XContentType::kInstaller) {
+      const LibraryEntry* entry = Entry();
+      const wxString problem = CheckTitleUpdatePackage(
+          wxGetTopLevelParent(this), source, name,
+          header->content_metadata.execution_info.version_value,
+          entry && !entry->paths.empty() ? entry->default_path().path
+                                         : std::filesystem::path(),
+          key_.version);
+      if (!problem.empty()) {
+        rejected.Add(problem);
+        continue;
+      }
     }
 
     const auto root = profiles->GetProfileContentPath(
@@ -793,9 +1000,31 @@ void GameInfoPanel::ImportContent(
                  wxOK | wxICON_WARNING, wxGetTopLevelParent(this));
   }
   if (added) {
-    // Deferred: this runs from the Add button, which the rebuild destroys.
-    CallAfter([this]() { Rebuild(); });
+    Rebuild();
   }
+}
+
+bool GameInfoPanel::AddTitleUpdate() {
+  auto* profiles = profile_manager();
+  const LibraryEntry* entry = Entry();
+  if (!profiles || !entry || entry->paths.empty() ||
+      kernel::IsSystemTitle(key_.title_id)) {
+    return false;
+  }
+  const LibraryPath& disc = entry->default_path();
+  const auto release = LibraryTitleUpdateRelease(*entry, disc);
+  if (!release) {
+    return false;
+  }
+  const auto folder = profiles->GetProfileContentPath(0, release->title_id,
+                                                      XContentType::kInstaller);
+  if (ShowTitleUpdateDialog(
+          wxGetTopLevelParent(this), *release,
+          InstalledTitleUpdateNumber(folder, release->version), disc.path,
+          wxString::FromUTF8(entry->name), folder, /*at_launch=*/false)) {
+    Rebuild();
+  }
+  return true;
 }
 
 wxStaticText* GameInfoPanel::AddSectionHeader(
@@ -811,8 +1040,10 @@ wxStaticText* GameInfoPanel::AddSectionHeader(
   if (!import_locations.empty() && !open_path.empty()) {
     auto* add = new wxButton(parent, wxID_ANY, _("Add..."), wxDefaultPosition,
                              wxDefaultSize, wxBU_EXACTFIT);
+    // Deferred: a rebuild while its dialogs are open destroys this button.
     add->Bind(wxEVT_BUTTON, [this, import_locations](wxCommandEvent&) {
-      ImportContent(import_locations);
+      CallAfter(
+          [this, import_locations]() { ImportContent(import_locations); });
     });
     row->Add(add, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
   }

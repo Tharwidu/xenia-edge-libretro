@@ -10,6 +10,7 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 
 #include <algorithm>
+#include <atomic>
 #include <utility>
 #include <vector>
 
@@ -64,15 +65,16 @@ namespace xboxkrnl {
 //   stw r3, 0x160(r11)
 // }
 
+// A NtCreate* call on a name in use opens the object only with OBJ_OPENIF and
+// the same type, returning X_STATUS_OBJECT_NAME_EXISTS. Otherwise it fails with
+// a collision, or a type mismatch under OBJ_OPENIF, and writes handle 0.
+// X_STATUS_SUCCESS means the name is free to create.
 template <typename T>
-object_ref<T> LookupNamedObject(KernelState* kernel_state,
-                                uint32_t obj_attributes_ptr) {
-  // If the name exists and its type matches, we can return that (ref+1)
-  // with a success of NAME_EXISTS.
-  // If the name exists and its type doesn't match, we do NAME_COLLISION.
-  // Otherwise, we add like normal.
+X_STATUS OpenNamedObject(KernelState* kernel_state, uint32_t obj_attributes_ptr,
+                         xe::be<uint32_t>* handle_ptr) {
+  constexpr uint32_t kObjOpenIf = 0x80;
   if (!obj_attributes_ptr) {
-    return nullptr;
+    return X_STATUS_SUCCESS;
   }
   auto obj_attributes =
       kernel_state->memory()->TranslateVirtual<X_OBJECT_ATTRIBUTES*>(
@@ -80,21 +82,34 @@ object_ref<T> LookupNamedObject(KernelState* kernel_state,
   assert_true(obj_attributes->name_ptr != 0);
   auto name = util::TranslateAnsiStringAddress(kernel_state->memory(),
                                                obj_attributes->name_ptr);
-  if (!name.empty()) {
-    X_HANDLE handle = X_INVALID_HANDLE_VALUE;
-    X_RESULT result =
-        kernel_state->object_table()->GetObjectByName(name, &handle);
-    if (XSUCCEEDED(result)) {
-      // Found something! It's been retained, so return.
-      auto obj = kernel_state->object_table()->LookupObject<T>(handle);
-      if (obj) {
-        // The caller will do as it likes.
-        obj->ReleaseHandle();
-        return obj;
-      }
-    }
+  if (name.empty()) {
+    return X_STATUS_SUCCESS;
   }
-  return nullptr;
+  auto object_table = kernel_state->object_table();
+  X_HANDLE handle = X_INVALID_HANDLE_VALUE;
+  if (XFAILED(object_table->GetObjectByName(name, &handle))) {
+    return X_STATUS_SUCCESS;
+  }
+  const bool open_if = obj_attributes->attributes & kObjOpenIf;
+  auto object = object_table->LookupObject<XObject>(handle);
+  if (object && open_if && object->type() == T::kObjectType) {
+    // The lookup's handle reference is the caller's.
+    if (handle_ptr) {
+      *handle_ptr = handle;
+    } else {
+      object_table->ReleaseHandle(handle);
+    }
+    return X_STATUS_OBJECT_NAME_EXISTS;
+  }
+  object_table->ReleaseHandle(handle);
+  if (!object) {
+    return X_STATUS_SUCCESS;
+  }
+  if (handle_ptr) {
+    *handle_ptr = 0;
+  }
+  return open_if ? X_STATUS_OBJECT_TYPE_MISMATCH
+                 : X_STATUS_OBJECT_NAME_COLLISION;
 }
 
 inline const std::map<uint32_t, std::string> ex_thread_flag_map = {
@@ -247,17 +262,16 @@ dword_result_t NtResumeThread_entry(dword_t handle,
 }
 DECLARE_XBOXKRNL_EXPORT1(NtResumeThread, kThreading, kImplemented);
 
+// Returns the suspend count from before the resume.
 dword_result_t KeResumeThread_entry(pointer_t<X_KTHREAD> thread_ptr) {
-  X_STATUS result = X_STATUS_SUCCESS;
+  uint32_t previous_suspend_count = 0;
   auto thread = XObject::GetNativeObject<XThread>(kernel_state(), thread_ptr,
                                                   ThreadObject);
   if (thread) {
-    result = thread->Resume();
-  } else {
-    result = X_STATUS_INVALID_HANDLE;
+    thread->Resume(&previous_suspend_count);
   }
 
-  return result;
+  return previous_suspend_count;
 }
 DECLARE_XBOXKRNL_EXPORT1(KeResumeThread, kThreading, kImplemented);
 
@@ -273,31 +287,12 @@ dword_result_t NtSuspendThread_entry(dword_t handle,
     if (thread->type() == XObject::Type::Thread) {
       auto current_pcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
 
-#if XE_PLATFORM_WIN32
       if (current_pcr->prcb_data.current_thread == thread->guest_object() ||
           !thread->guest_object<X_KTHREAD>()->terminated) {
         result = thread->Suspend(&suspend_count);
       } else {
         return X_STATUS_THREAD_IS_TERMINATING;
       }
-#else
-      // Handle self-suspension specially to avoid deadlock.
-      if (!thread->guest_object<X_KTHREAD>()->terminated) {
-        bool is_self_suspend =
-            (current_pcr->prcb_data.current_thread == thread->guest_object());
-
-        if (is_self_suspend) {
-          XELOGD("Thread {:X} self-suspending", thread->handle());
-          suspend_count = thread->SelfSuspend();
-          result = X_STATUS_SUCCESS;
-          XELOGD("Thread {:X} resumed", thread->handle());
-        } else {
-          result = thread->Suspend(&suspend_count);
-        }
-      } else {
-        return X_STATUS_THREAD_IS_TERMINATING;
-      }
-#endif
     } else {
       return X_STATUS_OBJECT_TYPE_MISMATCH;
     }
@@ -305,7 +300,8 @@ dword_result_t NtSuspendThread_entry(dword_t handle,
     return X_STATUS_INVALID_HANDLE;
   }
 
-  if (suspend_count_ptr) {
+  // A failed suspend leaves the count unwritten.
+  if (suspend_count_ptr && XSUCCEEDED(result)) {
     *suspend_count_ptr = suspend_count;
   }
 
@@ -497,9 +493,10 @@ dword_result_t KeDelayExecutionThread_entry(dword_t processor_mode,
                                             lpqword_t interval_ptr,
                                             const ppc_context_t& context) {
   SCOPE_profile_cpu_i("guestsync", "KeDelayExecutionThread");
+  // The kernel reads the interval unconditionally, so a null one faults on the
+  // console. Yield rather than crash the host.
   uint64_t interval = interval_ptr ? static_cast<uint64_t>(*interval_ptr) : 0u;
-  return KeDelayExecutionThread(processor_mode, alertable,
-                                interval_ptr ? &interval : nullptr, context);
+  return KeDelayExecutionThread(processor_mode, alertable, &interval, context);
 }
 DECLARE_XBOXKRNL_EXPORT3(KeDelayExecutionThread, kThreading, kImplemented,
                          kBlocking, kHighFrequency);
@@ -507,7 +504,7 @@ DECLARE_XBOXKRNL_EXPORT3(KeDelayExecutionThread, kThreading, kImplemented,
 dword_result_t NtYieldExecution_entry() {
   SCOPE_profile_cpu_i("guestsync", "NtYieldExecution");
   xeProcessKernelApcs(nullptr);
-  if (GuestScheduler::enabled() && XThread::GetCurrentFiberThread()) {
+  if (XThread::GetCurrentFiberThread()) {
     // NT reports whether anything else ran. Guests fall back to an alertable
     // sleep on no-yield, which is where their pending APCs get pumped.
     if (!kernel_state()->guest_scheduler()->YieldExecution(true)) {
@@ -600,6 +597,11 @@ void KeInitializeEvent_entry(pointer_t<X_KEVENT> event_ptr, dword_t event_type,
 DECLARE_XBOXKRNL_EXPORT1(KeInitializeEvent, kThreading, kImplemented);
 
 uint32_t xeKeSetEvent(X_KEVENT* event_ptr, uint32_t increment, uint32_t wait) {
+  int32_t old_signal_state;
+  if (XObject::TrySetUnwrappedEvent(kernel_state(), event_ptr,
+                                    &old_signal_state)) {
+    return old_signal_state;
+  }
   auto ev = XObject::GetNativeObject<XEvent>(kernel_state(), event_ptr,
                                              event_ptr->header.type);
   if (!ev) {
@@ -646,18 +648,10 @@ dword_result_t NtCreateEvent_entry(
     lpdword_t handle_ptr, pointer_t<X_OBJECT_ATTRIBUTES> obj_attributes_ptr,
     dword_t event_type, dword_t initial_state) {
   // Check for an existing timer with the same name.
-  auto existing_object =
-      LookupNamedObject<XEvent>(kernel_state(), obj_attributes_ptr);
-  if (existing_object) {
-    if (existing_object->type() == XObject::Type::Event) {
-      if (handle_ptr) {
-        existing_object->RetainHandle();
-        *handle_ptr = existing_object->handle();
-      }
-      return X_STATUS_OBJECT_NAME_EXISTS;
-    } else {
-      return X_STATUS_INVALID_HANDLE;
-    }
+  if (X_STATUS result = OpenNamedObject<XEvent>(kernel_state(),
+                                                obj_attributes_ptr, handle_ptr);
+      result != X_STATUS_SUCCESS) {
+    return result;
   }
 
   auto ev = object_ref<XEvent>(new XEvent(kernel_state()));
@@ -759,6 +753,7 @@ DECLARE_XBOXKRNL_EXPORT2(NtClearEvent, kThreading, kImplemented,
 // https://msdn.microsoft.com/en-us/library/windows/hardware/ff552150(v=vs.85).aspx
 void KeInitializeSemaphore_entry(pointer_t<X_KSEMAPHORE> semaphore_ptr,
                                  dword_t count, dword_t limit) {
+  semaphore_ptr.Zero();
   semaphore_ptr->header.type = SemaphoreObject;
   semaphore_ptr->header.signal_state = (uint32_t)count;
   semaphore_ptr->limit = (uint32_t)limit;
@@ -800,18 +795,10 @@ dword_result_t NtCreateSemaphore_entry(
     lpdword_t handle_ptr, pointer_t<X_OBJECT_ATTRIBUTES> obj_attributes_ptr,
     dword_t count, dword_t limit) {
   // Check for an existing semaphore with the same name.
-  auto existing_object =
-      LookupNamedObject<XSemaphore>(kernel_state(), obj_attributes_ptr);
-  if (existing_object) {
-    if (existing_object->type() == XObject::Type::Semaphore) {
-      if (handle_ptr) {
-        existing_object->RetainHandle();
-        *handle_ptr = existing_object->handle();
-      }
-      return X_STATUS_OBJECT_NAME_EXISTS;
-    } else {
-      return X_STATUS_INVALID_HANDLE;
-    }
+  if (X_STATUS result = OpenNamedObject<XSemaphore>(
+          kernel_state(), obj_attributes_ptr, handle_ptr);
+      result != X_STATUS_SUCCESS) {
+    return result;
   }
 
   auto sem = object_ref<XSemaphore>(new XSemaphore(kernel_state()));
@@ -845,6 +832,7 @@ dword_result_t NtReleaseSemaphore_entry(dword_t sem_handle,
   auto sem =
       kernel_state()->object_table()->LookupObject<XSemaphore>(sem_handle);
   if (sem) {
+    sem->SyncFromGuest();
     bool success =
         sem->ReleaseSemaphore((int32_t)release_count, &previous_count);
     if (!success) {
@@ -858,7 +846,7 @@ dword_result_t NtReleaseSemaphore_entry(dword_t sem_handle,
   } else {
     result = X_STATUS_INVALID_HANDLE;
   }
-  if (previous_count_ptr) {
+  if (previous_count_ptr && XSUCCEEDED(result)) {
     *previous_count_ptr = (uint32_t)previous_count;
   }
 
@@ -871,18 +859,10 @@ dword_result_t NtCreateMutant_entry(
     lpdword_t handle_out, pointer_t<X_OBJECT_ATTRIBUTES> obj_attributes,
     dword_t initial_owner) {
   // Check for an existing timer with the same name.
-  auto existing_object = LookupNamedObject<XMutant>(
-      kernel_state(), obj_attributes.guest_address());
-  if (existing_object) {
-    if (existing_object->type() == XObject::Type::Mutant) {
-      if (handle_out) {
-        existing_object->RetainHandle();
-        *handle_out = existing_object->handle();
-      }
-      return X_STATUS_OBJECT_NAME_EXISTS;
-    } else {
-      return X_STATUS_INVALID_HANDLE;
-    }
+  if (X_STATUS result = OpenNamedObject<XMutant>(
+          kernel_state(), obj_attributes.guest_address(), handle_out);
+      result != X_STATUS_SUCCESS) {
+    return result;
   }
 
   auto mutant = object_ref<XMutant>(new XMutant(kernel_state()));
@@ -925,26 +905,22 @@ dword_result_t NtReleaseMutant_entry(dword_t mutant_handle,
 
   return result;
 }
-DECLARE_XBOXKRNL_EXPORT1(NtReleaseMutant, kThreading, kImplemented);
+DECLARE_XBOXKRNL_EXPORT2(NtReleaseMutant, kThreading, kImplemented,
+                         kHighFrequency);
 
 dword_result_t NtCreateTimer_entry(
     lpdword_t handle_ptr, pointer_t<X_OBJECT_ATTRIBUTES> obj_attributes_ptr,
     dword_t timer_type) {
   // timer_type = NotificationTimer (0) or SynchronizationTimer (1)
+  if (timer_type > 1) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
 
   // Check for an existing timer with the same name.
-  auto existing_object =
-      LookupNamedObject<XTimer>(kernel_state(), obj_attributes_ptr);
-  if (existing_object) {
-    if (existing_object->type() == XObject::Type::Timer) {
-      if (handle_ptr) {
-        existing_object->RetainHandle();
-        *handle_ptr = existing_object->handle();
-      }
-      return X_STATUS_OBJECT_NAME_EXISTS;
-    } else {
-      return X_STATUS_INVALID_HANDLE;
-    }
+  if (X_STATUS result = OpenNamedObject<XTimer>(kernel_state(),
+                                                obj_attributes_ptr, handle_ptr);
+      result != X_STATUS_SUCCESS) {
+    return result;
   }
 
   auto timer = object_ref<XTimer>(new XTimer(kernel_state()));
@@ -994,21 +970,17 @@ dword_result_t NtSetTimerEx_entry(dword_t timer_handle, lpqword_t due_time_ptr,
 DECLARE_XBOXKRNL_EXPORT1(NtSetTimerEx, kThreading, kImplemented);
 
 dword_result_t NtCancelTimer_entry(dword_t timer_handle,
-                                   lpdword_t current_state_ptr) {
-  X_STATUS result = X_STATUS_SUCCESS;
-
+                                   pointer_t<uint8_t> current_state_ptr) {
   auto timer =
       kernel_state()->object_table()->LookupObject<XTimer>(timer_handle);
-  if (timer) {
-    result = timer->Cancel();
-  } else {
-    result = X_STATUS_INVALID_HANDLE;
+  if (!timer) {
+    return X_STATUS_INVALID_HANDLE;
   }
+  // The BOOLEAN signal state, which cancelling leaves as it is.
   if (current_state_ptr) {
-    *current_state_ptr = 0;
+    *current_state_ptr = timer->IsSignaled() ? 1 : 0;
   }
-
-  return result;
+  return timer->Cancel();
 }
 DECLARE_XBOXKRNL_EXPORT1(NtCancelTimer, kThreading, kImplemented);
 
@@ -1016,6 +988,9 @@ uint32_t xeKeWaitForSingleObject(void* object_ptr, uint32_t wait_reason,
                                  uint32_t processor_mode, uint32_t alertable,
                                  uint64_t* timeout_ptr) {
   xeProcessKernelApcs(nullptr);
+  if (XObject::TryWaitUnwrappedEvent(kernel_state(), object_ptr)) {
+    return X_STATUS_SUCCESS;
+  }
   auto object = XObject::GetNativeObject<XObject>(kernel_state(), object_ptr);
 
   if (!object) {
@@ -1055,6 +1030,8 @@ uint32_t NtWaitForSingleObjectEx(uint32_t object_handle, uint32_t wait_mode,
   auto object =
       kernel_state()->object_table()->LookupObject<XObject>(object_handle);
   if (object) {
+    // The guest can write to the header of an object it waits on by handle.
+    object->SyncFromGuest();
     uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
     result =
         object->Wait(3, wait_mode, alertable, timeout_ptr ? &timeout : nullptr);
@@ -1151,7 +1128,19 @@ uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, xe::be<uint32_t>* handles,
       if (!object) {
         return X_STATUS_INVALID_PARAMETER;
       }
+      object->SyncFromGuest();
       objects[n] = std::move(object);
+    }
+  }
+
+  // A wait for all can't name an object twice, by any handle.
+  if (wait_type == X_KWAIT_REASON::WaitAll) {
+    for (uint32_t i = 0; i < count; i++) {
+      for (uint32_t j = i + 1; j < count; j++) {
+        if (objects[i].get() == objects[j].get()) {
+          return X_STATUS_INVALID_PARAMETER_MIX;
+        }
+      }
     }
   }
 
@@ -1198,6 +1187,8 @@ dword_result_t NtSignalAndWaitForSingleObjectEx_entry(dword_t signal_handle,
       kernel_state()->object_table()->LookupObject<XObject>(wait_handle, true);
   global_critical_region::mutex().unlock();
   if (signal_object && wait_object) {
+    signal_object->SyncFromGuest();
+    wait_object->SyncFromGuest();
     uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
     result = XObject::SignalAndWait(signal_object.get(), wait_object.get(), 3,
                                     wait_mode, alertable,
@@ -1237,11 +1228,10 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
   // Lock.
   while (
       !xe::atomic_cas(0, xe::byte_swap(our_pcr), &lock->prcb_of_owner.value)) {
-    // Under the cooperative scheduler the holder may be a fiber queued behind
-    // us on this dispatch thread, so it can only run if we yield the fiber. A
-    // holder on another dispatch thread runs there. Like the console at
-    // DISPATCH_LEVEL, this spins until it releases and yields only the host
-    // thread.
+    // The holder may be a fiber queued behind us on this dispatch thread, so
+    // it can only run if we yield the fiber. A holder on another dispatch
+    // thread runs there. Like the console at DISPATCH_LEVEL, this spins until
+    // it releases and yields only the host thread.
     if (XThread::GetCurrentFiberThread()) {
       uint32_t owner_pcr_be = lock->prcb_of_owner.value;
       if (!owner_pcr_be) {
@@ -1267,26 +1257,7 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
       GuestScheduler::SpinYield();
       continue;
     }
-    // On real hardware, threads sharing a Xenon HW thread are serialized by
-    // the kernel scheduler — the spinner would be preempted within one
-    // timeslice (~1ms) so the holder can make progress.  In the naive
-    // host-thread model both threads run truly in parallel, so the spinner
-    // can burn its entire host quantum without giving the holder a chance.
-    //
-    // Check whether the lock holder is assigned to the same guest CPU as us.
-    // If so, yield the host thread aggressively (Sleep(0)) to force a host
-    // context switch and give the holder a chance to run and release.
-    // The relationship is stable — affinity doesn't change while a thread
-    // holds a spinlock — so one check per contention episode is sufficient.
-    uint32_t owner_pcr_be = lock->prcb_of_owner.value;
-    if (owner_pcr_be) {
-      uint32_t owner_pcr = xe::byte_swap(owner_pcr_be);
-      auto* owner_kpcr = ctx->TranslateVirtual<X_KPCR*>(owner_pcr);
-      if (owner_kpcr->prcb_data.current_cpu == our_cpu) {
-        xe::threading::Sleep(std::chrono::milliseconds(0));
-        continue;
-      }
-    }
+    // A host-routine thread never shares its host thread with the holder.
     xe::threading::MaybeYield();
   }
 
@@ -1317,9 +1288,19 @@ void xeKeKfReleaseSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
   }
 }
 
+// Lowering IRQL below APC_LEVEL delivers a suspend the raise held off.
+static void DeliverSuspendOnLowerIrql(uint32_t new_irql) {
+  if (new_irql < 1) {
+    if (XThread* self = XThread::GetCurrentFiberThread()) {
+      self->DeliverPendingSuspend();
+    }
+  }
+}
+
 void KfReleaseSpinLock_entry(pointer_t<X_KSPINLOCK> lock_ptr, dword_t old_irql,
                              const ppc_context_t& ppc_ctx) {
   xeKeKfReleaseSpinLock(ppc_ctx, lock_ptr, old_irql, true);
+  DeliverSuspendOnLowerIrql(old_irql);
 }
 
 DECLARE_XBOXKRNL_EXPORT2(KfReleaseSpinLock, kThreading, kImplemented,
@@ -1334,9 +1315,8 @@ DECLARE_XBOXKRNL_EXPORT3(KeAcquireSpinLockAtRaisedIrql, kThreading,
 
 dword_result_t KeTryToAcquireSpinLockAtRaisedIrql_entry(
     pointer_t<X_KSPINLOCK> lock_ptr, const ppc_context_t& ppc_ctx) {
-  // Lock.
+  // A lock that's held, even by this processor, is refused with 0.
   auto lock = reinterpret_cast<uint32_t*>(lock_ptr.host_address());
-  assert_true(lock_ptr->prcb_of_owner != static_cast<uint32_t>(ppc_ctx->r[13]));
   PrefetchForCAS(lock);
   if (!ppc_ctx->processor->GuestAtomicCAS32(
           ppc_ctx, 0, static_cast<uint32_t>(ppc_ctx->r[13]),
@@ -1392,13 +1372,13 @@ void xeKfLowerIrql(PPCContext* ctx, unsigned char new_irql) {
   }
   kpcr->current_irql = new_irql;
   if (new_irql < 2) {
-    // the called function does a ton of other stuff including changing the
-    // irql and interrupt_related
+    xeRunPendingDpcs(ctx);
   }
 }
 // irql is supposed to be per thread afaik...
 void KfLowerIrql_entry(dword_t new_irql, const ppc_context_t& ctx) {
   xeKfLowerIrql(ctx, static_cast<unsigned char>(new_irql));
+  DeliverSuspendOnLowerIrql(new_irql);
 }
 DECLARE_XBOXKRNL_EXPORT2(KfLowerIrql, kThreading, kImplemented, kHighFrequency);
 
@@ -1457,14 +1437,9 @@ uint32_t xeInsertQueueApcAndWake(XThread* thread, XAPC* apc, uint32_t arg1,
   if (!xeKeInsertQueueApc(apc, arg1, arg2, 0, context)) {
     return 0;
   }
-  // Awaken a sleeping alertable thread to process real apcs. A host thread gets
-  // a no-op user callback to break its wait, a fiber gets a scheduler poke so
-  // its alertable poll re-runs.
-  if (thread->thread()) {
-    thread->thread()->QueueUserCallback([]() {});
-  } else {
-    context->kernel_state->guest_scheduler()->WakeAll();
-  }
+  // Pokes the scheduler so an alertable fiber's poll re-runs. A host-routine
+  // thread takes the APC at its next wait.
+  context->kernel_state->guest_scheduler()->WakeAll();
   return 1;
 }
 dword_result_t NtQueueApcThread_entry(dword_t thread_handle,
@@ -1495,10 +1470,9 @@ static bool ProcessApcList(PPCContext* ctx, X_KTHREAD* current_thread,
   ctx->r[1] = old_stack_pointer - 32;
 
   while (!apc_queue.empty(ctx)) {
-    uint32_t apc_ptr = apc_queue.flink_ptr;
-
     XAPC* apc = apc_queue.ListEntryObject(
-        ctx->TranslateVirtual<X_LIST_ENTRY*>(apc_ptr));
+        ctx->TranslateVirtual<X_LIST_ENTRY*>(apc_queue.flink_ptr));
+    uint32_t apc_ptr = ctx->HostToGuestVirtual(apc);
 
     uint8_t* scratch_ptr = ctx->TranslateVirtual(scratch_address);
     xe::store_and_swap<uint32_t>(scratch_ptr + 0, apc->normal_routine);
@@ -1566,20 +1540,22 @@ bool xeProcessKernelApcs(PPCContext* ctx) {
   }
   auto kpcr = ctx->TranslateVirtualGPR<X_KPCR*>(ctx->r[13]);
   auto current_thread = ctx->TranslateVirtual(kpcr->prcb_data.current_thread);
+  bool delivered = false;
   // Masked at APC_LEVEL and above or in a critical region, and never nested.
-  if (kpcr->current_irql >= 1 || current_thread->apc_disable_count ||
-      current_thread->executing_kernel_apc) {
-    return false;
+  if (kpcr->current_irql < 1 && !current_thread->apc_disable_count &&
+      !current_thread->executing_kernel_apc &&
+      !current_thread->apc_lists[0].empty(ctx)) {
+    current_thread->executing_kernel_apc = 1;
+    delivered = ProcessApcList(ctx, current_thread, 0);
+    if (delivered) {
+      XELOGD("xeProcessKernelApcs: delivered");
+    }
+    current_thread->executing_kernel_apc = 0;
   }
-  if (current_thread->apc_lists[0].empty(ctx)) {
-    return false;
+  // A suspend is a kernel APC under the same mask.
+  if (XThread* self = XThread::GetCurrentFiberThread()) {
+    delivered |= self->DeliverPendingSuspend();
   }
-  current_thread->executing_kernel_apc = 1;
-  bool delivered = ProcessApcList(ctx, current_thread, 0);
-  if (delivered) {
-    XELOGD("xeProcessKernelApcs: delivered");
-  }
-  current_thread->executing_kernel_apc = 0;
   return delivered;
 }
 
@@ -1724,7 +1700,19 @@ uint32_t xeKeInsertQueueApc(XAPC* apc, uint32_t arg1, uint32_t arg2,
 dword_result_t KeInsertQueueApc_entry(pointer_t<XAPC> apc, lpvoid_t arg1,
                                       lpvoid_t arg2, dword_t priority_increment,
                                       const ppc_context_t& context) {
-  return xeKeInsertQueueApc(apc, arg1, arg2, priority_increment, context);
+  auto kpcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
+  const bool kernel_apc_to_self =
+      apc->apc_mode == 0 &&
+      context->TranslateVirtual<X_KTHREAD*>(apc->thread_ptr) ==
+          context->TranslateVirtual(kpcr->prcb_data.current_thread);
+  uint32_t result =
+      xeKeInsertQueueApc(apc, arg1, arg2, priority_increment, context);
+  // Lowering IRQL as the APC lock is released runs a kernel APC queued to this
+  // thread.
+  if (result && kernel_apc_to_self) {
+    xeProcessKernelApcs(context);
+  }
+  return result;
 }
 DECLARE_XBOXKRNL_EXPORT1(KeInsertQueueApc, kThreading, kImplemented);
 
@@ -1770,10 +1758,14 @@ void KeInitializeDpc_entry(pointer_t<XDPC> dpc, lpvoid_t routine,
 }
 DECLARE_XBOXKRNL_EXPORT2(KeInitializeDpc, kThreading, kImplemented, kSketchy);
 
-// DPCs queued while a DPC routine runs, with the guest thread running it, as
-// {thread id, DPC}. They run after it returns, as the console drains its DPC
-// queue, instead of nesting. Guarded with the global lock.
+// DPCs queued while a DPC routine runs or at DISPATCH_LEVEL and above, with
+// the guest thread that queued them, as {thread id, DPC}. They run once the
+// routine returns or the thread's IRQL drops below DISPATCH_LEVEL, as the
+// console drains its DPC queue, instead of nesting. Guarded with the global
+// lock.
 static std::vector<std::pair<uint32_t, uint32_t>> deferred_dpcs;
+// Lets an IRQL drop skip the lock when nothing waits.
+static std::atomic<uint32_t> deferred_dpc_count{0};
 
 static bool IsDeferredDpc(uint32_t dpc_ptr) {
   return std::find_if(deferred_dpcs.begin(), deferred_dpcs.end(),
@@ -1814,19 +1806,48 @@ void xeRunDeferredDpcs(PPCContext* ctx) {
       }
       dpc_ptr = it->second;
       deferred_dpcs.erase(it);
+      --deferred_dpc_count;
     }
     auto dpc = kernel_memory()->TranslateVirtual<XDPC*>(dpc_ptr);
     xeRunDpc(ctx, dpc_ptr, dpc->arg1, dpc->arg2);
   }
 }
 
+void xeRunPendingDpcs(PPCContext* ctx) {
+  if (!deferred_dpc_count.load(std::memory_order_relaxed)) {
+    return;
+  }
+  auto kpcr = ctx->TranslateVirtualGPR<X_KPCR*>(ctx->r[13]);
+  if (kpcr->prcb_data.dpc_active || kpcr->current_irql >= 2) {
+    return;
+  }
+  {
+    auto global_lock = xe::global_critical_region::AcquireDirect();
+    if (std::none_of(deferred_dpcs.begin(), deferred_dpcs.end(),
+                     [ctx](const auto& deferred) {
+                       return deferred.first == ctx->thread_id;
+                     })) {
+      return;
+    }
+  }
+  DPCImpersonationScope dpc_scope{};
+  kernel_state()->BeginDPCImpersonation(ctx, dpc_scope);
+  xeRunDeferredDpcs(ctx);
+  kernel_state()->EndDPCImpersonation(ctx, dpc_scope);
+}
+
+void xeDiscardDeferredDpcs(uint32_t thread_id) {
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  deferred_dpc_count -= static_cast<uint32_t>(
+      std::erase_if(deferred_dpcs, [thread_id](const auto& deferred) {
+        return deferred.first == thread_id;
+      }));
+}
+
 dword_result_t KeInsertQueueDpc_entry(pointer_t<XDPC> dpc, dword_t arg1,
                                       dword_t arg2) {
-  uint32_t list_entry_ptr = dpc.guest_address() + 4;
-
   // Lock dispatcher.
   auto global_lock = xe::global_critical_region::AcquireDirect();
-  auto dpc_list = kernel_state()->dpc_list();
 
   // A DPC still waiting to run is not queued again.
   if (IsDeferredDpc(dpc.guest_address())) {
@@ -1838,8 +1859,7 @@ dword_result_t KeInsertQueueDpc_entry(pointer_t<XDPC> dpc, dword_t arg1,
   // stand in for it.
   auto thread = XThread::GetCurrentThread();
   const uint8_t desired_cpu = dpc->desired_cpu_number;
-  if (dpc->routine && thread && desired_cpu && desired_cpu <= 6 &&
-      GuestScheduler::enabled()) {
+  if (dpc->routine && thread && desired_cpu && desired_cpu <= 6) {
     auto ppc_context = thread->thread_state()->context();
     auto kpcr = ppc_context->TranslateVirtualGPR<X_KPCR*>(ppc_context->r[13]);
     if (desired_cpu - 1 != kpcr->prcb_data.current_cpu ||
@@ -1860,8 +1880,6 @@ dword_result_t KeInsertQueueDpc_entry(pointer_t<XDPC> dpc, dword_t arg1,
   dpc->arg1 = (uint32_t)arg1;
   dpc->arg2 = (uint32_t)arg2;
 
-  dpc_list->Insert(list_entry_ptr);
-
   // Otherwise it runs inline on the calling thread: it targets the calling
   // processor, or no scheduler can run it elsewhere.
   uint32_t routine = dpc->routine;
@@ -1873,9 +1891,12 @@ dword_result_t KeInsertQueueDpc_entry(pointer_t<XDPC> dpc, dword_t arg1,
 
       // Inside a DPC routine (reentrant KeInsertQueueDpc), the DPC waits
       // for the running one to return. A routine that queues itself again
-      // would otherwise recurse until the host stack overflows.
-      if (kpcr->prcb_data.dpc_active) {
+      // would otherwise recurse until the host stack overflows. At
+      // DISPATCH_LEVEL or above it waits for the IRQL to drop, as the caller
+      // may hold a spinlock the routine takes.
+      if (kpcr->prcb_data.dpc_active || kpcr->current_irql >= 2) {
         deferred_dpcs.emplace_back(ppc_context->thread_id, dpc.guest_address());
+        ++deferred_dpc_count;
         return 1;
       }
 
@@ -1890,17 +1911,11 @@ dword_result_t KeInsertQueueDpc_entry(pointer_t<XDPC> dpc, dword_t arg1,
 }
 DECLARE_XBOXKRNL_EXPORT2(KeInsertQueueDpc, kThreading, kImplemented, kSketchy);
 
+// Whether the DPC was still waiting to run.
 dword_result_t KeRemoveQueueDpc_entry(pointer_t<XDPC> dpc) {
   bool result = false;
 
-  uint32_t list_entry_ptr = dpc.guest_address() + 4;
-
   auto global_lock = xe::global_critical_region::AcquireDirect();
-  auto dpc_list = kernel_state()->dpc_list();
-  if (dpc_list->IsQueued(list_entry_ptr)) {
-    dpc_list->Remove(list_entry_ptr);
-    result = true;
-  }
   if (kernel_state()->RemoveDpc(dpc.guest_address())) {
     result = true;
   }
@@ -1910,6 +1925,7 @@ dword_result_t KeRemoveQueueDpc_entry(pointer_t<XDPC> dpc) {
   for (auto it = deferred_dpcs.begin(); it != deferred_dpcs.end(); ++it) {
     if (it->second == dpc.guest_address()) {
       deferred_dpcs.erase(it);
+      --deferred_dpc_count;
       result = true;
       break;
     }
@@ -2031,6 +2047,8 @@ void ExReleaseReadWriteLock_entry(pointer_t<X_ERWLOCK> lock_ptr,
   }
 
   if (!lock_ptr->readers_entry_count) {
+    // The exclusive owner is releasing, so hand the lock to the waiting
+    // readers, or else to a waiting writer.
     auto readers_waiting_count = lock_ptr->readers_waiting_count;
     if (readers_waiting_count) {
       lock_ptr->readers_waiting_count = 0;
@@ -2040,10 +2058,8 @@ void ExReleaseReadWriteLock_entry(pointer_t<X_ERWLOCK> lock_ptr,
                            readers_waiting_count, 0);
       return;
     }
-  }
-
-  auto readers_entry_count = --lock_ptr->readers_entry_count;
-  if (readers_entry_count) {
+  } else if (--lock_ptr->readers_entry_count) {
+    // Other readers still hold the lock.
     xeKeKfReleaseSpinLock(ppc_context, &lock_ptr->spin_lock, old_irql);
     return;
   }
@@ -2222,6 +2238,34 @@ dword_result_t KeCancelTimer_entry(pointer_t<X_KTIMER> timer) {
   return was_set;
 }
 DECLARE_XBOXKRNL_EXPORT1(KeCancelTimer, kThreading, kImplemented);
+
+dword_result_t KeSetTimer_entry(pointer_t<X_KTIMER> timer, qword_t due_time,
+                                pointer_t<XDPC> dpc) {
+  return KeSetTimerEx_entry(timer, due_time, 0, dpc);
+}
+DECLARE_XBOXKRNL_EXPORT1(KeSetTimer, kThreading, kImplemented);
+
+void KeInitializeMutant_entry(pointer_t<X_KMUTANT> mutant,
+                              dword_t initial_owner) {
+  mutant.Zero();
+  mutant->header.type = X_OBJECT_TYPES::MutantObject;
+  mutant->header.signal_state = initial_owner ? 0 : 1;
+  // Created now so an initial owner is the calling thread.
+  XObject::GetNativeObject<XMutant>(kernel_state(), mutant);
+}
+DECLARE_XBOXKRNL_EXPORT1(KeInitializeMutant, kThreading, kImplemented);
+
+// Returns the previous signal state.
+dword_result_t KeReleaseMutant_entry(pointer_t<X_KMUTANT> mutant,
+                                     dword_t priority_increment,
+                                     dword_t abandon, dword_t wait) {
+  const int32_t previous = int32_t(uint32_t(mutant->header.signal_state));
+  if (auto native = XObject::GetNativeObject<XMutant>(kernel_state(), mutant)) {
+    native->ReleaseMutant(priority_increment, !!abandon, !!wait);
+  }
+  return previous;
+}
+DECLARE_XBOXKRNL_EXPORT1(KeReleaseMutant, kThreading, kImplemented);
 
 }  // namespace xboxkrnl
 }  // namespace kernel

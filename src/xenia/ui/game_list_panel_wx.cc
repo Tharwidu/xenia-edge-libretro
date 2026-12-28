@@ -18,6 +18,7 @@
 
 #include <wx/button.h>
 #include <wx/choice.h>
+#include <wx/config.h>
 #include <wx/dcclient.h>
 #include <wx/dcmemory.h>
 #include <wx/filedlg.h>
@@ -25,6 +26,7 @@
 #include <wx/image.h>
 #include <wx/menu.h>
 #include <wx/msgdlg.h>
+#include <wx/settings.h>
 #include <wx/sizer.h>
 #include <wx/splitter.h>
 #include <wx/stattext.h>
@@ -49,15 +51,51 @@ namespace app {
 
 namespace {
 
-// Card art edge in logical DIPs at 96 DPI; the constructor converts to device
-// pixels via FromDIP() for the current monitor. Stored art is 64x64, so this
-// upscales.
+// Card art edge in logical DIPs at 96 DPI, which SetCardLayout converts to
+// device pixels for the current monitor. Stored art is 64x64 so this upscales.
 constexpr int kCardArtSize = 96;
+// Cards once a game has cover art, in the shape of the 219x300 covers.
+constexpr int kCoverCardWidth = 148;
+constexpr int kCoverCardHeight = 203;
+
+// `art` centered on a card of `size`.
+wxBitmap CenteredOnCard(const wxBitmap& art, const wxSize& size) {
+  wxBitmap card(size, 32);
+  wxMemoryDC dc(card);
+  dc.SetBackground(wxBrush(wxColour(40, 40, 40)));
+  dc.Clear();
+  dc.DrawBitmap(art, (size.x - art.GetWidth()) / 2,
+                (size.y - art.GetHeight()) / 2, true);
+  dc.SelectObject(wxNullBitmap);
+  return card;
+}
 
 // Arrows are glyphs, not prose, so they stay out of the catalog.
 wxString SortArrow(bool descending) {
   return wxString::FromUTF8(descending ? "\xe2\x86\x93" : "\xe2\x86\x91");
 }
+
+// The sort lives in the wx config next to the other UI state that survives
+// restarts, like the window geometry and the toolbar.
+constexpr char kSortKeyConfigKey[] = "/ui/game_list_sort";
+constexpr char kSortDescendingConfigKey[] = "/ui/game_list_sort_descending";
+
+struct SortOption {
+  GameListPanel::SortKey key;
+  const char* config_name;
+  const char* label;
+  bool default_descending;
+};
+
+// In picker order.
+constexpr SortOption kSortOptions[] = {
+    {GameListPanel::SortKey::kLastPlayed, "last_played",
+     wxTRANSLATE("Last Played"), true},
+    {GameListPanel::SortKey::kTitle, "title", wxTRANSLATE("Title"), false},
+    {GameListPanel::SortKey::kStatus, "status", wxTRANSLATE("Status"), false},
+    {GameListPanel::SortKey::kPlayersOnline, "players_online",
+     wxTRANSLATE("Players Online"), true},
+};
 
 std::string ToLower(std::string_view s) {
   std::string out(s);
@@ -119,32 +157,51 @@ GameListPanel::GameListPanel(wxWindow* parent, EmulatorWindow* emulator_window)
     search_->SetFont(f);
   }
 
+  // Start from the sort the user last chose.
+  size_t sort_index = 0;
+  if (auto* config = wxConfigBase::Get()) {
+    wxString name;
+    if (config->Read(kSortKeyConfigKey, &name)) {
+      for (size_t i = 0; i < std::size(kSortOptions); ++i) {
+        if (name == kSortOptions[i].config_name) {
+          sort_index = i;
+        }
+      }
+    }
+    config->Read(kSortDescendingConfigKey, &sort_descending_);
+  }
+  sort_key_ = kSortOptions[sort_index].key;
+
   sort_choice_ = new wxChoice(list_side_, wxID_ANY);
-  sort_choice_->Append(_("Last Played"));
-  sort_choice_->Append(_("Title"));
-  sort_choice_->Append(_("Status"));
-  sort_choice_->SetSelection(0);
+  for (const auto& option : kSortOptions) {
+    sort_choice_->Append(wxGetTranslation(option.label));
+  }
+  sort_choice_->SetSelection(static_cast<int>(sort_index));
   sort_dir_button_ =
       new wxButton(list_side_, wxID_ANY, SortArrow(sort_descending_),
                    wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT);
   sort_dir_button_->SetToolTip(_("Reverse the sort order"));
 
-  // Card art is expressed in logical DIPs; the grid draws bitmaps at device
-  // resolution, so everything downstream of here builds them at scale 1.
-  icon_size_px_ = FromDIP(kCardArtSize);
-  not_played_placeholder_ =
-      ui::MakeTextPlaceholder(_("Not\nplayed"), icon_size_px_, 1.0)
-          .GetBitmap(wxSize(icon_size_px_, icon_size_px_));
-  const int ball_size_px = std::max(FromDIP(10), icon_size_px_ / 5);
-  for (size_t i = 0; i < compat_balls_.size(); ++i) {
-    compat_balls_[i] =
-        MakeCompatBall(static_cast<CompatState>(i), ball_size_px);
-  }
-
-  grid_ = new ui::GameGrid(list_side_, icon_size_px_);
-  grid_->SetPlaceholder(not_played_placeholder_);
+  grid_ =
+      new ui::GameGrid(list_side_, FromDIP(wxSize(kCardArtSize, kCardArtSize)));
+  SetCardLayout(false);
   grid_->SetMinSize(wxSize(0, 0));
-  grid_->SetSelectionChangedCallback([this]() { OnSelectionChanged(); });
+  grid_->SetSelectionChangedCallback(
+      [this](bool clicked) { OnSelectionChanged(clicked); });
+  pane_open_timer_.Bind(wxEVT_TIMER,
+                        [this](wxTimerEvent&) { RefreshInfoPane(); });
+  // Cards are made in idle time, which comes only once the window's messages
+  // are handled, so the window keeps answering them while a long list loads.
+  SetExtraStyle(GetExtraStyle() | wxWS_EX_PROCESS_IDLE);
+  Bind(wxEVT_IDLE, [this](wxIdleEvent& event) {
+    event.Skip();
+    if (icon_load_next_ < visible_indices_.size()) {
+      ProcessIconChunk();
+      if (icon_load_next_ < visible_indices_.size()) {
+        event.RequestMore();
+      }
+    }
+  });
   grid_->SetActivatedCallback([this](int index) { OnItemActivated(index); });
   grid_->SetContextMenuCallback(
       [this](int index, const wxPoint&) { OnItemContextMenu(index); });
@@ -159,24 +216,15 @@ GameListPanel::GameListPanel(wxWindow* parent, EmulatorWindow* emulator_window)
   search_->Bind(wxEVT_SEARCH_CANCEL,
                 [this](wxCommandEvent&) { search_->Clear(); });
   sort_choice_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) {
-    switch (sort_choice_->GetSelection()) {
-      case 1:
-        sort_key_ = SortKey::kTitle;
-        sort_descending_ = false;
-        break;
-      case 2:
-        sort_key_ = SortKey::kStatus;
-        sort_descending_ = false;
-        break;
-      default:
-        sort_key_ = SortKey::kLastPlayed;
-        sort_descending_ = true;
-        break;
-    }
+    const auto& option = kSortOptions[sort_choice_->GetSelection()];
+    sort_key_ = option.key;
+    sort_descending_ = option.default_descending;
+    SaveSort();
     OnSortChanged();
   });
   sort_dir_button_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     sort_descending_ = !sort_descending_;
+    SaveSort();
     OnSortChanged();
   });
 
@@ -271,12 +319,25 @@ void GameListPanel::Reload() {
     e.version = g.version;
     e.title_name = g.name;
     e.last_run_time = g.last_played;
+    e.peak_players = g.peak_players;
     e.path = g.paths.empty() ? std::filesystem::path{} : g.default_path().path;
     e.discs.reserve(g.paths.size());
     for (const auto& p : g.paths) {
-      e.discs.push_back(Disc{p.path});
+      e.discs.push_back(Disc{p.path, p.disc_number});
     }
+    // Unnumbered files go last.
+    std::ranges::stable_sort(e.discs, {}, [](const Disc& disc) {
+      return disc.number ? disc.number : 0x100;
+    });
     entries_.push_back(std::move(e));
+  }
+
+  std::error_code ec;
+  const bool cover_cards = std::ranges::any_of(games, [&](const auto& g) {
+    return std::filesystem::exists(library->BoxArtPath(g.key()), ec);
+  });
+  if (cover_cards != cover_cards_) {
+    SetCardLayout(cover_cards);
   }
 
   // Per-profile timestamps are cheap; icons are PNG decodes and dominate the
@@ -359,26 +420,16 @@ void GameListPanel::LoadTimestampsFromProfiles() {
   }
 }
 
-void GameListPanel::StartIconLoad() {
-  ++icon_load_generation_;
-  if (visible_indices_.empty()) {
-    return;
-  }
-  int gen = icon_load_generation_;
-  CallAfter([this, gen]() { ProcessIconChunk(0, gen); });
-}
+void GameListPanel::StartIconLoad() { icon_load_next_ = 0; }
 
-void GameListPanel::ProcessIconChunk(size_t start, int gen) {
-  if (gen != icon_load_generation_) {
-    return;
-  }
-
+void GameListPanel::ProcessIconChunk() {
   // Tune so each chunk stays well under one frame (~16ms): a PNG decode +
   // rescale is a few ms, so 8 per chunk keeps the UI responsive. Walk visible
   // rows so the cards on screen resolve first.
   constexpr size_t kChunkSize = 8;
-  size_t end = std::min(start + kChunkSize, visible_indices_.size());
-  for (size_t r = start; r < end; ++r) {
+  const size_t end =
+      std::min(icon_load_next_ + kChunkSize, visible_indices_.size());
+  for (size_t r = icon_load_next_; r < end; ++r) {
     auto& entry = entries_[visible_indices_[r]];
     if (!entry.card.IsOk()) {
       entry.card = MakeCard(entry);
@@ -388,9 +439,7 @@ void GameListPanel::ProcessIconChunk(size_t start, int gen) {
     }
     grid_->SetItemCard(r, entry.card);
   }
-  if (end < visible_indices_.size()) {
-    CallAfter([this, end, gen]() { ProcessIconChunk(end, gen); });
-  }
+  icon_load_next_ = end;
 }
 
 wxBitmap GameListPanel::MakeCard(const Entry& entry) const {
@@ -399,25 +448,49 @@ wxBitmap GameListPanel::MakeCard(const Entry& entry) const {
     return wxBitmap();
   }
   // Scale 1: the image list addresses device pixels directly.
-  wxBitmapBundle art = ui::DecodePngIcon(
-      xe::filesystem::ReadAllBytes(library->IconPath(entry.key())),
-      icon_size_px_, 1.0);
+  wxBitmapBundle art;
+  if (cover_cards_) {
+    art = ui::DecodeCoverArt(
+        xe::filesystem::ReadAllBytes(library->BoxArtPath(entry.key())),
+        card_size_, 1.0);
+  }
+  if (!art.IsOk()) {
+    art = ui::DecodePngIcon(
+        xe::filesystem::ReadAllBytes(library->IconPath(entry.key())),
+        card_size_.x, 1.0);
+  }
+  wxBitmap card =
+      CenteredOnCard(art.IsOk() ? art.GetBitmap(art.GetDefaultSize())
+                                : not_played_placeholder_,
+                     card_size_);
 
-  wxBitmap card(icon_size_px_, icon_size_px_, 32);
   wxMemoryDC dc(card);
-  dc.SetBackground(wxBrush(wxColour(40, 40, 40)));
-  dc.Clear();
-  dc.DrawBitmap(art.IsOk() ? art.GetBitmap(wxSize(icon_size_px_, icon_size_px_))
-                           : not_played_placeholder_,
-                0, 0, true);
-
   const wxBitmap& ball =
       compat_balls_[static_cast<size_t>(GetEntryCompatState(entry))];
-  const int inset = std::max(1, icon_size_px_ / 32);
-  dc.DrawBitmap(ball, icon_size_px_ - ball.GetWidth() - inset,
-                icon_size_px_ - ball.GetHeight() - inset, true);
+  const int inset = std::max(1, card_size_.x / 32);
+  dc.DrawBitmap(ball, card_size_.x - ball.GetWidth() - inset,
+                card_size_.y - ball.GetHeight() - inset, true);
   dc.SelectObject(wxNullBitmap);
   return card;
+}
+
+void GameListPanel::SetCardLayout(bool cover_cards) {
+  cover_cards_ = cover_cards;
+  // Card art is expressed in logical DIPs. The grid draws bitmaps at device
+  // resolution so everything downstream of here builds them at scale 1.
+  card_size_ = FromDIP(cover_cards ? wxSize(kCoverCardWidth, kCoverCardHeight)
+                                   : wxSize(kCardArtSize, kCardArtSize));
+  not_played_placeholder_ = CenteredOnCard(
+      ui::MakeTextPlaceholder(_("Not\nplayed"), card_size_.x, 1.0)
+          .GetBitmap(wxSize(card_size_.x, card_size_.x)),
+      card_size_);
+  const int ball_size_px = std::max(FromDIP(10), card_size_.x / 5);
+  for (size_t i = 0; i < compat_balls_.size(); ++i) {
+    compat_balls_[i] =
+        MakeCompatBall(static_cast<CompatState>(i), ball_size_px);
+  }
+  grid_->SetCardSize(card_size_);
+  grid_->SetPlaceholder(not_played_placeholder_);
 }
 
 void GameListPanel::OnSearch(wxCommandEvent&) {
@@ -457,7 +530,7 @@ void GameListPanel::LaunchOrPrompt(const LibraryKey& key,
                      "Disc Image (*.iso)|*.iso|"
                      "Disc Archive (*.zar)|*.zar|"
                      "Xbox Executable (*.xex)|*.xex|"
-                     "All Files (*.*)|*.*"),
+                     "All Files|*"),
                    wxFD_OPEN | wxFD_FILE_MUST_EXIST);
   if (dlg.ShowModal() == wxID_OK) {
     // Replacement chosen, drop the stale path.
@@ -490,6 +563,25 @@ void GameListPanel::MarkPlayed(const LibraryKey& key) {
   }
 }
 
+void GameListPanel::RefreshEntry(const LibraryKey& key) {
+  auto* library = emulator_window_ ? emulator_window_->game_library() : nullptr;
+  const LibraryEntry* stored = library ? library->Find(key) : nullptr;
+  for (auto& entry : entries_) {
+    if (stored && entry.key() == key && entry.title_name != stored->name) {
+      // The name labels the card and places it in the sort and filter, so the
+      // cards are laid out again, keeping their art.
+      entry.title_name = stored->name;
+      Repopulate();
+      return;
+    }
+  }
+  // Cards don't show the content type, only the pane does.
+  const Entry* entry = SelectedEntry();
+  if (entry && entry->key() == key) {
+    RefreshInfoPane();
+  }
+}
+
 void GameListPanel::RefreshInfoPane() {
   if (!info_panel_) {
     return;
@@ -504,6 +596,7 @@ void GameListPanel::RefreshInfoPane() {
   }
   ShowInfoPane(true);
   selected_key_ = entry->key();
+  info_panel_->SetOnline(OnlineFor(entry->title_id));
   GameInfoPanel::TitleStats stats;
   stats.last_played = entry->last_run_time;
   stats.achievements_unlocked = entry->achievements_unlocked;
@@ -556,12 +649,15 @@ void GameListPanel::OnItemActivated(int index) {
   LaunchOrPrompt(entries_[idx].key(), entries_[idx].path);
 }
 
-void GameListPanel::OnSelectionChanged() {
+void GameListPanel::OnSelectionChanged(bool clicked) {
   info_pane_closed_ = false;
-  RefreshInfoPane();
-  if (selection_changed_cb_) {
-    selection_changed_cb_();
+  // Opening the pane reflows the grid. After a click it waits out the double
+  // click time so the second click lands on the same card.
+  if (clicked && !splitter_->IsSplit()) {
+    pane_open_timer_.StartOnce(wxSystemSettings::GetMetric(wxSYS_DCLICK_MSEC));
+    return;
   }
+  RefreshInfoPane();
 }
 
 CompatState GameListPanel::GetEntryCompatState(const Entry& e) const {
@@ -601,17 +697,24 @@ void GameListPanel::OnItemContextMenu(int index) {
   if (!entry.path.empty()) {
     if (entry.discs.size() > 1) {
       auto* launch_submenu = new wxMenu;
-      size_t disc_num = 1;
       for (const auto& disc : entry.discs) {
-        auto* item = launch_submenu->Append(
-            wxID_ANY, wxString::Format(_("Disc %zu"), disc_num));
+        const wxString file_name = wxControl::EscapeMnemonics(
+            wxString::FromUTF8(xe::path_to_utf8(disc.path.filename())));
+        wxString label = file_name;
+        if (disc.number) {
+          label = wxString::Format(_("Disc %zu"), size_t(disc.number));
+          // Two copies of one disc need telling apart.
+          if (std::ranges::count(entry.discs, disc.number, &Disc::number) > 1) {
+            label += " (" + file_name + ")";
+          }
+        }
+        auto* item = launch_submenu->Append(wxID_ANY, label);
         menu.Bind(
             wxEVT_MENU,
             [this, key = entry.key(), path = disc.path](wxCommandEvent&) {
               LaunchOrPrompt(key, path);
             },
             item->GetId());
-        ++disc_num;
       }
       menu.AppendSubMenu(launch_submenu, _("Launch"));
     } else {
@@ -704,6 +807,60 @@ void GameListPanel::FocusSearch() {
     search_->SetFocus();
   }
 }
+void GameListPanel::SetOnline(
+    std::optional<std::map<uint32_t, OnlineCount>> online) {
+  online_ = std::move(online);
+  RecordPeakPlayers();
+  // Both orders fall back on players online.
+  if (sort_key_ == SortKey::kPlayersOnline ||
+      sort_key_ == SortKey::kLastPlayed) {
+    Repopulate();
+    return;
+  }
+  for (size_t row = 0; row < visible_indices_.size(); ++row) {
+    grid_->SetItemBadge(row,
+                        OnlineBadge(entries_[visible_indices_[row]].title_id));
+  }
+  if (const Entry* entry = SelectedEntry()) {
+    info_panel_->SetOnline(OnlineFor(entry->title_id));
+  }
+}
+
+void GameListPanel::RecordPeakPlayers() {
+  auto* library = emulator_window_ ? emulator_window_->game_library() : nullptr;
+  if (!library || !online_) {
+    return;
+  }
+  const Entry* selected = SelectedEntry();
+  for (const auto& [title_id, online] : *online_) {
+    if (!library->RecordPeakPlayers(title_id, online.players)) {
+      continue;
+    }
+    for (auto& entry : entries_) {
+      if (entry.title_id == title_id) {
+        entry.peak_players = std::max(entry.peak_players, online.players);
+      }
+    }
+    if (selected && selected->title_id == title_id) {
+      info_panel_->RefreshPeakPlayers();
+    }
+  }
+}
+
+std::optional<OnlineCount> GameListPanel::OnlineFor(uint32_t title_id) const {
+  if (!online_) {
+    return std::nullopt;
+  }
+  const auto found = online_->find(title_id);
+  return found != online_->end() ? found->second : OnlineCount();
+}
+
+wxString GameListPanel::OnlineBadge(uint32_t title_id) const {
+  const auto online = OnlineFor(title_id);
+  return online && online->players ? wxString::Format("%u", online->players)
+                                   : wxString();
+}
+
 void GameListPanel::SortEntries() {
   auto cmp = [this](const Entry& a, const Entry& b) -> bool {
     auto less_then = [this](bool a_lt_b) {
@@ -718,6 +875,18 @@ void GameListPanel::SortEntries() {
       const std::string lb = ToLower(b.title_name);
       return la == lb ? false : less_then(la < lb);
     };
+    // Players online now, then games that had players before ahead of those
+    // never seen.
+    auto by_online = [&]() {
+      const auto oa = OnlineFor(a.title_id).value_or(OnlineCount());
+      const auto ob = OnlineFor(b.title_id).value_or(OnlineCount());
+      if (oa.players != ob.players) {
+        return less_then(oa.players < ob.players);
+      }
+      return a.peak_players != b.peak_players
+                 ? less_then(a.peak_players < b.peak_players)
+                 : by_title();
+    };
     switch (sort_key_) {
       case SortKey::kStatus: {
         // Ascending puts the best (Playable) first.
@@ -728,13 +897,27 @@ void GameListPanel::SortEntries() {
       case SortKey::kLastPlayed:
         return a.last_run_time != b.last_run_time
                    ? less_then(a.last_run_time < b.last_run_time)
-                   : by_title();
+                   : by_online();
+      case SortKey::kPlayersOnline:
+        return by_online();
       case SortKey::kTitle:
       default:
         return by_title();
     }
   };
   std::stable_sort(entries_.begin(), entries_.end(), cmp);
+}
+
+void GameListPanel::SaveSort() {
+  if (auto* config = wxConfigBase::Get()) {
+    for (const auto& option : kSortOptions) {
+      if (option.key == sort_key_) {
+        config->Write(kSortKeyConfigKey, wxString(option.config_name));
+      }
+    }
+    config->Write(kSortDescendingConfigKey, sort_descending_);
+    config->Flush();
+  }
 }
 
 void GameListPanel::OnSortChanged() {
@@ -773,6 +956,7 @@ void GameListPanel::Repopulate() {
     if (e.discs.size() > 1) {
       item.sublabel = wxString::Format(_("(%zu discs)"), e.discs.size());
     }
+    item.badge = OnlineBadge(e.title_id);
     // The card shows a shortened title and a colored dot; spell both out.
     const wxString version = wxString::FromUTF8(VersionToString(e.version));
     item.tooltip = item.label + "\n" +

@@ -118,9 +118,19 @@ uint XePackFixed(float value, uint bits, uint num_format) {
     packed = uint(int(min(max(value, float(signed_min)), float(signed_max)) +
                       (value >= 0.0f ? 0.5f : -0.5f)));
   } else {
-    // Unsigned fraction, float-on-fixed, or anything unexpected: keep the
-    // usual unsigned-fraction pack.
-    packed = uint(saturate_xe(value) * float(unsigned_max) + 0.5f);
+    // Unsigned fraction, float-on-fixed, or anything unexpected: value * max
+    // rounded half up exactly, which value * max + 0.5 in float32 may round
+    // past. With value = mantissa * 2^-shift, that's
+    // (floor(mantissa * max * 2^(1 - shift)) + 1) / 2, the product split at
+    // mantissa bit 12 to fit 32 bits.
+    uint value_bits = float_bits_to_uint_xe(saturate_xe(value));
+    uint mantissa = (value_bits & 0x7FFFFFu) | 0x800000u;
+    uint shift = 150u - ((value_bits >> 23u) & 0xFFu);
+    packed = ((((mantissa >> 12u) * unsigned_max +
+                (((mantissa & 0xFFFu) * unsigned_max) >> 12u)) >>
+               min(shift - 13u, 31u)) +
+              1u) >>
+             1u;
   }
   return packed & unsigned_max;
 }
@@ -193,15 +203,21 @@ uint2_xe XePackR16G16B16A16(float4_xe f, uint num_format) {
   return n.rb | (n.ga << 16);
 }
 
+// Signed 16 bit EDRAM components have 10 fractional bits.
+// Real hardware rounds the value scaled by 1024 half up, including all negative
+// values (scaled -0.5 round to 0), then clamps to [-32768, 32767].
+// That translates to a somewhat unusual range of
+// [-32, 31 1023/1024], not [-31 1023/1024, 31 1023/1024].
+// -32 packs to 0x8000 and is read back -32.
 uint XePackR16G16Edram(float2_xe f) {
-  f = min(max(f, float_x2_xe(-32.0f)), float_x2_xe(32.0f));
-  int2_xe n = int2_xe(f * (32767.0f / 32.0f));
+  f = min(max(f, float_x2_xe(-32.0f)), float_x2_xe(32767.0f / 1024.0f));
+  int2_xe n = int2_xe(floor(f * 1024.0f + 0.5f));
   return uint(n.x & 0xFFFF) | (uint(n.y & 0xFFFF) << 16u);
 }
 
 uint2_xe XePackR16G16B16A16Edram(float4_xe f) {
-  f = min(max(f, float_x4_xe(-32.0f)), float_x4_xe(32.0f));
-  int4_xe n = int4_xe(f * (32767.0f / 32.0f));
+  f = min(max(f, float_x4_xe(-32.0f)), float_x4_xe(32767.0f / 1024.0f));
+  int4_xe n = int4_xe(floor(f * 1024.0f + 0.5f));
   return uint2_xe(uint(n.x & 0xFFFF) | (uint(n.y & 0xFFFF) << 16u),
                   uint(n.z & 0xFFFF) | (uint(n.w & 0xFFFF) << 16u));
 }
@@ -417,34 +433,25 @@ float4_xe XeUnpackR10G10B10A2Float(uint p) {
 //  to 1. When sampling from this texture in a shader, the results must be
 //  scaled to a 0 to 1 range."
 
+// Keep negative values below -1 when resolving (xenia-project/xenia#2136).
 // Upper 16 bits are ignored by XeUnpackR16EdramX4.
 
 float4_xe XeUnpackR16EdramX4(uint4_xe p) {
-  // Clamp to -32.0 to match the actual k_16_16 format range [-32, 32].
-  // The previous -1.0 clamp was wrong: it destroyed negative values in
-  // [-32, -1], causing water/heightmap surfaces to bias upward.
-  return max(float_x4_xe(-32.0f),
-             float4_xe(int4_xe(p) << 16 >> 16) * (32.0f / 32767.0f));
+  return float4_xe(int4_xe(p) << 16 >> 16) * (1.0f / 1024.0f);
 }
 
 float2_xe XeUnpackR16G16Edram(uint p) {
-  // Clamp to -32.0 to match the actual k_16_16 format range [-32, 32].
-  // The previous -1.0 clamp was wrong: it destroyed negative values in
-  // [-32, -1], causing water/heightmap surfaces to bias upward
-  // (xenia-project/xenia#2136).
-  return max(float_x2_xe(-32.0f),
-             float2_xe(int_x2_xe(int(p)) << int2_xe(16, 0) >> 16) *
-                 (32.0f / 32767.0f));
+  return float2_xe(int_x2_xe(int(p)) << int2_xe(16, 0) >> 16) *
+         (1.0f / 1024.0f);
 }
 
 float4_xe XeUnpackR16G16B16A16Edram(uint2_xe p) {
-  // Clamp to -32.0 to match the actual k_16_16_16_16 format range [-32, 32].
-  return max(float_x4_xe(-32.0f),
-             float4_xe(int2_xe(p).xxyy << int2_xe(16, 0).xyxy >> 16) *
-                 (32.0f / 32767.0f));
+  return float4_xe(int2_xe(p).xxyy << int2_xe(16, 0).xyxy >> 16) *
+         (1.0f / 1024.0f);
 }
 
-// Xenos 16-bit packed textures are RGBA, but in Direct3D 12 they are BGRA.
+// Xenos 16-bit packed textures are RGBA, the host formats used for them are
+// BGRA (both from the low bits).
 
 uint4_xe XeR5G5B5A1ToB5G5R5A1(uint4_xe packed_texels) {
   return (packed_texels & 0x83E083E0u) |
@@ -456,11 +463,6 @@ uint4_xe XeR5G6B5ToB5G6R5(uint4_xe packed_texels) {
   return (packed_texels & 0x07E007E0u) |
          ((packed_texels & 0x001F001Fu) << 11u) |
          ((packed_texels & 0xF800F800u) >> 11u);
-}
-
-uint4_xe XeR4G4B4A4ToB4G4R4A4(uint4_xe packed_texels) {
-  return (packed_texels & 0xF0F0F0F0u) | ((packed_texels & 0x000F000Fu) << 8u) |
-         ((packed_texels & 0x0F000F00u) >> 8u);
 }
 
 uint4_xe XeR4G4B4A4ToA4R4G4B4(uint4_xe packed_texels) {
@@ -573,8 +575,8 @@ uint2_xe XeSNorm10To16(uint2_xe s10) {
   // Take the absolute value.
   s10 = (s10 ^ select_xe(is_negative, uint_x2_xe(0x3FFu), uint_x2_xe(0u))) +
         signs;
-  // Expand the 9-bit absolute value to 15 bits like unorm.
-  s10 = (s10 << 6u) | (s10 >> 3u);
+  // Expand the 9-bit absolute value to 15 bits, rounding to the nearest.
+  s10 = (s10 * 32767u + 255u) / 511u;
   // Apply the sign.
   return (s10 ^ select_xe(is_negative, uint_x2_xe(0xFFFFu), uint_x2_xe(0u))) +
          signs;
@@ -589,8 +591,10 @@ uint2_xe XeSNorm11To16(uint2_xe s11) {
   // Take the absolute value.
   s11 = (s11 ^ select_xe(is_negative, uint_x2_xe(0x7FFu), uint_x2_xe(0u))) +
         signs;
-  // Expand the 10-bit absolute value to 15 bits like unorm.
-  s11 = (s11 << 5u) | (s11 >> 5u);
+  // Expand the 10-bit absolute value to 15 bits, rounding to the nearest.
+  // Repeating the bits may give the next value, which is enough to skip a texel
+  // in 584108D0, where the texture contains coordinates for another fetch.
+  s11 = (s11 * 32767u + 511u) / 1023u;
   // Apply the sign.
   return (s11 ^ select_xe(is_negative, uint_x2_xe(0xFFFFu), uint_x2_xe(0u))) +
          signs;
@@ -648,19 +652,6 @@ uint4_xe XeRG16SNormToRG16Float(uint4_xe packed_texels) {
 // https://github.com/Microsoft/DirectXTex/blob/master/DirectXTex/DirectXTexConvert.cpp
 // 6e4 has a different exponent bias allowing [0,512) values, 20e4 allows [0,2).
 // We also can't clamp the stored value to 1 as load->store->load must be exact.
-
-uint XeFloat32To20e4(uint f32u32, bool round_to_nearest_even) {
-  // Keep only positive (high bit set means negative for both float and int) and
-  // saturate to the maximum representable value near 2 (also dropping NaNs).
-  f32u32 = min((f32u32 <= 0x7FFFFFFFu) ? f32u32 : 0u, 0x3FFFFFF8u);
-  uint denormalized =
-      ((f32u32 & 0x7FFFFFu) | 0x800000u) >> min(113u - (f32u32 >> 23u), 24u);
-  uint f24u32 = (f32u32 < 0x38800000u) ? denormalized : (f32u32 + 0xC8000000u);
-  if (round_to_nearest_even) {
-    f24u32 += 3u + ((f24u32 >> 3u) & 1u);
-  }
-  return (f24u32 >> 3u) & 0xFFFFFFu;
-}
 
 uint XeFloat20e4To32(uint f24u32, bool remap_to_0_to_0_5) {
   uint mantissa = f24u32 & 0xFFFFFu;
@@ -825,7 +816,7 @@ uint4_xe XeDXT3FourBlocksRowToA8(uint4_xe alphas) {
          ((alphas & 0xF000u) << 16u);
 }
 
-uint4_xe XeDXT3AAs1111TwoBlocksRowToBGRA4(uint2_xe halfblocks) {
+uint4_xe XeDXT3AAs1111TwoBlocksRowToARGB4(uint2_xe halfblocks) {
   // Only 16 bits of half-blocks are used. X contains pixels 0123, Y - 4567 (in
   // the image, halfblocks.y is halfblocks.x + 8).
   // In the row, X contains pixels 01, Y - 23, Z - 45, W - 67.
@@ -835,22 +826,6 @@ uint4_xe XeDXT3AAs1111TwoBlocksRowToBGRA4(uint2_xe halfblocks) {
   // Reversing the component order culls all rectangles and breaks tracking.
   // TODO(knuckleslee): Verify with 4D53085B, which uses this format for
   // lighting on the T-shaped metal beams near the start of the first mission.
-  uint4_xe row =
-      (((halfblocks.xxyy >> uint2_xe(0u, 8u).xyxy) & 1u) << 8u) |
-      (((halfblocks.xxyy >> uint2_xe(4u, 12u).xyxy) & 1u) << 24u) |
-      (((halfblocks.xxyy >> uint2_xe(1u, 9u).xyxy) & 1u) << 4u) |
-      (((halfblocks.xxyy >> uint2_xe(5u, 13u).xyxy) & 1u) << 20u) |
-      ((halfblocks.xxyy >> uint2_xe(2u, 10u).xyxy) & 1u) |
-      (((halfblocks.xxyy >> uint2_xe(6u, 14u).xyxy) & 1u) << 16u) |
-      (((halfblocks.xxyy >> uint2_xe(3u, 11u).xyxy) & 1u) << 12u) |
-      (((halfblocks.xxyy >> uint2_xe(7u, 15u).xyxy) & 1u) << 28u);
-  row |= row << 1u;
-  row |= row << 2u;
-  return row;
-}
-
-uint4_xe XeDXT3AAs1111TwoBlocksRowToARGB4(uint2_xe halfblocks) {
-  // Same component order as XeDXT3AAs1111TwoBlocksRowToBGRA4.
   uint4_xe row =
       (((halfblocks.xxyy >> uint2_xe(0u, 8u).xyxy) & 1u) << 4u) |
       (((halfblocks.xxyy >> uint2_xe(4u, 12u).xyxy) & 1u) << 20u) |

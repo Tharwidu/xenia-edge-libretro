@@ -16,7 +16,6 @@
 
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,27 +32,17 @@
 #include <shellapi.h>
 #include <softpub.h>
 #include <wincrypt.h>
-#include <winhttp.h>
 #include <wintrust.h>
 
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/config.h"
+#include "xenia/ui/http_download.h"
 
-#pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
 #pragma comment(lib, "wintrust.lib")
-
-#endif  // XE_PLATFORM_WIN32
-
-DEFINE_bool(
-    d3d12_install_missing_runtime, true,
-    "When a required Direct3D 12 runtime DLL (the DXIL validator, the Agility "
-    "SDK, or the debug layer) is missing, offer to download it from "
-    "Microsoft. Disable to manage the DLLs manually.",
-    "D3D12");
 
 DEFINE_bool(
     update_vc_runtime, true,
@@ -69,6 +58,8 @@ DEFINE_bool(
     "from LunarG. Disable to manage it manually.",
     "Vulkan");
 
+#endif  // XE_PLATFORM_WIN32
+
 namespace xe {
 namespace ui {
 
@@ -76,64 +67,23 @@ namespace ui {
 
 namespace {
 
-// Pinned DirectX Shader Compiler redistributable. Only dxil.dll is taken from
-// it, the signer for the DXIL Mesa emits. Update all of these together when
-// bumping: the SHA-256 is the GitHub release asset's "digest" field.
-constexpr wchar_t kDxcUrl[] =
-    L"https://github.com/microsoft/DirectXShaderCompiler/releases/download/"
-    L"v1.9.2602.24/dxc_2026_05_27.zip";
-constexpr char kDxcSha256[] =
-    "cf658aacf070d3045e31b8f1f8a696c2945f37c1095019481ef7c513368db3b4";
-
-// Pinned DirectX 12 Agility SDK redistributable (a NuGet .nupkg = zip). Version
-// must match the D3D12SDKVersion export in windowed_app_main_win (1.619.3 ->
-// 619).
-constexpr wchar_t kAgilityUrl[] =
-    L"https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.619.3";
-constexpr char kAgilitySha256[] =
-    "43a7d5a3973812eb4b42623fae5275c790a005b8e48b8d7f5bb43cef39e073c5";
-
 // Pinned LunarG Vulkan runtime components (a zip). vulkan-1.dll is the Khronos
 // Vulkan-Loader (Apache-2.0, redistributable). Update the SHA-256 and the
 // kVulkanLoaderEntries zip path together when bumping the URL version. The zip
 // ships only x64 and x86 loaders, no arm64.
 #if !XE_ARCH_ARM64
-constexpr wchar_t kVulkanLoaderUrl[] =
-    L"https://sdk.lunarg.com/sdk/download/1.4.350.0/windows/"
-    L"vulkan-runtime-components.zip";
+constexpr char kVulkanLoaderUrl[] =
+    "https://sdk.lunarg.com/sdk/download/1.4.350.0/windows/"
+    "vulkan-runtime-components.zip";
 constexpr char kVulkanLoaderSha256[] =
     "23ce69f32cef3e2799617e2b1776cd0c71030d23a91f8375821cc40d76b185b9";
 #endif
 
-// Both archives ship per-arch binaries. Pick the one matching the build target.
-#if XE_ARCH_ARM64
-#define XE_D3D12_REDIST_ARCH "arm64"
-#else
-#define XE_D3D12_REDIST_ARCH "x64"
-#endif
-
-// Entry inside the archive -> destination filename in the D3D12 folder.
+// Entry inside the archive -> destination filename in the output folder.
 struct RedistEntry {
   const char* zip_path;
   const wchar_t* dest_name;
 };
-constexpr RedistEntry kDxcEntries[] = {
-    {"bin/" XE_D3D12_REDIST_ARCH "/dxil.dll", L"dxil.dll"},
-};
-constexpr RedistEntry kAgilityEntries[] = {
-    {"build/native/bin/" XE_D3D12_REDIST_ARCH "/D3D12Core.dll",
-     L"D3D12Core.dll"},
-};
-// The debug layer (D3D12SDKLayers.dll) loads only when the Agility runtime is
-// active, so it ships alongside D3D12Core.dll.
-constexpr RedistEntry kDebugLayerEntries[] = {
-    {"build/native/bin/" XE_D3D12_REDIST_ARCH "/D3D12Core.dll",
-     L"D3D12Core.dll"},
-    {"build/native/bin/" XE_D3D12_REDIST_ARCH "/d3d12SDKLayers.dll",
-     L"D3D12SDKLayers.dll"},
-};
-
-#undef XE_D3D12_REDIST_ARCH
 
 #if !XE_ARCH_ARM64
 constexpr RedistEntry kVulkanLoaderEntries[] = {
@@ -145,13 +95,13 @@ constexpr RedistEntry kVulkanLoaderEntries[] = {
 // resolves to the latest build, so there's no stable SHA-256 to pin; the
 // download is validated by its Microsoft Authenticode signature instead.
 #if XE_ARCH_ARM64
-constexpr wchar_t kVCRedistUrl[] =
-    L"https://aka.ms/vs/17/release/vc_redist.arm64.exe";
+constexpr char kVCRedistUrl[] =
+    "https://aka.ms/vs/17/release/vc_redist.arm64.exe";
 constexpr wchar_t kVCRuntimeRegKey[] =
     L"SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\arm64";
 #else
-constexpr wchar_t kVCRedistUrl[] =
-    L"https://aka.ms/vs/17/release/vc_redist.x64.exe";
+constexpr char kVCRedistUrl[] =
+    "https://aka.ms/vs/17/release/vc_redist.x64.exe";
 constexpr wchar_t kVCRuntimeRegKey[] =
     L"SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64";
 #endif
@@ -170,21 +120,6 @@ constexpr DWORD kVCRuntimeLatestMinor = 44;  // 14.44.x, newest public vc_redist
 constexpr DWORD kVCRuntimeMinMinor =
     kVCRuntimeBuiltMinor < kVCRuntimeLatestMinor ? kVCRuntimeBuiltMinor
                                                  : kVCRuntimeLatestMinor;
-
-// True if dxil.dll resolves, either from the D3D12 folder or anywhere on the
-// default DLL search path (system-wide or next to the exe).
-bool ShaderCompilerPresent(const std::filesystem::path& d3d12_dir) {
-  std::error_code ec;
-  if (std::filesystem::exists(d3d12_dir / "dxil.dll", ec)) {
-    return true;
-  }
-  HMODULE dxil = LoadLibraryW(L"dxil.dll");
-  if (!dxil) {
-    return false;
-  }
-  FreeLibrary(dxil);
-  return true;
-}
 
 #if !XE_ARCH_ARM64
 // True if vulkan-1.dll resolves, either from vulkan_dir or anywhere on the
@@ -206,24 +141,31 @@ bool VulkanLoaderPresent(const std::filesystem::path& vulkan_dir) {
 // Native MessageBox (not wxMessageBox) since the provider may initialize off
 // the GUI thread; only the translated string comes from wx.
 bool AskYesNo(const wxString& message) {
+  // Unattended, nobody can agree to a download and install.
+  if (xe::IsUnattended()) {
+    LogUIElement("message box", "Xenia", message.utf8_string());
+    XELOGI("Unattended: dismissed message box with No");
+    return false;
+  }
   return MessageBoxW(nullptr, message.wc_str(), L"Xenia",
                      MB_YESNO | MB_ICONWARNING | MB_TASKMODAL) == IDYES;
 }
 
 void ShowError(const wxString& message) {
+  if (xe::IsUnattended()) {
+    LogUIElement("message box", "Xenia", message.utf8_string());
+    return;
+  }
   MessageBoxW(nullptr, message.wc_str(), L"Xenia",
               MB_OK | MB_ICONERROR | MB_TASKMODAL);
 }
 
-// Persists the user's "no" so the prompt doesn't reappear after a restart.
-void RememberDecline() {
-  OVERRIDE_PERSIST_bool(d3d12_install_missing_runtime, false);
-  config::SaveConfig();
-}
-
-// Same, but for the Visual C++ runtime's own cvar, so declining it doesn't
-// disable the D3D12 DLL prompts (and vice versa).
+// Persists the user's "no" for the Visual C++ runtime so the prompt doesn't
+// reappear after a restart.
 void RememberVCDecline() {
+  if (xe::IsUnattended()) {
+    return;
+  }
   OVERRIDE_PERSIST_bool(update_vc_runtime, false);
   config::SaveConfig();
 }
@@ -231,101 +173,13 @@ void RememberVCDecline() {
 #if !XE_ARCH_ARM64
 // Same, but for the Vulkan loader's own cvar.
 void RememberVulkanDecline() {
+  if (xe::IsUnattended()) {
+    return;
+  }
   OVERRIDE_PERSIST_bool(vulkan_install_missing_loader, false);
   config::SaveConfig();
 }
 #endif
-
-bool DownloadToMemory(const wchar_t* url, std::vector<uint8_t>& out) {
-  out.clear();
-
-  URL_COMPONENTS components = {};
-  components.dwStructSize = sizeof(components);
-  wchar_t host[256] = {};
-  wchar_t path[1024] = {};
-  components.lpszHostName = host;
-  components.dwHostNameLength = DWORD(xe::countof(host));
-  components.lpszUrlPath = path;
-  components.dwUrlPathLength = DWORD(xe::countof(path));
-  if (!WinHttpCrackUrl(url, 0, 0, &components)) {
-    XELOGE("Download: failed to parse URL (error {})", GetLastError());
-    return false;
-  }
-
-  HINTERNET session =
-      WinHttpOpen(L"xenia-edge", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!session) {
-    XELOGE("Download: WinHttpOpen failed (error {})", GetLastError());
-    return false;
-  }
-  WinHttpSetTimeouts(session, 15000, 15000, 30000, 60000);
-
-  bool success = false;
-  HINTERNET connect = WinHttpConnect(session, host, components.nPort, 0);
-  if (connect) {
-    DWORD flags =
-        components.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET request =
-        WinHttpOpenRequest(connect, L"GET", path, nullptr, WINHTTP_NO_REFERER,
-                           WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (request) {
-      if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-          WinHttpReceiveResponse(request, nullptr)) {
-        DWORD status = 0;
-        DWORD status_size = sizeof(status);
-        WinHttpQueryHeaders(
-            request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-            WINHTTP_NO_HEADER_INDEX);
-        if (status == 200) {
-          success = true;
-          for (;;) {
-            DWORD available = 0;
-            if (!WinHttpQueryDataAvailable(request, &available)) {
-              XELOGE("Download: WinHttpQueryDataAvailable failed (error {})",
-                     GetLastError());
-              success = false;
-              break;
-            }
-            if (!available) {
-              break;
-            }
-            size_t offset = out.size();
-            out.resize(offset + available);
-            DWORD read = 0;
-            if (!WinHttpReadData(request, out.data() + offset, available,
-                                 &read)) {
-              XELOGE("Download: WinHttpReadData failed (error {})",
-                     GetLastError());
-              success = false;
-              break;
-            }
-            out.resize(offset + read);
-            if (!read) {
-              break;
-            }
-          }
-        } else {
-          XELOGE("Download: HTTP status {}", status);
-        }
-      } else {
-        XELOGE("Download: request failed (error {})", GetLastError());
-      }
-      WinHttpCloseHandle(request);
-    }
-    WinHttpCloseHandle(connect);
-  } else {
-    XELOGE("Download: WinHttpConnect failed (error {})", GetLastError());
-  }
-  WinHttpCloseHandle(session);
-
-  if (!success) {
-    out.clear();
-  }
-  return success;
-}
 
 bool VerifySha256(const std::vector<uint8_t>& data, const char* expected_hex) {
   uint8_t digest[32];
@@ -475,16 +329,6 @@ bool VerifyMicrosoftSignature(const std::wstring& path) {
   return is_microsoft;
 }
 
-bool WriteFileBytes(const std::filesystem::path& path, const void* data,
-                    size_t size) {
-  std::ofstream file(path, std::ios::binary | std::ios::trunc);
-  if (!file) {
-    return false;
-  }
-  file.write(static_cast<const char*>(data), std::streamsize(size));
-  return bool(file);
-}
-
 bool ExtractEntries(const std::vector<uint8_t>& zip_data,
                     const RedistEntry* entries, size_t entry_count,
                     const std::filesystem::path& out_dir) {
@@ -492,7 +336,7 @@ bool ExtractEntries(const std::vector<uint8_t>& zip_data,
   std::filesystem::create_directories(out_dir, ec);
 
   // Skip entries already on disk. They're immutable, and a present one may be
-  // loaded and locked (e.g. D3D12Core.dll once Agility is active).
+  // loaded and locked.
   std::vector<bool> wanted(entry_count);
   size_t remaining = 0;
   for (size_t i = 0; i < entry_count; ++i) {
@@ -516,11 +360,11 @@ bool ExtractEntries(const std::vector<uint8_t>& zip_data,
       if (!wanted[i] || name != entries[i].zip_path) {
         continue;
       }
-      std::vector<char> buffer(static_cast<size_t>(entry->GetSize()));
+      std::vector<uint8_t> buffer(static_cast<size_t>(entry->GetSize()));
       zip.Read(buffer.data(), buffer.size());
       auto dest_path = out_dir / entries[i].dest_name;
       if (static_cast<size_t>(zip.LastRead()) != buffer.size() ||
-          !WriteFileBytes(dest_path, buffer.data(), buffer.size())) {
+          !xe::filesystem::WriteAllBytes(dest_path, buffer)) {
         XELOGE("DLL install: failed to extract {}", entries[i].zip_path);
         return false;
       }
@@ -563,11 +407,11 @@ void RelaunchAndExit() {
 // Downloads `url`, verifies it against the expected SHA-256, and extracts the
 // given entries into out_dir. Shows an error dialog and returns false on any
 // failure.
-bool DownloadAndExtract(const wchar_t* url, const char* sha256_hex,
+bool DownloadAndExtract(const char* url, const char* sha256_hex,
                         const RedistEntry* entries, size_t entry_count,
                         const std::filesystem::path& out_dir) {
   std::vector<uint8_t> package;
-  if (!DownloadToMemory(url, package)) {
+  if (!HttpDownloader().DownloadToMemory(url, package)) {
     ShowError(
         _("Download failed. Check your internet connection and try again."));
     return false;
@@ -587,135 +431,6 @@ bool DownloadAndExtract(const wchar_t* url, const char* sha256_hex,
 }
 
 }  // namespace
-
-bool EnsureShaderCompilerRuntime(const std::filesystem::path& d3d12_dir) {
-  if (ShaderCompilerPresent(d3d12_dir)) {
-    return true;
-  }
-  if (!cvars::d3d12_install_missing_runtime) {
-    XELOGW(
-        "The DXIL validator (dxil.dll) is missing and auto-install is disabled "
-        "(d3d12_install_missing_runtime=false)");
-    return false;
-  }
-
-  // Prompt once per process. Don't re-ask on every provider re-init.
-  static bool prompted = false;
-  if (prompted) {
-    return false;
-  }
-  prompted = true;
-
-  if (!AskYesNo(_("dxil.dll not found, required for Direct3D 12 shaders. "
-                  "Download now (~26 MB)?"))) {
-    XELOGW("User declined the DXIL validator download");
-    RememberDecline();
-    return false;
-  }
-
-  XELOGI("Downloading the DXIL validator from Microsoft...");
-  if (!DownloadAndExtract(kDxcUrl, kDxcSha256, kDxcEntries,
-                          xe::countof(kDxcEntries), d3d12_dir)) {
-    return false;
-  }
-
-  XELOGI("DXIL validator installed to {}", xe::path_to_utf8(d3d12_dir));
-  return true;
-}
-
-bool EnsureAgilityRuntime(const std::filesystem::path& d3d12_dir) {
-  std::error_code ec;
-  if (std::filesystem::exists(d3d12_dir / "D3D12Core.dll", ec)) {
-    // Already downloaded, yet the runtime still didn't report Shader Model 6.6.
-    // Don't loop on download + restart.
-    XELOGE(
-        "D3D12Core.dll is present but the Agility SDK runtime could not be "
-        "enabled");
-    return false;
-  }
-  if (!cvars::d3d12_install_missing_runtime) {
-    XELOGW(
-        "In-box Direct3D 12 runtime lacks Shader Model 6.6 and auto-install is "
-        "disabled (d3d12_install_missing_runtime=false)");
-    return false;
-  }
-
-  static bool prompted = false;
-  if (prompted) {
-    return false;
-  }
-  prompted = true;
-
-  if (!AskYesNo(
-          _("D3D12Core.dll not found, required for Shader Model 6.6. Download "
-            "now (~35 MB) and restart?"))) {
-    XELOGW("User declined the DirectX 12 Agility SDK runtime download");
-    RememberDecline();
-    return false;
-  }
-
-  XELOGI("Downloading the DirectX 12 Agility SDK runtime from Microsoft...");
-  if (!DownloadAndExtract(kAgilityUrl, kAgilitySha256, kAgilityEntries,
-                          xe::countof(kAgilityEntries), d3d12_dir)) {
-    return false;
-  }
-
-  XELOGI("DirectX 12 Agility SDK runtime installed to {}; restarting",
-         xe::path_to_utf8(d3d12_dir));
-  RelaunchAndExit();
-  // Only reached if the relaunch couldn't be started.
-  ShowError(
-      _("Installed the DirectX 12 Agility SDK runtime, but couldn't "
-        "restart automatically. Please restart Xenia."));
-  return false;
-}
-
-bool EnsureDebugLayer(const std::filesystem::path& d3d12_dir) {
-  std::error_code ec;
-  if (std::filesystem::exists(d3d12_dir / "D3D12Core.dll", ec) &&
-      std::filesystem::exists(d3d12_dir / "D3D12SDKLayers.dll", ec)) {
-    // Both present yet the debug layer still couldn't be enabled. Don't loop.
-    XELOGE(
-        "The Agility debug layer DLLs are present but the Direct3D 12 debug "
-        "layer could not be enabled");
-    return false;
-  }
-  if (!cvars::d3d12_install_missing_runtime) {
-    XELOGW(
-        "Direct3D 12 debug layer is unavailable and auto-install is disabled "
-        "(d3d12_install_missing_runtime=false)");
-    return false;
-  }
-
-  static bool prompted = false;
-  if (prompted) {
-    return false;
-  }
-  prompted = true;
-
-  if (!AskYesNo(
-          _("D3D12SDKLayers.dll not found, required for the Direct3D 12 debug "
-            "layer. Download now (~35 MB) and restart?"))) {
-    XELOGW("User declined the Direct3D 12 debug layer download");
-    RememberDecline();
-    return false;
-  }
-
-  XELOGI("Downloading the DirectX 12 debug layer from Microsoft...");
-  if (!DownloadAndExtract(kAgilityUrl, kAgilitySha256, kDebugLayerEntries,
-                          xe::countof(kDebugLayerEntries), d3d12_dir)) {
-    return false;
-  }
-
-  XELOGI("DirectX 12 debug layer installed to {}; restarting",
-         xe::path_to_utf8(d3d12_dir));
-  RelaunchAndExit();
-  // Only reached if the relaunch couldn't be started.
-  ShowError(
-      _("Installed the Direct3D 12 debug layer, but couldn't restart "
-        "automatically. Please restart Xenia."));
-  return false;
-}
 
 #if XE_ARCH_ARM64
 // LunarG's runtime components ship only x64/x86 loaders, not arm64.
@@ -753,7 +468,8 @@ bool EnsureVulkanLoader(const std::filesystem::path& vulkan_dir) {
     return false;
   }
 
-  XELOGI("Vulkan loader installed to {}", xe::path_to_utf8(vulkan_dir));
+  XELOGI("Vulkan loader installed to {}",
+         xe::strip_pii(xe::path_to_utf8(vulkan_dir)));
   return true;
 }
 #endif
@@ -797,7 +513,7 @@ bool EnsureVCRuntime() {
 
   XELOGI("Downloading the Microsoft Visual C++ runtime from Microsoft...");
   std::vector<uint8_t> installer;
-  if (!DownloadToMemory(kVCRedistUrl, installer)) {
+  if (!HttpDownloader().DownloadToMemory(kVCRedistUrl, installer)) {
     ShowError(
         _("Download failed. Check your internet connection and try again."));
     return false;
@@ -811,7 +527,7 @@ bool EnsureVCRuntime() {
   }
   std::filesystem::path installer_path =
       std::filesystem::path(temp_dir) / L"xenia_vc_redist.exe";
-  if (!WriteFileBytes(installer_path, installer.data(), installer.size())) {
+  if (!xe::filesystem::WriteAllBytes(installer_path, installer)) {
     ShowError(_("Failed to install the downloaded files."));
     return false;
   }
@@ -871,9 +587,6 @@ bool EnsureVCRuntime() {
 
 #else
 
-bool EnsureShaderCompilerRuntime(const std::filesystem::path&) { return false; }
-bool EnsureAgilityRuntime(const std::filesystem::path&) { return false; }
-bool EnsureDebugLayer(const std::filesystem::path&) { return false; }
 bool EnsureVulkanLoader(const std::filesystem::path&) { return false; }
 bool EnsureVCRuntime() { return false; }
 

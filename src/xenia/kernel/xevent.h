@@ -10,8 +10,7 @@
 #ifndef XENIA_KERNEL_XEVENT_H_
 #define XENIA_KERNEL_XEVENT_H_
 
-#include <mutex>
-
+#include "xenia/base/mutex.h"
 #include "xenia/base/threading.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/xbox.h"
@@ -41,35 +40,34 @@ class XEvent : public XObject {
   void Query(uint32_t* out_type, uint32_t* out_state);
   void Clear();
 
-  bool Save(ByteStream* stream) override;
-  static object_ref<XEvent> Restore(KernelState* kernel_state,
-                                    ByteStream* stream);
-
-  uint32_t cooperative_pulse_epoch() const override {
-    return pulse_epoch_.load();
-  }
-
  protected:
   xe::threading::WaitHandle* GetWaitHandle() override { return event_.get(); }
   void WaitCallback() override;
   void SyncFromGuest() override;
 
   void CooperativeWaitBegin(XThread* thread) override;
-  void CooperativeWaitEnd(XThread* thread) override;
-  bool CooperativeMayAcquire(XThread* thread) override;
+  bool CooperativeWaitEnd(XThread* thread) override;
 
  private:
+  // Ends the wait of the first queued waiter, or of every one for a
+  // manual-reset event. Returns true if that used up the signal, which then
+  // never shows in the event's state. The caller holds
+  // global_critical_region_.
+  bool SignalWaiters();
+
   bool manual_reset_ = false;
   std::unique_ptr<xe::threading::Event> event_;
   // Guards the guest header, the mirror below and the host event together, so
-  // a reconcile never samples a kernel write half done.
-  std::mutex state_lock_;
+  // a reconcile never samples a kernel write half done. A private mutex would
+  // deadlock, since SyncFromGuest runs under the global region and a header
+  // access can fault into the watch handler, which takes it too.
+  xe::global_critical_region global_critical_region_;
   // Last signal_state this kernel wrote, so SyncFromGuest can tell a guest
-  // write from one of ours. Guarded by state_lock_.
+  // write from one of ours. Guarded by global_critical_region_.
   bool host_signaled_ = false;
-  // Parked cooperative waiters, so Pulse knows one will consume a set.
+  // Cooperative waiters in the order signals go to them. A WaitAll isn't here,
+  // it polls for all of its objects to be set at once.
   CooperativeWaiterFifo waiters_;
-  std::atomic<uint32_t> pulse_epoch_{0};
 };
 
 }  // namespace kernel

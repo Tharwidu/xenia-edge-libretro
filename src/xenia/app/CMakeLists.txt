@@ -9,6 +9,10 @@ endif()
 if(APPLE)
   # Drives the .app bundle directory name and the binary in Contents/MacOS/.
   set_target_properties(xenia-app PROPERTIES OUTPUT_NAME "Xenia-edge")
+elseif(WIN32)
+  # NVIDIA's driver applies its "Metrologic X4Metrolog" profile to any exe whose
+  # name starts with x and is 13 or more characters long.
+  set_target_properties(xenia-app PROPERTIES OUTPUT_NAME "xenia")
 else()
   set_target_properties(xenia-app PROPERTIES OUTPUT_NAME "xenia_edge")
 endif()
@@ -26,6 +30,11 @@ if(WIN32)
     ${PROJECT_SOURCE_DIR}/src/xenia/base/main_init_win.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/main_resources.rc
     ${PROJECT_SOURCE_DIR}/src/xenia/base/app_win32.manifest
+  )
+  # Files an .rc names in ICON statements aren't dependency-scanned.
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/main_resources.rc
+    PROPERTIES OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/assets/icon/icon.ico"
   )
   if(XE_TARGET_X86_64)
     # main_init runs the AVX feature check — it must itself not use AVX.
@@ -82,7 +91,6 @@ target_link_libraries(xenia-app PRIVATE
   xxhash
   xenia-app-discord
   xenia-apu-sdl
-  xenia-debug-ui
   xenia-helper-sdl
   xenia-hid-sdl
 )
@@ -103,11 +111,7 @@ endif()
 
 if(WIN32)
   target_link_libraries(xenia-app PRIVATE
-    xenia-apu-xaudio2
-    xenia-debug-gdb
-    xenia-gpu-d3d12
     xenia-hid-keyboard
-    xenia-ui-d3d12
     uxtheme
   )
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -170,33 +174,22 @@ elseif(APPLE)
     GENERATED TRUE
     MACOSX_PACKAGE_LOCATION Resources)
 
+  # CI sets XE_BUILD_VERSION for releases.
+  set(_xe_app_version "$ENV{XE_BUILD_VERSION}")
+  if(_xe_app_version STREQUAL "")
+    set(_xe_app_version "1.0")
+  endif()
   set_target_properties(xenia-app PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist"
     MACOSX_BUNDLE_BUNDLE_NAME "Xenia-edge"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.xenia.edge"
-    MACOSX_BUNDLE_BUNDLE_VERSION "1"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${_xe_app_version}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${_xe_app_version}"
     MACOSX_BUNDLE_ICON_FILE "AppIcon.icns")
 
   target_link_options(xenia-app PRIVATE
     "-Wl,-rpath,@executable_path/../Frameworks"
     "-Wl,-rpath,@loader_path/../Frameworks")
-  # Linking the imported Metal Shader Converter otherwise bakes its source-tree
-  # directory in as a third rpath, shipping a machine-specific path. The two
-  # rpaths above are explicit link options, so dropping the generated ones
-  # leaves only them.
-  set_target_properties(xenia-app PROPERTIES SKIP_BUILD_RPATH TRUE)
-
-  # The Metal Shader Converter dylib has an @rpath install name, so it has to
-  # sit in Frameworks for the rpaths above to find it. Copied before the
-  # codesign step below, which seals whatever is in the bundle.
-  add_custom_command(TARGET xenia-app POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E make_directory
-            "$<TARGET_BUNDLE_CONTENT_DIR:xenia-app>/Frameworks"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "$<TARGET_FILE:xenia-third-party-metal-shader-converter>"
-            "$<TARGET_BUNDLE_CONTENT_DIR:xenia-app>/Frameworks/"
-    VERBATIM)
 endif()
 
 xe_target_defaults(xenia-app)
@@ -228,5 +221,25 @@ xe_embed_compressed_bundle(xenia-app
     "${PROJECT_SOURCE_DIR}/build/data_repos/x360db/games.json"
     game_db)
 
+# Bake the original Xbox title database (games.json made from xemu-project/xdb
+# by tools/xdb-index.py). Regenerating it re-runs configure.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/assets/xdb/games.json")
+xe_embed_compressed_bundle(xenia-app
+    "${PROJECT_SOURCE_DIR}/assets/xdb/games.json"
+    xbox_db)
+
+# Bake the title update index (made from archive.org's xbox_360_title_updates
+# by tools/tu-index.py). Regenerating it re-runs configure.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/assets/title_updates/title_updates.json")
+xe_embed_compressed_bundle(xenia-app
+    "${PROJECT_SOURCE_DIR}/assets/title_updates/title_updates.json"
+    title_update_db)
+
 target_include_directories(xenia-app PRIVATE
     "${PROJECT_SOURCE_DIR}/third_party/rapidjson/include")
+
+if(XENIA_BUILD_TESTS)
+  add_subdirectory(testing)
+endif()

@@ -18,6 +18,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/math.h"
+#include "xenia/gpu/edram_sample_layout_spirv.h"
 #include "xenia/gpu/render_target_cache.h"
 #include "xenia/gpu/spirv_builder.h"
 #include "xenia/gpu/spirv_compatibility.h"
@@ -97,48 +98,6 @@ const EdramTransferModeInfo
 
 namespace {
 
-// Converts a raw 8-bit gamma-encoded byte (a uint scalar) to the midpoint of
-// its linear range. Used when a non-gamma EDRAM value is reinterpreted as
-// k_8_8_8_8_GAMMA for a linear unorm16 host render target. The midpoint, rather
-// than the exact lower edge produced by PWLGammaToLinear, keeps the value
-// safely inside the byte's range across the unorm16 quantization round-trip, so
-// a later linear -> gamma re-encode reproduces the original byte. Mirrors the
-// piecewise constants in the D3D12 render target cache.
-spv::Id GammaByteToLinearMidpoint(SpirvBuilder& builder, spv::Id byte_uint) {
-  spv::Id type_float = builder.makeFloatType(32);
-  spv::Id type_bool = builder.makeBoolType();
-  // F = float(byte) * recip + offset, with the piece selected by the byte.
-  spv::Id recip = builder.makeFloatConstant(1.0f / 1023.0f);
-  spv::Id offset = builder.makeFloatConstant(0.5f / 1023.0f);
-  struct Piece {
-    uint32_t threshold;
-    float recip;
-    float offset;
-  };
-  static const Piece kPieces[] = {
-      {64, 1.0f / 511.5f, -31.5f / 511.5f},
-      {96, 1.0f / 255.75f, -63.5f / 255.75f},
-      {192, 1.0f / 127.875f, -127.5f / 127.875f},
-  };
-  for (const Piece& piece : kPieces) {
-    spv::Id in_piece =
-        builder.createBinOp(spv::OpUGreaterThanEqual, type_bool, byte_uint,
-                            builder.makeUintConstant(piece.threshold));
-    recip = builder.createTriOp(spv::OpSelect, type_float, in_piece,
-                                builder.makeFloatConstant(piece.recip), recip);
-    offset =
-        builder.createTriOp(spv::OpSelect, type_float, in_piece,
-                            builder.makeFloatConstant(piece.offset), offset);
-  }
-  return builder.createBinOp(
-      spv::OpFAdd, type_float,
-      builder.createBinOp(
-          spv::OpFMul, type_float,
-          builder.createUnaryOp(spv::OpConvertUToF, type_float, byte_uint),
-          recip),
-      offset);
-}
-
 // XeFastDivMod from the Metal transfer shaders: the quotient from a float
 // reciprocal, then one correction step in each direction because the estimate
 // can land either side by one. Cheaper than OpUDiv where the divisor is a push
@@ -180,193 +139,6 @@ void FastDivMod(SpirvBuilder& builder, spv::Id x, spv::Id w,
           spv::OpSelect, type_uint, too_high,
           builder.createBinOp(spv::OpIAdd, type_uint, remainder, w),
           remainder));
-}
-
-struct CanonicalSampleCoords {
-  spv::Id u_guest;
-  spv::Id v_guest;
-  // Host subpixel offsets under resolution scaling, spv::NoResult when the
-  // axis isn't scaled.
-  spv::Id sub_x;
-  spv::Id sub_y;
-};
-
-// Indices of host samples that transfer sample remap helpers use:
-// - First sample bit of 4x - horizontal sample.
-// - Second sample bit of 4x - vertical sample.
-// - 2x:
-//   - Native 2x - top sample is 1 with the standard sample locations, bottom
-//     sample is 0.
-//   - 2x as 4x - top sample is 0, bottom sample is 3.
-
-// Converts the view pixel coordinates and host sample index to canonical
-// guest sample coordinates, with the host subpixel offsets carried along in
-// case of scaling.
-CanonicalSampleCoords CanonicalizeSample(
-    SpirvBuilder& builder, spv::Id type_uint, xenos::MsaaSamples msaa_samples,
-    bool msaa_2x_attachments_supported, spv::Id pixel_x, spv::Id pixel_y,
-    spv::Id host_sample_id, uint32_t scale_x, uint32_t scale_y) {
-  CanonicalSampleCoords result;
-  result.sub_x = spv::NoResult;
-  result.sub_y = spv::NoResult;
-  spv::Id guest_x = pixel_x;
-  spv::Id guest_y = pixel_y;
-  if (scale_x > 1) {
-    spv::Id const_scale_x = builder.makeUintConstant(scale_x);
-    guest_x =
-        builder.createBinOp(spv::OpUDiv, type_uint, pixel_x, const_scale_x);
-    result.sub_x =
-        builder.createBinOp(spv::OpUMod, type_uint, pixel_x, const_scale_x);
-  }
-  if (scale_y > 1) {
-    spv::Id const_scale_y = builder.makeUintConstant(scale_y);
-    guest_y =
-        builder.createBinOp(spv::OpUDiv, type_uint, pixel_y, const_scale_y);
-    result.sub_y =
-        builder.createBinOp(spv::OpUMod, type_uint, pixel_y, const_scale_y);
-  }
-  spv::Id const_uint_1 = builder.makeUintConstant(1);
-  spv::Id const_uint_2 = builder.makeUintConstant(2);
-  spv::Id const_uint_30 = builder.makeUintConstant(30);
-  if (msaa_samples >= xenos::MsaaSamples::k4X) {
-    // The guest sample index is the host sample index, bit 0 horizontal
-    // and bit 1 vertical for both.
-    // u = ((x >> 1) << 2) | ((sample & 1) << 1) | (x & 1)
-    result.u_guest = builder.createQuadOp(
-        spv::OpBitFieldInsert, type_uint,
-        builder.createQuadOp(spv::OpBitFieldInsert, type_uint, guest_x,
-                             host_sample_id, const_uint_1, const_uint_1),
-        builder.createBinOp(spv::OpShiftRightLogical, type_uint, guest_x,
-                            const_uint_1),
-        const_uint_2, const_uint_30);
-    // v = ((y >> 1) << 2) | ((sample >> 1) << 1) | (y & 1)
-    result.v_guest = builder.createQuadOp(
-        spv::OpBitFieldInsert, type_uint,
-        builder.createQuadOp(
-            spv::OpBitFieldInsert, type_uint, guest_y,
-            builder.createBinOp(spv::OpShiftRightLogical, type_uint,
-                                host_sample_id, const_uint_1),
-            const_uint_1, const_uint_1),
-        builder.createBinOp(spv::OpShiftRightLogical, type_uint, guest_y,
-                            const_uint_1),
-        const_uint_2, const_uint_30);
-  } else if (msaa_samples == xenos::MsaaSamples::k2X) {
-    // Guest sample 0 is the top one. Native 2x has the top at host sample
-    // 1, and 2x emulated as 4x has it at host sample 0.
-    spv::Id guest_sample;
-    if (msaa_2x_attachments_supported) {
-      guest_sample = builder.createBinOp(spv::OpBitwiseXor, type_uint,
-                                         host_sample_id, const_uint_1);
-    } else {
-      guest_sample = builder.createBinOp(spv::OpShiftRightLogical, type_uint,
-                                         host_sample_id, const_uint_1);
-    }
-    // u = (x & ~2) | (sample << 1)
-    result.u_guest =
-        builder.createQuadOp(spv::OpBitFieldInsert, type_uint, guest_x,
-                             guest_sample, const_uint_1, const_uint_1);
-    // v = ((y >> 1) << 2) | (x & 2) | (y & 1)
-    result.v_guest = builder.createQuadOp(
-        spv::OpBitFieldInsert, type_uint,
-        builder.createQuadOp(
-            spv::OpBitFieldInsert, type_uint, guest_y,
-            builder.createBinOp(spv::OpShiftRightLogical, type_uint, guest_x,
-                                const_uint_1),
-            const_uint_1, const_uint_1),
-        builder.createBinOp(spv::OpShiftRightLogical, type_uint, guest_y,
-                            const_uint_1),
-        const_uint_2, const_uint_30);
-  } else {
-    result.u_guest = guest_x;
-    result.v_guest = guest_y;
-  }
-  return result;
-}
-
-// Converts the canonical guest sample coordinates, along with the subpixel
-// offsets in case of scaling, back to view pixels and host sample index.
-// host_sample_id_out remains spv::NoResult for a single sampled view.
-void DecanonicalizeSample(SpirvBuilder& builder, spv::Id type_uint,
-                          xenos::MsaaSamples msaa_samples,
-                          bool msaa_2x_attachments_supported,
-                          const CanonicalSampleCoords& coords, uint32_t scale_x,
-                          uint32_t scale_y, spv::Id& pixel_x_out,
-                          spv::Id& pixel_y_out, spv::Id& host_sample_id_out) {
-  spv::Id const_uint_1 = builder.makeUintConstant(1);
-  spv::Id const_uint_2 = builder.makeUintConstant(2);
-  spv::Id const_uint_31 = builder.makeUintConstant(31);
-  spv::Id guest_x, guest_y;
-  host_sample_id_out = spv::NoResult;
-  if (msaa_samples >= xenos::MsaaSamples::k4X) {
-    // x = ((u >> 2) << 1) | (u & 1)
-    guest_x = builder.createQuadOp(
-        spv::OpBitFieldInsert, type_uint, coords.u_guest,
-        builder.createBinOp(spv::OpShiftRightLogical, type_uint, coords.u_guest,
-                            const_uint_2),
-        const_uint_1, const_uint_31);
-    // y = ((v >> 2) << 1) | (v & 1)
-    guest_y = builder.createQuadOp(
-        spv::OpBitFieldInsert, type_uint, coords.v_guest,
-        builder.createBinOp(spv::OpShiftRightLogical, type_uint, coords.v_guest,
-                            const_uint_2),
-        const_uint_1, const_uint_31);
-    // The host sample index is the guest sample index.
-    // sample = ((u >> 1) & 1) | (v & 2)
-    host_sample_id_out = builder.createBinOp(
-        spv::OpBitwiseOr, type_uint,
-        builder.createTriOp(spv::OpBitFieldUExtract, type_uint, coords.u_guest,
-                            const_uint_1, const_uint_1),
-        builder.createBinOp(spv::OpBitwiseAnd, type_uint, coords.v_guest,
-                            const_uint_2));
-  } else if (msaa_samples == xenos::MsaaSamples::k2X) {
-    // x = (u & ~3) | (v & 2) | (u & 1)
-    guest_x = builder.createQuadOp(
-        spv::OpBitFieldInsert, type_uint, coords.u_guest,
-        builder.createBinOp(spv::OpShiftRightLogical, type_uint, coords.v_guest,
-                            const_uint_1),
-        const_uint_1, const_uint_1);
-    // y = ((v >> 2) << 1) | (v & 1)
-    guest_y = builder.createQuadOp(
-        spv::OpBitFieldInsert, type_uint, coords.v_guest,
-        builder.createBinOp(spv::OpShiftRightLogical, type_uint, coords.v_guest,
-                            const_uint_2),
-        const_uint_1, const_uint_31);
-    // Guest sample 0 is the top one.
-    // sample = (u >> 1) & 1
-    spv::Id guest_sample =
-        builder.createTriOp(spv::OpBitFieldUExtract, type_uint, coords.u_guest,
-                            const_uint_1, const_uint_1);
-    if (msaa_2x_attachments_supported) {
-      host_sample_id_out = builder.createBinOp(spv::OpBitwiseXor, type_uint,
-                                               guest_sample, const_uint_1);
-    } else {
-      // The guest sample 1 is the host sample 3 when 2x is emulated as 4x.
-      host_sample_id_out =
-          builder.createQuadOp(spv::OpBitFieldInsert, type_uint, guest_sample,
-                               guest_sample, const_uint_1, const_uint_1);
-    }
-  } else {
-    guest_x = coords.u_guest;
-    guest_y = coords.v_guest;
-  }
-  pixel_x_out = guest_x;
-  if (scale_x > 1) {
-    assert_true(coords.sub_x != spv::NoResult);
-    pixel_x_out = builder.createBinOp(
-        spv::OpIAdd, type_uint,
-        builder.createBinOp(spv::OpIMul, type_uint, guest_x,
-                            builder.makeUintConstant(scale_x)),
-        coords.sub_x);
-  }
-  pixel_y_out = guest_y;
-  if (scale_y > 1) {
-    assert_true(coords.sub_y != spv::NoResult);
-    pixel_y_out = builder.createBinOp(
-        spv::OpIAdd, type_uint,
-        builder.createBinOp(spv::OpIMul, type_uint, guest_y,
-                            builder.makeUintConstant(scale_y)),
-        coords.sub_y);
-  }
 }
 
 }  // namespace
@@ -827,7 +599,7 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
           builder.createTriOp(
               spv::OpBitFieldUExtract, type_uint, address_constant,
               builder.makeUintConstant(0),
-              builder.makeUintConstant(xenos::kEdramPitchTilesBits)),
+              builder.makeUintConstant(kEdramTransferPitchTilesBits)),
           dest_tile_index_y),
       dest_tile_index_x);
 
@@ -877,53 +649,42 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
   // - Native 2x: top is 1 in Vulkan, bottom is 0.
   // - 2x as 4x: top is 0, bottom is 3.
 
-  // If the scale classes differ, convert the tile-local pixel coordinates to
-  // the source scale space - the remappings below transform between two
-  // layouts of one scale. The destination-space coordinates are saved for the
-  // host depth source. Sample indices don't change.
-  spv::Id dest_space_tile_pixel_x = dest_tile_pixel_x;
-  spv::Id dest_space_tile_pixel_y = dest_tile_pixel_y;
-  if (key.source_scale_native != key.dest_scale_native) {
-    if (key.dest_scale_native) {
-      // Native destination reading a scaled source - take the center host
-      // pixel of each guest pixel, like memexport and the resolve downscale
-      // do.
-      dest_tile_pixel_x = builder.createBinOp(
-          spv::OpIAdd, type_uint,
-          builder.createBinOp(spv::OpIMul, type_uint, dest_tile_pixel_x,
-                              builder.makeUintConstant(source_scale_x)),
-          builder.makeUintConstant(source_scale_x >> 1));
-      dest_tile_pixel_y = builder.createBinOp(
-          spv::OpIAdd, type_uint,
-          builder.createBinOp(spv::OpIMul, type_uint, dest_tile_pixel_y,
-                              builder.makeUintConstant(source_scale_y)),
-          builder.makeUintConstant(source_scale_y >> 1));
-    } else {
-      // Scaled destination reading a native source - duplicate guest pixels.
-      dest_tile_pixel_x =
-          builder.createBinOp(spv::OpUDiv, type_uint, dest_tile_pixel_x,
-                              builder.makeUintConstant(dest_scale_x));
-      dest_tile_pixel_y =
-          builder.createBinOp(spv::OpUDiv, type_uint, dest_tile_pixel_y,
-                              builder.makeUintConstant(dest_scale_y));
-    }
-  }
-
   // The transfer remaps the destination sample to the source sample through
   // the canonical sample coordinates, the layout is described in
-  // XeEdramOffsetBytes in edram.xesli.
+  // XeEdramOffsetBytes in edram.xesli. Between scale classes, multisampled
+  // views are converted there too since the host samples of a scaled view are
+  // placed across the guest pixel.
+  bool scale_classes_differ = key.source_scale_native != key.dest_scale_native;
   spv::Id source_sample_id = dest_sample_id;
   spv::Id source_tile_pixel_x = dest_tile_pixel_x;
   spv::Id source_tile_pixel_y = dest_tile_pixel_y;
   spv::Id source_color_half = spv::NoResult;
   if (key.source_msaa_samples != key.dest_msaa_samples ||
-      source_is_64bpp != dest_is_64bpp) {
-    // Remap the destination view sample to the source view using the canonical
-    // coordinates, both views are in the source scale space here.
+      source_is_64bpp != dest_is_64bpp ||
+      (scale_classes_differ &&
+       key.dest_msaa_samples != xenos::MsaaSamples::k1X)) {
     CanonicalSampleCoords canonical = CanonicalizeSample(
         builder, type_uint, key.dest_msaa_samples,
         options.msaa_2x_attachments_supported, dest_tile_pixel_x,
-        dest_tile_pixel_y, dest_sample_id, source_scale_x, source_scale_y);
+        dest_tile_pixel_y, dest_sample_id, dest_scale_x, dest_scale_y);
+    if (scale_classes_differ) {
+      if (key.dest_scale_native) {
+        // Native destination reading a scaled source - take the center
+        // subpixel of each guest sample, like memexport and the resolve
+        // downscale do.
+        canonical.sub_x = source_scale_x > 1
+                              ? builder.makeUintConstant(source_scale_x >> 1)
+                              : spv::NoResult;
+        canonical.sub_y = source_scale_y > 1
+                              ? builder.makeUintConstant(source_scale_y >> 1)
+                              : spv::NoResult;
+      } else {
+        // Scaled destination reading a native source - duplicate guest
+        // samples.
+        canonical.sub_x = spv::NoResult;
+        canonical.sub_y = spv::NoResult;
+      }
+    }
     if (dest_is_64bpp && !source_is_64bpp) {
       // The low 32bpp half of the 64bpp destination sample is obtained from
       // the source pixel at u = 2 * u_64bpp, and the high half comes from the
@@ -949,14 +710,33 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
     if (source_host_sample_id != spv::NoResult) {
       source_sample_id = source_host_sample_id;
     }
+  } else if (scale_classes_differ) {
+    // Single sampled views of the same format in different scale classes.
+    if (key.dest_scale_native) {
+      // Native destination reading a scaled source - take the center host
+      // pixel of each guest pixel.
+      source_tile_pixel_x = builder.createBinOp(
+          spv::OpIAdd, type_uint,
+          builder.createBinOp(spv::OpIMul, type_uint, dest_tile_pixel_x,
+                              builder.makeUintConstant(source_scale_x)),
+          builder.makeUintConstant(source_scale_x >> 1));
+      source_tile_pixel_y = builder.createBinOp(
+          spv::OpIAdd, type_uint,
+          builder.createBinOp(spv::OpIMul, type_uint, dest_tile_pixel_y,
+                              builder.makeUintConstant(source_scale_y)),
+          builder.makeUintConstant(source_scale_y >> 1));
+    } else {
+      // Scaled destination reading a native source - duplicate guest pixels.
+      source_tile_pixel_x =
+          builder.createBinOp(spv::OpUDiv, type_uint, dest_tile_pixel_x,
+                              builder.makeUintConstant(dest_scale_x));
+      source_tile_pixel_y =
+          builder.createBinOp(spv::OpUDiv, type_uint, dest_tile_pixel_y,
+                              builder.makeUintConstant(dest_scale_y));
+    }
   }
   assert_true((source_color_half != spv::NoResult) ==
               (source_is_64bpp && !dest_is_64bpp));
-
-  // Source coordinates are derived - the host depth source path below needs
-  // the destination-space coordinates back.
-  dest_tile_pixel_x = dest_space_tile_pixel_x;
-  dest_tile_pixel_y = dest_space_tile_pixel_y;
 
   uint32_t source_pixel_width_dwords_log2 =
       uint32_t(key.source_msaa_samples >= xenos::MsaaSamples::k4X) +
@@ -995,23 +775,23 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
               spv::OpIAdd, type_uint, dest_tile_index,
               builder.createTriOp(
                   spv::OpBitFieldUExtract, type_uint, address_constant,
-                  builder.makeUintConstant(xenos::kEdramPitchTilesBits * 2),
+                  builder.makeUintConstant(kEdramTransferPitchTilesBits * 2),
                   builder.makeUintConstant(xenos::kEdramBaseTilesBits))),
-          builder.makeUintConstant(xenos::kEdramTileCount - 1)),
+          builder.makeUintConstant(options.edram_tile_count - 1)),
       builder.createBinOp(
           spv::OpIMul, type_uint,
           builder.createTriOp(
               spv::OpBitFieldUExtract, type_uint, address_constant,
-              builder.makeUintConstant(xenos::kEdramPitchTilesBits * 2 +
+              builder.makeUintConstant(kEdramTransferPitchTilesBits * 2 +
                                        xenos::kEdramBaseTilesBits),
               builder.makeUintConstant(1)),
-          builder.makeUintConstant(xenos::kEdramTileCount)));
+          builder.makeUintConstant(options.edram_tile_count)));
   // Split the source 32bpp tile index into X and Y tile index within the source
   // image.
   spv::Id source_pitch_tiles = builder.createTriOp(
       spv::OpBitFieldUExtract, type_uint, address_constant,
-      builder.makeUintConstant(xenos::kEdramPitchTilesBits),
-      builder.makeUintConstant(xenos::kEdramPitchTilesBits));
+      builder.makeUintConstant(kEdramTransferPitchTilesBits),
+      builder.makeUintConstant(kEdramTransferPitchTilesBits));
   spv::Id source_tile_index_y = spv::NoResult;
   spv::Id source_tile_index_x = spv::NoResult;
   if (options.fast_pitch_divmod) {
@@ -1252,39 +1032,14 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
         case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
         case xenos::ColorRenderTargetFormat::
             k_2_10_10_10_FLOAT_AS_16_16_16_16: {
-          spv::Id width_rgb = builder.makeUintConstant(10);
-          spv::Id float_0 = builder.makeFloatConstant(0.0f);
-          spv::Id float_1 = builder.makeFloatConstant(1.0f);
-          spv::Id unorm_round_offset = builder.makeFloatConstant(0.5f);
-          spv::Id unorm_scale_a = builder.makeFloatConstant(3.0f);
-          spv::Id offset_a = builder.makeUintConstant(30);
-          spv::Id width_a = builder.makeUintConstant(2);
           for (uint32_t i = 0; i < 2; ++i) {
             // Float16 has a wider range for both color and alpha, also NaNs -
             // clamp and convert.
-            packed[i] = SpirvShaderTranslator::UnclampedFloat32To7e3(
-                builder, source_color[i][0], ext_inst_glsl_std_450);
-            for (uint32_t j = 1; j < 3; ++j) {
-              packed[i] = builder.createQuadOp(
-                  spv::OpBitFieldInsert, type_uint, packed[i],
-                  SpirvShaderTranslator::UnclampedFloat32To7e3(
-                      builder, source_color[i][j], ext_inst_glsl_std_450),
-                  builder.makeUintConstant(10 * j), width_rgb);
-            }
-            // Saturate and convert the alpha.
-            spv::Id alpha_saturated = builder.createTriBuiltinCall(
-                type_float, ext_inst_glsl_std_450, GLSLstd450NClamp,
-                source_color[i][3], float_0, float_1);
-            packed[i] = builder.createQuadOp(
-                spv::OpBitFieldInsert, type_uint, packed[i],
-                builder.createUnaryOp(
-                    spv::OpConvertFToU, type_uint,
-                    builder.createBinOp(
-                        spv::OpFAdd, type_float,
-                        builder.createBinOp(spv::OpFMul, type_float,
-                                            alpha_saturated, unorm_scale_a),
-                        unorm_round_offset)),
-                offset_a, width_a);
+            packed[i] = SpirvShaderTranslator::ColorTo7e3Packed(
+                builder, source_color[i], 4,
+                source_color_format == xenos::ColorRenderTargetFormat::
+                                           k_2_10_10_10_FLOAT_AS_16_16_16_16,
+                ext_inst_glsl_std_450);
           }
         } break;
         // All 64bpp formats, and all 16 bits per component formats, are
@@ -1614,35 +1369,14 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
                                 output_fragment_data);
           } else {
             // Float16 has a wider range for both color and alpha, also NaNs -
-            // clamp and convert.
-            packed = SpirvShaderTranslator::UnclampedFloat32To7e3(
-                builder, source_color[0][0], ext_inst_glsl_std_450);
-            if (mode.output != EdramTransferOutput::kStencilBit) {
-              spv::Id width_rgb = builder.makeUintConstant(10);
-              for (uint32_t i = 1; i < 3; ++i) {
-                packed = builder.createQuadOp(
-                    spv::OpBitFieldInsert, type_uint, packed,
-                    SpirvShaderTranslator::UnclampedFloat32To7e3(
-                        builder, source_color[0][i], ext_inst_glsl_std_450),
-                    builder.makeUintConstant(10 * i), width_rgb);
-              }
-              // Saturate and convert the alpha.
-              spv::Id alpha_saturated = builder.createTriBuiltinCall(
-                  type_float, ext_inst_glsl_std_450, GLSLstd450NClamp,
-                  source_color[0][3], builder.makeFloatConstant(0.0f),
-                  builder.makeFloatConstant(1.0f));
-              packed = builder.createQuadOp(
-                  spv::OpBitFieldInsert, type_uint, packed,
-                  builder.createUnaryOp(
-                      spv::OpConvertFToU, type_uint,
-                      builder.createBinOp(
-                          spv::OpFAdd, type_float,
-                          builder.createBinOp(spv::OpFMul, type_float,
-                                              alpha_saturated,
-                                              builder.makeFloatConstant(3.0f)),
-                          builder.makeFloatConstant(0.5f))),
-                  builder.makeUintConstant(30), builder.makeUintConstant(2));
-            }
+            // clamp and convert. A stencil bit only takes the red, the only
+            // component loaded then.
+            packed = SpirvShaderTranslator::ColorTo7e3Packed(
+                builder, source_color[0],
+                mode.output == EdramTransferOutput::kStencilBit ? 1 : 4,
+                source_color_format == xenos::ColorRenderTargetFormat::
+                                           k_2_10_10_10_FLOAT_AS_16_16_16_16,
+                ext_inst_glsl_std_450);
           }
         } break;
         case xenos::ColorRenderTargetFormat::k_16_16:
@@ -1736,44 +1470,11 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
           switch (dest_color_format) {
             case xenos::ColorRenderTargetFormat::k_8_8_8_8:
             case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA: {
-              // Same-base 7e3 source, decode to [0, 1] rather than
-              // bit-reinterpret. Never a gamma dest, which has no encode here.
-              // See IsTransferValueConverted7e3And8888.
-              if (key.value_convert && source_is_color &&
-                  dest_color_format ==
-                      xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
-                  xenos::GetStorageColorFormat(source_color_format) ==
-                      xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT) {
-                id_vector_temp.clear();
-                for (uint32_t i = 0; i < 3; ++i) {
-                  id_vector_temp.push_back(builder.createTriBuiltinCall(
-                      type_float, ext_inst_glsl_std_450, GLSLstd450NClamp,
-                      SpirvShaderTranslator::Float7e3To32(
-                          builder, packed, 10 * i, false,
-                          ext_inst_glsl_std_450),
-                      builder.makeFloatConstant(0.0f),
-                      builder.makeFloatConstant(1.0f)));
-                }
-                id_vector_temp.push_back(builder.createBinOp(
-                    spv::OpFMul, type_float,
-                    builder.createUnaryOp(
-                        spv::OpConvertUToF, type_float,
-                        builder.createTriOp(spv::OpBitFieldUExtract, type_uint,
-                                            packed,
-                                            builder.makeUintConstant(30),
-                                            builder.makeUintConstant(2))),
-                    builder.makeFloatConstant(1.0f / 3.0f)));
-                builder.createStore(builder.createCompositeConstruct(
-                                        type_fragment_data, id_vector_temp),
-                                    output_fragment_data);
-                break;
-              }
               // For a gamma destination stored as linear in unorm16, the raw
-              // EDRAM bytes are reinterpreted as gamma and decoded to the
-              // midpoint of each byte's linear range (alpha stays linear). The
-              // midpoint survives the unorm16 round-trip so a later re-encode
-              // reproduces the byte. Reaching the gamma format implies
-              // gamma_render_target_as_unorm16.
+              // EDRAM bytes are reinterpreted as gamma and decoded to the lower
+              // end of each byte's linear range (alpha stays linear), which a
+              // later re-encode rounds back to the byte. Reaching the gamma
+              // format implies gamma_render_target_as_unorm16.
               bool is_gamma = dest_color_format ==
                               xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
               spv::Id component_width = builder.makeUintConstant(8);
@@ -1783,16 +1484,16 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
                 spv::Id byte_uint = builder.createTriOp(
                     spv::OpBitFieldUExtract, type_uint, packed,
                     builder.makeUintConstant(8 * i), component_width);
+                spv::Id component = builder.createBinOp(
+                    spv::OpFMul, type_float,
+                    builder.createUnaryOp(spv::OpConvertUToF, type_float,
+                                          byte_uint),
+                    unorm_scale);
                 if (is_gamma && i < 3) {
-                  id_vector_temp.push_back(
-                      GammaByteToLinearMidpoint(builder, byte_uint));
-                } else {
-                  id_vector_temp.push_back(builder.createBinOp(
-                      spv::OpFMul, type_float,
-                      builder.createUnaryOp(spv::OpConvertUToF, type_float,
-                                            byte_uint),
-                      unorm_scale));
+                  component = SpirvShaderTranslator::PWLGammaToLinear(
+                      &builder, component, true, ext_inst_glsl_std_450);
                 }
+                id_vector_temp.push_back(component);
               }
               builder.createStore(builder.createCompositeConstruct(
                                       type_fragment_data, id_vector_temp),
@@ -1941,16 +1642,16 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
                     builder.createTriOp(
                         spv::OpBitFieldUExtract, type_uint,
                         host_depth_address_constant,
-                        builder.makeUintConstant(xenos::kEdramPitchTilesBits *
+                        builder.makeUintConstant(kEdramTransferPitchTilesBits *
                                                  2),
                         builder.makeUintConstant(xenos::kEdramBaseTilesBits))),
-                builder.makeUintConstant(xenos::kEdramTileCount - 1));
+                builder.makeUintConstant(options.edram_tile_count - 1));
             // Split the host depth source tile index into X and Y tile index
             // within the source image.
             spv::Id host_depth_source_pitch_tiles = builder.createTriOp(
                 spv::OpBitFieldUExtract, type_uint, host_depth_address_constant,
-                builder.makeUintConstant(xenos::kEdramPitchTilesBits),
-                builder.makeUintConstant(xenos::kEdramPitchTilesBits));
+                builder.makeUintConstant(kEdramTransferPitchTilesBits),
+                builder.makeUintConstant(kEdramTransferPitchTilesBits));
             spv::Id host_depth_source_tile_index_y = spv::NoResult;
             spv::Id host_depth_source_tile_index_x = spv::NoResult;
             if (options.fast_pitch_divmod) {
@@ -1971,23 +1672,25 @@ std::vector<uint32_t> BuildEdramTransferShaderSpirv(
                 spv::OpBitcast, type_int,
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
-                    builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(
-                                            dest_tile_width_samples >>
-                                            uint32_t(key.source_msaa_samples >=
-                                                     xenos::MsaaSamples::k4X)),
-                                        host_depth_source_tile_index_x),
+                    builder.createBinOp(
+                        spv::OpIMul, type_uint,
+                        builder.makeUintConstant(
+                            dest_tile_width_samples >>
+                            uint32_t(key.host_depth_source_msaa_samples >=
+                                     xenos::MsaaSamples::k4X)),
+                        host_depth_source_tile_index_x),
                     host_depth_source_tile_pixel_x));
             spv::Id host_depth_source_pixel_y_int = builder.createUnaryOp(
                 spv::OpBitcast, type_int,
                 builder.createBinOp(
                     spv::OpIAdd, type_uint,
-                    builder.createBinOp(spv::OpIMul, type_uint,
-                                        builder.makeUintConstant(
-                                            dest_tile_height_samples >>
-                                            uint32_t(key.source_msaa_samples >=
-                                                     xenos::MsaaSamples::k2X)),
-                                        host_depth_source_tile_index_y),
+                    builder.createBinOp(
+                        spv::OpIMul, type_uint,
+                        builder.makeUintConstant(
+                            dest_tile_height_samples >>
+                            uint32_t(key.host_depth_source_msaa_samples >=
+                                     xenos::MsaaSamples::k2X)),
+                        host_depth_source_tile_index_y),
                     host_depth_source_tile_pixel_y));
             // Load the host depth source.
             spv::Builder::TextureParameters

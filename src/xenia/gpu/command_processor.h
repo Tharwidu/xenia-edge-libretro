@@ -10,6 +10,7 @@
 #ifndef XENIA_GPU_COMMAND_PROCESSOR_H_
 #define XENIA_GPU_COMMAND_PROCESSOR_H_
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -35,9 +36,6 @@
 #include "xenia/ui/presenter.h"
 
 namespace xe {
-
-class ByteStream;
-
 namespace gpu {
 
 enum class GPUSetting {
@@ -45,7 +43,6 @@ enum class GPUSetting {
   MemexportEnable,
   MemexportAwaitPixelExports,
   MemexportAwaitVertexExports,
-  OcclusionQueryVIZ,
 };
 
 // Occlusion queries - ZPD report mode.
@@ -64,7 +61,7 @@ bool GetGPUSetting(GPUSetting setting);
 // backend can hold them.
 bool IsMemexportAwaited(bool used_vertex, bool used_pixel);
 
-// Shared pool capacity for D3D12 and Vulkan.
+// Host query pool capacity.
 constexpr uint32_t kQueryPoolCapacity = 8192;
 
 // Contiguous range of query indices for batched resolve/copy operations.
@@ -139,6 +136,9 @@ class CommandProcessor {
   virtual ~CommandProcessor();
   uint32_t counter() const { return counter_; }
   void increment_counter() { counter_++; }
+  // Call after the guest's vblank interrupt callback has run, as it may have
+  // written what a WAIT_REG_MEM is polling.
+  void WakeWaitRegMem() { wait_reg_mem_event_->Set(); }
 
   Shader* active_vertex_shader() const { return active_vertex_shader_; }
   Shader* active_pixel_shader() const { return active_pixel_shader_; }
@@ -154,6 +154,8 @@ class CommandProcessor {
   // Safe from any thread, even while the context is being torn down.
   std::string GetTitleStateSuffix() const;
 
+  // Runs fn on the worker thread, right away if already on it with nothing
+  // queued. Callable from any thread.
   void CallInThread(std::function<void()> fn);
 
   // Dumps the EDRAM contents to a raw file.
@@ -165,14 +167,13 @@ class CommandProcessor {
   virtual void InvalidateGpuMemory();
   virtual void ClearReadbackBuffers();
 
-  TraceWriter& trace_writer() { return trace_writer_; }
-
   // Whether resolve output reaches guest RAM when the CPU accesses it.
   bool IsReadbackResolveEnabled() const;
 
   // Get cached ZPD mode (avoids string parsing every frame).
   ZPDMode GetZPDMode() const { return cached_zpd_mode_; }
-  // Set ZPD mode (updates both cvar and cached value).
+  // Set ZPD mode (updates both cvar and cached value). Callable from any
+  // thread, the query state switches over on the command processor thread.
   void SetZPDMode(ZPDMode mode);
 
   // "Desired" is for the external thread managing the post-processing effect.
@@ -200,7 +201,11 @@ class CommandProcessor {
       const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
       std::function<void()> completion_callback = nullptr);
 
-  virtual void RequestFrameTrace(const std::filesystem::path& root_path);
+  void RequestFrameTrace(const std::filesystem::path& root_path);
+  // Sets the frame numbers to capture as frame traces, counted by the swaps
+  // before them. Must be called before Initialize.
+  void SetTraceFrameNumbers(const std::filesystem::path& root_path,
+                            std::vector<uint32_t> frame_numbers);
   virtual void BeginTracing(const std::filesystem::path& root_path);
   virtual void EndTracing();
   // Safe from any thread, the writer is closed on the next swap.
@@ -209,7 +214,32 @@ class CommandProcessor {
     return trace_state_ == TraceState::kStreaming;
   }
 
+  // Complete queued accesses before playback overwrites aliased guest RAM.
+  virtual void TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                            uint32_t length) {}
+  // Waits for the GPU work so far and makes the guest memory it wrote in
+  // [base, base + size) visible to the host, on the command processor thread.
+  // Returns false if the work didn't complete.
+  virtual bool AwaitGuestMemoryWrites(uint32_t base, uint32_t size) {
+    return true;
+  }
   virtual void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) = 0;
+
+  // Totals of the work given to the host GPU since initialization.
+  struct HostGpuTotals {
+    // Time the GPU spent on the submissions.
+    uint64_t busy_ns = 0;
+    uint64_t submissions = 0;
+    // Submissions with their time missing from busy_ns.
+    uint64_t untimed_submissions = 0;
+    uint64_t render_passes = 0;
+    // Guest pipelines created.
+    uint64_t pipelines = 0;
+  };
+  // Waits for the GPU work so far and gets the totals including it, on the
+  // command processor thread. Returns false if the work didn't complete or the
+  // GPU can't time it.
+  virtual bool AwaitHostGpuTotals(HostGpuTotals& totals_out) { return false; }
 
   // Shadowed by backends that route memory export through guest RAM (see
   // command_processor_memexport.inc). A no-op where export output never
@@ -228,7 +258,11 @@ class CommandProcessor {
       const reg::DC_LUT_30_COLOR* new_gamma_ramp_256_entry_table,
       const reg::DC_LUT_PWL_DATA* new_gamma_ramp_pwl_rgb,
       uint32_t new_gamma_ramp_rw_component);
-  virtual void RestoreEdramSnapshot(const void* snapshot) = 0;
+  // DC_LUT_AUTOFILL: fills the 256-entry table's channels that the
+  // DC_LUT_WRITE_EN_MASK value enables with the linear ramp.
+  void AutofillGammaRamp256EntryTable(uint32_t write_enable_mask);
+  virtual void RestoreEdramSnapshot(const void* snapshot,
+                                    size_t size_bytes) = 0;
 
   void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
   void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2);
@@ -238,13 +272,6 @@ class CommandProcessor {
   void LogRegisterSet(uint32_t register_index, uint32_t value);
   void LogRegisterSets(uint32_t base_register_index, const uint32_t* values,
                        uint32_t n_values);
-
-  bool is_paused() const { return paused_; }
-  void Pause();
-  void Resume();
-
-  bool Save(ByteStream* stream);
-  bool Restore(ByteStream* stream);
 
  protected:
   struct IndexBufferInfo {
@@ -277,22 +304,31 @@ class CommandProcessor {
     return (uint64_t(address) << 32) | uint64_t(length);
   }
 
-  // Constants for the shared resolve-downscale compute shader (used by the
-  // D3D12 and Vulkan backends to downscale a scaled resolve back to 1x).
+  // Constants for the resolve-downscale compute shader, which downscales a
+  // scaled resolve back to 1x.
   struct ResolveDownscaleConstants {
     uint32_t scale_x;          // 1 to kMaxDrawResolutionScaleAlongAxis
     uint32_t scale_y;          // 1 to kMaxDrawResolutionScaleAlongAxis
     uint32_t pixel_size_log2;  // 0=8bit, 1=16bit, 2=32bit, 3=64bit
-    uint32_t tile_count;       // Number of 32x32 tiles to process
-    // Byte offset into the source buffer. On D3D12 this is 0 (the offset is
-    // baked into the source SRV); on Vulkan it is the real byte offset.
+    uint32_t chunk_count;      // Number of 1 KB chunks of 1x data to write
+    // Byte offset into the source buffer.
     uint32_t source_offset_bytes;
     // When non-zero, apply half-pixel offset correction by sampling from
     // (scale/2, scale/2) within each scaled block instead of (0, 0).
     uint32_t half_pixel_offset;
   };
+  // The resolve-downscale shader takes one 1 KB chunk per group, in rows of
+  // 2^15 groups.
+  static void GetResolveDownscaleGroupCounts(uint32_t chunk_count,
+                                             uint32_t& group_count_x_out,
+                                             uint32_t& group_count_y_out) {
+    group_count_x_out = std::min(chunk_count, UINT32_C(1) << 15);
+    group_count_y_out = (chunk_count + ((UINT32_C(1) << 15) - 1)) >> 15;
+  }
 
   void WorkerThreadMain();
+  bool HasPendingFunctions() const;
+  void RunPendingFunctions();
   virtual bool SetupContext() = 0;
   virtual void ShutdownContext() = 0;
   // Built once the context is set up, and kept until it shuts down.
@@ -378,6 +414,12 @@ class CommandProcessor {
   // Waits for a submission held-back signals wait for, ending it first if it is
   // still being recorded.
   virtual void AwaitSubmissionForHeldSignals(uint64_t submission) {}
+  // Waits for an ended submission that held-back signals wait for, for no
+  // longer than the timeout. Returns false if the backend couldn't wait.
+  virtual bool AwaitSubmissionForHeldSignalsWithTimeout(uint64_t submission,
+                                                        uint64_t timeout_ns) {
+    return false;
+  }
 
   // Fences and interrupts, which the guest takes as the GPU being past the
   // commands before them. One is held back until export output ahead of it is
@@ -396,6 +438,10 @@ class CommandProcessor {
   // Performs held-back signals up to the last one writing physical_address,
   // waiting for the GPU so the command processor can read it.
   void AwaitHeldSignalsWriting(uint32_t physical_address);
+  // Waits for the submission of the first held-back signal for no longer than
+  // the timeout and performs the signals whose submission has completed.
+  // Returns false if no signal is held or the backend couldn't wait.
+  bool AwaitHeldSignalWithTimeout(uint64_t timeout_ns);
   // Waits for export output and performs all held-back signals.
   void AwaitHeldSignalsAndMemexport();
 
@@ -466,6 +512,10 @@ class CommandProcessor {
     uint64_t speculative_corrections = 0;
     // Reports force-retired on the backstop deadline with segments unresolved.
     uint64_t retires_abandoned = 0;
+    // Strict GPU waits that the guest wrote new commands during, and their
+    // total time.
+    uint64_t strict_waits_delaying = 0;
+    uint64_t strict_waits_delaying_us = 0;
     uint64_t last_log_frame = 0;
 
     void Reset(uint64_t current_frame) {
@@ -587,6 +637,10 @@ class CommandProcessor {
   void OnVIZSurveyDraw(bool measured);
   // Backend reports a resolved segment here.
   void OnVIZQueryResolved(uint32_t id, uint64_t generation, bool visible);
+  // PA_SC_VIZ_QUERY_STATUS_0/1: a query's end sets or clears its bit.
+  void WriteVIZQueryStatus(uint32_t id, bool visible);
+  // The status word as the CP copies it, once its ended queries resolve.
+  uint32_t ReadVIZQueryStatus(uint32_t index);
   // Whether a draw with a VIZ token runs. If it does, viz_draw_predicate_
   // is set when the backend has to predicate it. Memexport and copy draws
   // pass through untouched, since a cull or a predicate would lose their side
@@ -647,7 +701,7 @@ class CommandProcessor {
   }
   virtual bool IssueCopy() { return false; }
 
-  // Debug marker stubs for base class (overridden by D3D12/Vulkan backends).
+  // Debug marker stubs for base class (overridden by the Vulkan backend).
   bool debug_markers_enabled() const { return false; }
   void PushDebugMarker(const char* format, ...) {}
   void PopDebugMarker() {}
@@ -748,14 +802,36 @@ class CommandProcessor {
   };
   TraceState trace_state_ = TraceState::kDisabled;
   std::filesystem::path trace_stream_path_;
+  // When BeginTracing was called, for the stream file name.
+  std::string trace_stream_timestamp_;
   std::filesystem::path trace_frame_path_;
   // Full path of the frame trace currently being written, so the reference
   // screenshot can be saved beside it when the frame closes.
   std::filesystem::path trace_frame_file_path_;
+  // Frame numbers passed to SetTraceFrameNumbers, and the number of swaps
+  // executed so far that they are compared against (counter_ also counts
+  // vblanks, so it skips numbers between swaps).
+  std::vector<uint32_t> trace_frame_numbers_;
+  uint32_t trace_swap_count_ = 0;
+
+  // Front buffer region the display scaler scans out, 0 until set.
+  uint32_t scaler_source_width_ = 0;
+  uint32_t scaler_source_height_ = 0;
+  // The last swap, presented again when a scaler change follows it before
+  // anything is drawn.
+  uint32_t swap_fetch_[6] = {};
+  uint32_t swap_frontbuffer_ptr_ = 0;
+  uint32_t swap_frontbuffer_width_ = 0;
+  uint32_t swap_frontbuffer_height_ = 0;
+  bool swap_representable_ = false;
+  // VdSwap color space of the swap being issued, 0 for RGB.
+  uint32_t swap_color_space_ = 0;
 
   std::atomic<bool> worker_running_;
   kernel::object_ref<kernel::XHostThread> worker_thread_;
 
+  // Pushed from any thread, run on the worker thread.
+  mutable std::mutex pending_fns_mutex_;
   std::queue<std::function<void()>> pending_fns_;
 
   // MicroEngine binary from PM4_ME_INIT
@@ -772,9 +848,14 @@ class CommandProcessor {
 
   std::unique_ptr<xe::threading::Event> write_ptr_index_event_;
   std::atomic<uint32_t> write_ptr_index_;
+  // Ends a WAIT_REG_MEM's wait between polls early.
+  std::unique_ptr<xe::threading::Event> wait_reg_mem_event_;
 
   uint64_t bin_select_ = 0xFFFFFFFFull;
   uint64_t bin_mask_ = 0xFFFFFFFFull;
+  // Whether a draw has been issued since the last SCREEN_EXT_INIT so a screen
+  // extents report is no longer the empty box INIT sets.
+  bool screen_extents_drawn_ = false;
 
   Shader* active_vertex_shader_ = nullptr;
   Shader* active_pixel_shader_ = nullptr;
@@ -783,15 +864,14 @@ class CommandProcessor {
   // 0 if unknown (loaded immediately, embedded in the command buffer).
   uint32_t active_vertex_shader_ucode_address_ = 0;
 
-  bool paused_ = false;
-
   // By default (such as for tools), post-processing is disabled.
   // "Desired" is for the external thread managing the post-processing effect.
   SwapPostEffect swap_post_effect_desired_ = SwapPostEffect::kNone;
   SwapPostEffect swap_post_effect_actual_ = SwapPostEffect::kNone;
 
-  // Cached ZPD occlusion query mode (defaults to fake)
-  ZPDMode cached_zpd_mode_ = ZPDMode::kFake;
+  // Cached ZPD occlusion query mode (defaults to fake). Set from the UI
+  // thread, zpd_mode_ follows it on the command processor thread.
+  std::atomic<ZPDMode> cached_zpd_mode_{ZPDMode::kFake};
 
   // For host frame rate limiting at IssueSwap
   uint64_t last_swap_time_ = 0;

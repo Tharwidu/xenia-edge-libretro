@@ -9,7 +9,7 @@
 
 #include "xenia/ui/imgui_audio_dialog.h"
 
-#include <cfloat>
+#include <algorithm>
 
 #include "third_party/imgui/imgui.h"
 #include "xenia/apu/apu_flags.h"
@@ -22,6 +22,8 @@ ImGuiAudioDialog::ImGuiAudioDialog(ImGuiDrawer* drawer,
                                    hid::InputSystem* input_system)
     : ImGuiGamepadDialog(drawer, input_system) {
   volume_percent_ = cvars::volume > 100 ? 100 : static_cast<int>(cvars::volume);
+  headset_volume_percent_ =
+      static_cast<int>(std::min(cvars::headset_volume, 100u));
 }
 
 void ImGuiAudioDialog::OnClose() {
@@ -54,13 +56,13 @@ void ImGuiAudioDialog::OnDraw(ImGuiIO& io) {
   ImVec2 center = ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
   ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 
-  // Ensure window has reasonable minimum width
+  // A set width for the full-width slider, which would otherwise keep the
+  // window from shrinking.
   float title_width = ImGui::CalcTextSize("Audio").x;
-  float min_width = (title_width + ImGui::GetStyle().WindowPadding.x * 2 +
-                     ImGui::GetFrameHeight()) *
-                    3.0f;
-  ImGui::SetNextWindowSizeConstraints(ImVec2(min_width, 0),
-                                      ImVec2(FLT_MAX, FLT_MAX));
+  float window_width = (title_width + ImGui::GetStyle().WindowPadding.x * 2 +
+                        ImGui::GetFrameHeight()) *
+                       3.0f;
+  ImGui::SetNextWindowSize(ImVec2(window_width, 0.0f), ImGuiCond_Always);
 
   bool is_open = true;
   if (ImGui::Begin("Audio", &is_open,
@@ -94,6 +96,22 @@ void ImGuiAudioDialog::OnDraw(ImGuiIO& io) {
 
     if (changed && on_change_callback_) {
       on_change_callback_();
+    }
+
+    // Other players in voice chat, on the headset output.
+    ImGui::Text("Voice Chat");
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::SliderInt("##headset_volume", &headset_volume_percent_, 0, 100,
+                         "%d%%", ImGuiSliderFlags_None)) {
+      apu::SetHeadsetVolumePersistent(
+          static_cast<uint32_t>(headset_volume_percent_));
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+      config::SaveConfig();
+    }
+    if (!ImGui::IsItemActive()) {
+      headset_volume_percent_ =
+          static_cast<int>(std::min(cvars::headset_volume, 100u));
     }
 
     ImGui::End();

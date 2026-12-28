@@ -51,21 +51,10 @@ namespace gpu {
 //    or hi-stencil aren't included in ZFail or StencilFail respectively.
 //
 // Modern PC GPUs can only count ZPass. For finicky titles that need the other
-// counts, ROV & FSI can count them all in shader at the cost of heavy atomics
-// (see occlusion_query_full_counters) and RTV & FBO can supplement ZPass with
-// pre-test coverage for an approximate Total, but can't distinguish ZFail from
-// StencilFail.
+// counts, occlusion_query_full_counters supplements ZPass with pre-test
+// coverage counted in the pixel shader for an approximate Total, but can't
+// distinguish ZFail from StencilFail.
 struct XenosZPDReport {
-  // Host counter buffer slot layout, one slot per pool query index.
-  enum CounterIndex : uint32_t {
-    kTotal,
-    kZFail,
-    kZPass,
-    kStencilFail,
-    kCount,
-  };
-  static constexpr uint32_t kCounterSizeBytes = kCount * sizeof(uint32_t);
-
   uint64_t z_fail = 0;
   uint64_t z_pass = 0;
   uint64_t stencil_fail = 0;
@@ -94,15 +83,6 @@ struct XenosZPDReport {
     XenosZPDReport report;
     report.z_pass = passed;
     report.z_fail = std::max(coverage, passed) - passed;
-    return report;
-  }
-
-  // Counter slot filled by the interlock shaders.
-  static XenosZPDReport FromCounterSlot(const uint32_t* slot) {
-    XenosZPDReport report;
-    report.z_fail = slot[kZFail];
-    report.z_pass = slot[kZPass];
-    report.stencil_fail = slot[kStencilFail];
     return report;
   }
 

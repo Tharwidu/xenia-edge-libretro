@@ -91,14 +91,6 @@ msgstr "वॉल्यूम(&V)"
 msgid "(unknown title)"
 msgstr "(अज्ञात टाइटल)"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:209
-msgid "50Hz"
-msgstr "50Hz"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:210
-msgid "60Hz"
-msgstr "60Hz"
-
 #: src/xenia/ui/game_list_panel_wx.cc:304
 msgid "Achievements"
 msgstr "उपलब्धियाँ"
@@ -376,10 +368,6 @@ msgstr "मिस्र"
 msgid "El Salvador"
 msgstr "एल साल्वाडोर"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:227
-msgid "Emulated Display Refresh Rate:"
-msgstr "एम्युलेटेड डिस्प्ले रिफ़्रेश दर:"
-
 #: src/xenia/ui/quick_settings_dialog_wx.cc:79
 msgid "Emulator Settings"
 msgstr "एम्युलेटर सेटिंग्स"
@@ -436,10 +424,6 @@ msgstr "cvar फ़िल्टर करें"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:97
 msgid "Finland"
 msgstr "फ़िनलैंड"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:199
-msgid "Framerate Limit (0 = unlimited):"
-msgstr "फ़्रेमरेट सीमा (0 = असीमित):"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:99
 msgid "France"
@@ -584,10 +568,6 @@ msgstr "%zu नए आइटम आयात करें"
 #: src/xenia/app/emulator_window.cc:1553
 msgid "Import failed"
 msgstr "आयात विफल"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:305
-msgid "In-Process Title Relaunch:"
-msgstr "इन-प्रोसेस टाइटल पुनःप्रारंभ:"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:111
 msgid "India"
@@ -817,10 +797,6 @@ msgstr "म्यूट करें"
 msgid "Name: %s"
 msgstr "नाम: %s"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:175
-msgid "Native"
-msgstr "नेटिव"
-
 #: src/xenia/ui/profile_editor_dialog_wx.cc:139
 msgid "Netherlands"
 msgstr "नीदरलैंड"
@@ -1034,10 +1010,6 @@ msgstr "सूची से हटाएँ"
 msgid "Remove this override"
 msgstr "यह ओवरराइड हटाएँ"
 
-#: src/xenia/ui/quick_settings_dialog_wx.cc:169
-msgid "Rendering:"
-msgstr "रेंडरिंग:"
-
 #: src/xenia/ui/advanced_settings_dialog_wx.cc:481
 #: src/xenia/ui/quick_settings_dialog_wx.cc:584
 msgid "Reset all settings to their default values?"
@@ -1200,13 +1172,13 @@ msgstr "सदस्यता स्तर:"
 msgid "Successfully installed %d package(s)."
 msgstr "%d पैकेज सफलतापूर्वक इंस्टॉल हुए।"
 
-#: src/xenia/ui/game_list_panel_wx.cc:608
+#: src/xenia/ui/game_list_panel_wx.cc:522
 msgid ""
 "Supported Files|*;*.iso;*.xex;*.zar|Disc Image (*.iso)|*.iso|Disc Archive (*."
-"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files (*.*)|*.*"
+"zar)|*.zar|Xbox Executable (*.xex)|*.xex|All Files|*"
 msgstr ""
 "समर्थित फ़ाइलें|*;*.iso;*.xex;*.zar|डिस्क छवि (*.iso)|*.iso|डिस्क संग्रह (*.zar)|*."
-"zar|Xbox निष्पाद्य (*.xex)|*.xex|सभी फ़ाइलें (*.*)|*.*"
+"zar|Xbox निष्पाद्य (*.xex)|*.xex|सभी फ़ाइलें|*"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:155
 msgid "Sweden"
@@ -1273,10 +1245,6 @@ msgstr "प्रकार: %s"
 #: src/xenia/ui/profile_editor_dialog_wx.cc:167
 msgid "Ukraine"
 msgstr "यूक्रेन"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:207
-msgid "Uncapped"
-msgstr "असीमित"
 
 #: src/xenia/ui/profile_editor_dialog_wx.cc:185
 msgid "Underground"
@@ -1395,19 +1363,6 @@ msgstr "macOS"
 msgid "title %08X"
 msgstr "टाइटल %08X"
 
-
-#: src/xenia/ui/redist_installer_wx.cc:396
-msgid "dxil.dll not found, required for Direct3D 12 shaders. Download now (~26 MB)?"
-msgstr "dxil.dll नहीं मिली, जो Direct3D 12 शेडर के लिए आवश्यक है। अभी डाउनलोड करें (~26 MB)?"
-
-#: src/xenia/ui/redist_installer_wx.cc:438
-msgid "D3D12Core.dll not found, required for Shader Model 6.6. Download now (~35 MB) and restart?"
-msgstr "D3D12Core.dll नहीं मिली, जो Shader Model 6.6 के लिए आवश्यक है। अभी डाउनलोड करके पुनः आरंभ करें (~35 MB)?"
-
-#: src/xenia/ui/redist_installer_wx.cc:485
-msgid "D3D12SDKLayers.dll not found, required for the Direct3D 12 debug layer. Download now (~35 MB) and restart?"
-msgstr "D3D12SDKLayers.dll नहीं मिली, जो Direct3D 12 डिबग लेयर के लिए आवश्यक है। अभी डाउनलोड करके पुनः आरंभ करें (~35 MB)?"
-
 #: src/xenia/ui/redist_installer_wx.cc:358
 msgid "Download failed. Check your internet connection and try again."
 msgstr "डाउनलोड विफल रहा। अपना इंटरनेट कनेक्शन जाँचें और पुनः प्रयास करें।"
@@ -1428,22 +1383,13 @@ msgstr "स्थापित Microsoft Visual C++ रनटाइम %u.%u.%u �
 msgid "Failed to install the downloaded files."
 msgstr "डाउनलोड की गई फ़ाइलें स्थापित नहीं हो सकीं।"
 
-#: src/xenia/ui/redist_installer_wx.cc:456
-msgid "Installed the DirectX 12 Agility SDK runtime, but couldn't restart automatically. Please restart Xenia."
-msgstr "DirectX 12 Agility SDK रनटाइम स्थापित हो गया, लेकिन स्वचालित रूप से पुनः आरंभ नहीं हो सका। कृपया Xenia पुनः आरंभ करें।"
-
 #: src/xenia/ui/redist_installer_wx.cc:781
 msgid "Installed the Microsoft Visual C++ runtime, but couldn't restart automatically. Please restart Xenia."
 msgstr "Microsoft Visual C++ रनटाइम स्थापित हो गया, लेकिन स्वचालित रूप से पुनः आरंभ नहीं हो सका। कृपया Xenia पुनः आरंभ करें।"
 
-#: src/xenia/ui/redist_installer_wx.cc:503
-msgid "Installed the Direct3D 12 debug layer, but couldn't restart automatically. Please restart Xenia."
-msgstr "Direct3D 12 डिबग लेयर स्थापित हो गई, लेकिन स्वचालित रूप से पुनः आरंभ नहीं हो सका। कृपया Xenia पुनः आरंभ करें।"
-
 #: src/xenia/ui/redist_installer_wx.cc:746
 msgid "vulkan-1.dll not found, required for the Vulkan graphics backend. Download now (~20 MB)?"
 msgstr "vulkan-1.dll नहीं मिली, जो Vulkan ग्राफ़िक्स बैकएंड के लिए आवश्यक है। अभी डाउनलोड करें (~20 MB)?"
-
 
 #: src/xenia/ui/game_info_panel_wx.cc:681
 msgid "%s belongs to title %08X."
@@ -1468,10 +1414,6 @@ msgstr "%s सामग्री पैकेज नहीं है।"
 #: src/xenia/ui/game_list_panel_wx.cc:773
 msgid "(%zu discs)"
 msgstr "(%zu डिस्क)"
-
-#: src/xenia/ui/game_info_panel_wx.cc:656
-msgid "All Files (*.*)|*.*"
-msgstr "सभी फ़ाइलें (*.*)|*.*"
 
 #: src/xenia/app/emulator_window.cc:439
 msgid "BSD 3-Clause License"
@@ -1562,10 +1504,6 @@ msgstr "इस टाइटल के लिए कोई पैच शामि
 #: src/xenia/ui/game_info_panel_wx.cc:361
 msgid "No profile is signed in."
 msgstr "कोई प्रोफ़ाइल साइन इन नहीं है।"
-
-#: src/xenia/ui/quick_settings_dialog_wx.cc:331
-msgid "Not supported on macOS"
-msgstr "macOS पर समर्थित नहीं"
 
 #: src/xenia/ui/game_info_panel_wx.cc:607
 msgid "Nothing installed."
@@ -1724,3 +1662,406 @@ msgstr ""
 "%s\n"
 "\n"
 "फ़ाइल को मैन्युअल रूप से ढूँढें?"
+
+#: src/xenia/app/emulator_window.cc:2325
+msgid "Failed to read the system update."
+msgstr "सिस्टम अद्यतन पढ़ा नहीं जा सका।"
+
+#: src/xenia/app/emulator_window.cc:2329
+msgid "Failed to write the system files."
+msgstr "सिस्टम फ़ाइलें लिखी नहीं जा सकीं।"
+
+#: src/xenia/app/emulator_window.cc:2296
+#: src/xenia/app/emulator_window.cc:2319
+#: src/xenia/app/emulator_window.cc:2324
+#: src/xenia/app/emulator_window.cc:2328
+#: src/xenia/app/emulator_window.cc:2333
+msgid "Install System Files"
+msgstr "सिस्टम फ़ाइलें इंस्टॉल करें"
+
+#: src/xenia/app/emulator_window.cc:2297
+msgid "Installing the system files..."
+msgstr "सिस्टम फ़ाइलें इंस्टॉल की जा रही हैं…"
+
+#: src/xenia/app/emulator_window.cc:2282
+msgid "Select a USB System Update"
+msgstr "USB सिस्टम अद्यतन चुनें"
+
+#: src/xenia/app/emulator_window.cc:2310
+msgid "System files installed"
+msgstr "सिस्टम फ़ाइलें इंस्टॉल हो गईं"
+
+#: src/xenia/app/emulator_window.cc:2335
+msgid ""
+"The previous system files couldn't be put back in place. Move their folders back or delete them to install again. They are in:\n"
+"%s"
+msgstr ""
+"पिछली सिस्टम फ़ाइलें वापस अपनी जगह पर नहीं रखी जा सकीं। फिर से इंस्टॉल करने के लिए उनके फ़ोल्डर वापस ले जाएँ या उन्हें हटाएँ। वे यहाँ हैं:\n"
+"%s"
+
+#: src/xenia/app/emulator_window.cc:2311
+msgid ""
+"The system files are installed in:\n"
+"%s"
+msgstr ""
+"सिस्टम फ़ाइलें यहाँ इंस्टॉल की गई हैं:\n"
+"%s"
+
+#: src/xenia/app/emulator_window.cc:2320
+msgid "This file isn't a USB system update."
+msgstr "यह फ़ाइल USB सिस्टम अद्यतन नहीं है।"
+
+#: src/xenia/app/emulator_window.cc:1035
+msgid "Start Dashboard"
+msgstr "डैशबोर्ड लॉन्च करें"
+
+#: src/xenia/app/emulator_window.cc:1171
+msgid "Download && Install..."
+msgstr "डाउनलोड और इंस्टॉल करें…"
+
+#: src/xenia/app/emulator_window.cc:1174
+msgid "Select File..."
+msgstr "फ़ाइल चुनें…"
+
+#: src/xenia/app/emulator_window.cc:2455
+msgid "Downloading the system update..."
+msgstr "सिस्टम अद्यतन डाउनलोड किया जा रहा है…"
+
+#: src/xenia/app/emulator_window.cc:2441
+msgid "System files are already installed. Do you want to replace them?"
+msgstr "सिस्टम फ़ाइलें पहले से इंस्टॉल हैं। क्या आप उन्हें बदलना चाहते हैं?"
+
+#: src/xenia/app/emulator_window.cc:1178
+msgid "Download Cover Art..."
+msgstr "कवर आर्ट डाउनलोड करें…"
+
+#: src/xenia/app/emulator_window.cc:2393
+#: src/xenia/app/emulator_window.cc:2402
+#: src/xenia/app/emulator_window.cc:2430
+msgid "Download Cover Art"
+msgstr "कवर आर्ट डाउनलोड करें"
+
+#: src/xenia/app/emulator_window.cc:2394
+msgid "There's no cover art to download."
+msgstr "डाउनलोड करने के लिए कोई कवर आर्ट नहीं है।"
+
+#: src/xenia/app/emulator_window.cc:2403
+msgid "Downloading cover art..."
+msgstr "कवर आर्ट डाउनलोड किया जा रहा है…"
+
+#: src/xenia/app/emulator_window.cc:2418
+msgid "Covers downloaded: %d"
+msgstr "डाउनलोड किए गए कवर: %d"
+
+#: src/xenia/app/emulator_window.cc:2422
+msgid "Games whose cover couldn't be downloaded: %d"
+msgstr "जिन गेम का कवर डाउनलोड नहीं हो सका: %d"
+
+#: src/xenia/app/emulator_window.cc:2427
+msgid "Covers that couldn't be saved: %d"
+msgstr "जो कवर सहेजे नहीं जा सके: %d"
+
+#: src/xenia/app/emulator_window.cc:524
+msgid "M PLUS 1p by Coji Morishita"
+msgstr "M PLUS 1p, Coji Morishita द्वारा"
+
+#: src/xenia/app/emulator_window.cc:530
+msgid "Noto Sans TC by Adobe"
+msgstr "Noto Sans TC, Adobe द्वारा"
+
+#: src/xenia/app/emulator_window.cc:527
+msgid "Pretendard by Kil Hyung-jin"
+msgstr "Pretendard, Kil Hyung-jin द्वारा"
+
+#: src/xenia/app/emulator_window.cc:526
+#: src/xenia/app/emulator_window.cc:529
+msgid "System font: %s (SIL Open Font License 1.1)"
+msgstr "सिस्टम फ़ॉन्ट: %s (SIL Open Font License 1.1)"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:110
+msgid "%s doesn't fit this release of the game."
+msgstr "%s गेम के इस संस्करण से मेल नहीं खाता।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:65
+msgid "%s has no newer title update for this release of %s."
+msgstr "%s पर %s के इस संस्करण के लिए कोई नया टाइटल अपडेट नहीं है।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:108
+msgid "%s is damaged."
+msgstr "%s दूषित है।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:350
+msgid "%s is not a title update package."
+msgstr "%s टाइटल अपडेट पैकेज नहीं है।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:206
+msgid "&Close"
+msgstr "बंद करें(&C)"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:206
+msgid "&Not Now"
+msgstr "अभी नहीं(&N)"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:308
+#: src/xenia/ui/title_update_dialog_wx.cc:435
+msgid "Checking the title update..."
+msgstr "टाइटल अपडेट की जाँच की जा रही है…"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:218
+msgid "Checking xboxunity.net..."
+msgstr "xboxunity.net पर जाँच की जा रही है…"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:364
+msgid "Copying the title update..."
+msgstr "टाइटल अपडेट कॉपी किया जा रहा है…"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:201
+msgid "Don't ask again for this game"
+msgstr "इस गेम के लिए फिर से न पूछें"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:276
+msgid "Downloading the title update..."
+msgstr "टाइटल अपडेट डाउनलोड किया जा रहा है…"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:193
+msgid "Install from File..."
+msgstr "फ़ाइल से इंस्टॉल करें…"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:338
+msgid "Offer Title Updates:"
+msgstr "टाइटल अपडेट की पेशकश करें:"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:338
+msgid "Select a title update package"
+msgstr "टाइटल अपडेट पैकेज चुनें"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:311
+msgid "The downloaded title update is damaged."
+msgstr "डाउनलोड किया गया टाइटल अपडेट दूषित है।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:304
+msgid "The downloaded title update isn't the one this game needs."
+msgstr "डाउनलोड किया गया टाइटल अपडेट वह नहीं है जिसकी इस गेम को आवश्यकता है।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:320
+msgid "The title update couldn't be downloaded."
+msgstr "टाइटल अपडेट डाउनलोड नहीं किया जा सका।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:323
+#: src/xenia/ui/title_update_dialog_wx.cc:403
+msgid "The title update couldn't be saved."
+msgstr "टाइटल अपडेट सहेजा नहीं जा सका।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:94
+#: src/xenia/ui/title_update_dialog_wx.cc:156
+#: src/xenia/ui/title_update_dialog_wx.cc:218
+#: src/xenia/ui/title_update_dialog_wx.cc:275
+#: src/xenia/ui/title_update_dialog_wx.cc:410
+msgid "Title Update"
+msgstr "टाइटल अपडेट"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:246
+msgid "xboxunity.net couldn't be reached."
+msgstr "xboxunity.net तक नहीं पहुँचा जा सका।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:240
+msgid "xboxunity.net's answer couldn't be read."
+msgstr "xboxunity.net का उत्तर पढ़ा नहीं जा सका।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:243
+msgid "xboxunity.net's answer couldn't be saved."
+msgstr "xboxunity.net का उत्तर सहेजा नहीं जा सका।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:54
+msgid "Title update %u for %s is available (%s)."
+msgstr "टाइटल अपडेट %u, %s के लिए उपलब्ध है (%s)।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:56
+msgid "A title update for %s is available (%s)."
+msgstr "%s के लिए एक टाइटल अपडेट उपलब्ध है (%s)।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:170
+msgid "A title update may be available for %s."
+msgstr "%s के लिए एक टाइटल अपडेट उपलब्ध हो सकता है।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:173
+msgid "No newer title update is known for this release of %s."
+msgstr "%s के इस संस्करण के लिए कोई नया टाइटल अपडेट ज्ञात नहीं है।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:182
+msgid "Check for Updates"
+msgstr "अपडेट जाँचें"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:253
+msgid "Download"
+msgstr "डाउनलोड करें"
+
+#: src/xenia/app/emulator_window.cc:1323
+msgid "&Live sessions..."
+msgstr "Live सत्र(&L)…"
+
+#: src/xenia/ui/game_info_panel_wx.cc:500
+#: src/xenia/ui/game_list_panel_wx.cc:97
+msgid "Players Online"
+msgstr "ऑनलाइन खिलाड़ी"
+
+#: src/xenia/ui/game_info_panel_wx.cc:503
+msgid "Online Sessions"
+msgstr "ऑनलाइन सत्र"
+
+#: src/xenia/ui/game_info_panel_wx.cc:521
+msgid "Peak Players Seen"
+msgstr "अधिकतम देखे गए खिलाड़ी"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:235
+msgid "Network"
+msgstr "नेटवर्क"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:242
+msgid "Network Mode:"
+msgstr "नेटवर्क मोड:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:332
+msgid "Console Language:"
+msgstr "कंसोल की भाषा:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:338
+msgid "Console Country:"
+msgstr "कंसोल का देश:"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:186
+msgid "Native (720p)"
+msgstr "नेटिव (720p)"
+
+#: src/xenia/ui/quick_settings_dialog_wx.cc:353
+msgid "Shows frames in step with the display's refresh, so they don't tear. Turning VSync off can lower latency, and allows variable refresh rate."
+msgstr "डिस्प्ले के रिफ़्रेश के साथ तालमेल में फ़्रेम दिखाता है, ताकि चित्र फटे नहीं। VSync बंद करने से लेटेंसी कम हो सकती है, और वेरिएबल रिफ़्रेश दर संभव होती है।"
+
+#: src/xenia/app/emulator_window.cc:3033
+msgid "Xbox Live: Connected"
+msgstr "Xbox Live: कनेक्टेड"
+
+#: src/xenia/app/emulator_window.cc:3035
+msgid "Xbox Live: Not connected"
+msgstr "Xbox Live: कनेक्ट नहीं है"
+
+#: src/xenia/app/emulator_window.cc:3031
+msgid "Xbox Live: Not enabled"
+msgstr "Xbox Live: सक्षम नहीं है"
+
+#: src/xenia/app/emulator_window.cc:3776
+msgid "%s (not connected)"
+msgstr "%s (कनेक्ट नहीं है)"
+
+#: src/xenia/app/emulator_window.cc:1468
+#: src/xenia/app/emulator_window.cc:1470
+msgid "Microphone"
+msgstr "माइक्रोफ़ोन"
+
+#: src/xenia/app/emulator_window.cc:3738
+msgid "Microphone: %s"
+msgstr "माइक्रोफ़ोन: %s"
+
+#: src/xenia/app/emulator_window.cc:3739
+msgid "Microphone: %s (not connected)"
+msgstr "माइक्रोफ़ोन: %s (कनेक्ट नहीं है)"
+
+#: src/xenia/app/emulator_window.cc:3732
+msgid "Microphone: None"
+msgstr "माइक्रोफ़ोन: कोई नहीं"
+
+#: src/xenia/ui/app_update_wx.cc:392
+msgid "&Download"
+msgstr "डाउनलोड करें(&D)"
+
+#: src/xenia/app/emulator_window.cc:1368
+msgid "Check for Updates..."
+msgstr "अपडेट जाँचें…"
+
+#: src/xenia/app/emulator_window.cc:3000
+msgid "Couldn't check for updates. Check your internet connection and try again."
+msgstr "अपडेट जाँचे नहीं जा सके। अपना इंटरनेट कनेक्शन जाँचें और पुनः प्रयास करें।"
+
+#: src/xenia/ui/app_update_wx.cc:307
+msgid "Downloading Xenia-edge %s..."
+msgstr "Xenia-edge %s डाउनलोड किया जा रहा है…"
+
+#: src/xenia/ui/app_update_wx.cc:329
+#: src/xenia/ui/app_update_wx.cc:362
+msgid "The update couldn't be installed."
+msgstr "अपडेट इंस्टॉल नहीं हो सका।"
+
+#: src/xenia/app/emulator_window.cc:3048
+msgid "The update is installed. Start Xenia-edge again to use it."
+msgstr "अपडेट इंस्टॉल हो गया है। इसका उपयोग करने के लिए Xenia-edge को फिर से शुरू करें।"
+
+#: src/xenia/ui/app_update_wx.cc:380
+msgid "Xenia-edge %s is available. You have %s."
+msgstr "Xenia-edge %s उपलब्ध है। आपके पास %s है।"
+
+#: src/xenia/app/emulator_window.cc:3008
+msgid "Xenia-edge %s is the newest version."
+msgstr "Xenia-edge %s नवीनतम संस्करण है।"
+
+#: src/xenia/app/emulator_window.cc:3047
+#: src/xenia/ui/app_update_wx.cc:297
+#: src/xenia/ui/app_update_wx.cc:306
+#: src/xenia/ui/app_update_wx.cc:373
+msgid "Xenia-edge Update"
+msgstr "Xenia-edge अपडेट"
+
+#: src/xenia/app/emulator_window.cc:2590
+msgid "Don't show this again"
+msgstr "इसे फिर से न दिखाएँ"
+
+#: src/xenia/app/emulator_window.cc:2589
+msgid "Network Usage"
+msgstr "नेटवर्क उपयोग"
+
+#: src/xenia/app/emulator_window.cc:2577
+msgid ""
+"In order to support online multiplayer features, Xenia Edge connects to several public servers on the internet. These are called Nostr relays and are used to facilitate matchmaking to find other players online in each game. The app also uses these to identify games with players who are currently online.\n"
+"\n"
+"Like any server you connect to, the relays can see your IP address. As can the players with whom you establish an online session, as Live connections are P2P. Simply checking how many players are online does not connect to other players.\n"
+"\n"
+"To play only on your local network and not connect to the public servers, turn on network_live_local_only. To turn off networking entirely set network_transport = \"off\"."
+msgstr ""
+"ऑनलाइन मल्टीप्लेयर सुविधाओं के लिए Xenia Edge इंटरनेट पर कई सार्वजनिक सर्वरों से कनेक्ट होता है। इन्हें Nostr रिले कहा जाता है और इनका उपयोग मैचमेकिंग के लिए होता है, ताकि हर गेम में ऑनलाइन मौजूद अन्य खिलाड़ी मिल सकें। ऐप इनका उपयोग यह पता लगाने के लिए भी करता है कि किन गेम में अभी खिलाड़ी ऑनलाइन हैं।\n"
+"\n"
+"आप जिस भी सर्वर से कनेक्ट होते हैं उसकी तरह, रिले आपका IP पता देख सकते हैं। जिन खिलाड़ियों के साथ आप ऑनलाइन सत्र स्थापित करते हैं वे भी इसे देख सकते हैं, क्योंकि Live कनेक्शन P2P होते हैं। केवल यह देखने से कि कितने खिलाड़ी ऑनलाइन हैं, अन्य खिलाड़ियों से कनेक्शन नहीं होता।\n"
+"\n"
+"केवल अपने स्थानीय नेटवर्क पर खेलने और सार्वजनिक सर्वरों से कनेक्ट न होने के लिए network_live_local_only चालू करें। नेटवर्किंग पूरी तरह बंद करने के लिए network_transport = \"off\" सेट करें।"
+
+#: src/xenia/ui/title_update_dialog_wx.cc:179
+msgid ""
+"Xenia Edge does not include any title updates or links to them. It can check whether XboxUnity (xboxunity.net), a community website, has one for this game. If one is found, you can choose to download it, and it comes directly from XboxUnity.\n"
+"\n"
+"This functionality is offered as a convenience, it is recommended that you always use title updates you obtained from your own console. If you already have the title update, you can install it from a file."
+msgstr ""
+"Xenia Edge में कोई टाइटल अपडेट या उनके लिंक शामिल नहीं हैं। यह जाँच सकता है कि एक सामुदायिक वेबसाइट XboxUnity (xboxunity.net) के पास इस गेम के लिए कोई अपडेट है या नहीं। मिलने पर आप उसे डाउनलोड करना चुन सकते हैं, और वह सीधे XboxUnity से आता है।\n"
+"\n"
+"यह सुविधा केवल आपकी सहूलियत के लिए दी गई है, सलाह दी जाती है कि आप हमेशा अपने कंसोल से प्राप्त टाइटल अपडेट का ही उपयोग करें। अगर आपके पास टाइटल अपडेट पहले से है, तो आप उसे फ़ाइल से इंस्टॉल कर सकते हैं।"
+
+#: src/xenia/app/emulator_window.cc:4040
+msgid "Headset"
+msgstr "हेडसेट"
+
+#: src/xenia/app/emulator_window.cc:542
+msgid "Output: %s"
+msgstr "आउटपुट: %s"
+
+#: src/xenia/app/emulator_window.cc:542
+msgid "Output: %s (not connected)"
+msgstr "आउटपुट: %s (कनेक्ट नहीं है)"
+
+#: src/xenia/app/emulator_window.cc:539
+msgid "Output: None"
+msgstr "आउटपुट: कोई नहीं"
+
+#: src/xenia/app/emulator_window.cc:1383
+msgid "Voic&e"
+msgstr "वॉइस(&E)"
+
+#: src/xenia/app/emulator_window.cc:4054
+msgid "Volume: %u%%"
+msgstr "वॉल्यूम: %u%%"

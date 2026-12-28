@@ -14,6 +14,7 @@
 
 #include "xenia/base/byte_order.h"
 #include "xenia/base/string.h"
+#include "xenia/base/string_util.h"
 #include "xenia/xbox.h"
 
 namespace xe {
@@ -207,11 +208,6 @@ struct X_DASH_APP_INFO {
 };
 static_assert_size(X_DASH_APP_INFO, 0xC);
 
-struct X_DASH_BACKSTACK_DATA {
-  uint8_t unk1[0x314];
-};
-static_assert_size(X_DASH_BACKSTACK_DATA, 0x314);
-
 struct X_GUID {
   xe::be<uint32_t> Data1;
   xe::be<uint16_t> Data2;
@@ -368,6 +364,8 @@ struct XMP_USER_PLAYLIST_INFO {
   uint8_t reserved[XMP_USER_PLAYLIST_RESERVED_FIELD_SIZE];
 };
 static_assert_size(XMP_USER_PLAYLIST_INFO, 0x334);
+
+constexpr uint32_t MAX_LAUNCH_DATA_SIZE = 0x3FC;
 
 enum LoaderLaunchFlags : uint32_t {
   GetSystemVersion = 0x00000040,  // XamUpdateGetCurrentSystemVersion

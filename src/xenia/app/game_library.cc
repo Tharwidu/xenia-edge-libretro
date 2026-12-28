@@ -15,12 +15,15 @@
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/tomlplusplus/toml.hpp"
+#include "xenia/app/game_title_db.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string_util.h"
 #include "xenia/base/utf8.h"
 #include "xenia/emulator.h"
+#include "xenia/kernel/title_id_utils.h"
+#include "xenia/kernel/xam/indie_game.h"
 #include "xenia/vfs/iso_metadata.h"
 #include "xenia/vfs/stfs_metadata.h"
 #include "xenia/vfs/xbe_metadata.h"
@@ -72,6 +75,39 @@ static void NormalizeDefault(LibraryEntry& entry) {
   }
 }
 
+std::string NameNewRelease(uint32_t title_id, const GameFileInfo* info,
+                           std::string_view hint, std::string_view sibling,
+                           const std::filesystem::path& path) {
+  // An original Xbox executable's certificate can hold a shortened title.
+  const bool xbox = info && info->content_type == XContentType::kXboxTitle;
+  if (info && !xbox && !info->title_name.empty()) {
+    return info->title_name;
+  }
+  if (info && !xbox && !info->display_name.empty()) {
+    return info->display_name;
+  }
+  if (const GameTitleInfo* known = GetGameTitleInfo(title_id);
+      known && !known->name.empty()) {
+    return known->name;
+  }
+  if (!hint.empty()) {
+    return std::string(hint);
+  }
+  if (xbox && !info->title_name.empty()) {
+    return info->title_name;
+  }
+  if (!sibling.empty()) {
+    return std::string(sibling);
+  }
+  // A file named default says nothing, and a drive's root has no folder name.
+  auto file = path.stem();
+  if (xe::utf8::equal_case(xe::path_to_utf8(file), "default") &&
+      !path.parent_path().filename().empty()) {
+    file = path.parent_path().filename();
+  }
+  return xe::path_to_utf8(file);
+}
+
 const LibraryPath& LibraryEntry::default_path() const {
   assert_false(paths.empty());
   for (const auto& p : paths) {
@@ -95,12 +131,31 @@ GameFileInfo FromXbe(vfs::XbeMetadata m) {
   info.disc_number = uint8_t(m.disc_number);
   info.icon = std::move(m.icon_png);
   info.title_name = std::move(m.title_name);
+  info.content_type = XContentType::kXboxTitle;
+  return info;
+}
+
+GameFileInfo FromIndieGame(kernel::xam::IndieGame game) {
+  GameFileInfo info;
+  info.icon = std::move(game.icon);
+  info.title_name = game.name;
+  info.display_name = std::move(game.name);
+  info.content_type = XContentType::kMarketplaceContent;
   return info;
 }
 }  // namespace
 
-std::optional<GameFileInfo> ReadGameFileInfo(
-    const std::filesystem::path& path) {
+std::optional<GameFileInfo> ReadGameFileInfo(const std::filesystem::path& path,
+                                             XLanguage language) {
+  // An indie game installed as a folder.
+  std::error_code ec;
+  if (std::filesystem::is_directory(path, ec)) {
+    auto game = kernel::xam::ReadIndieGame(path);
+    if (!game) {
+      return std::nullopt;
+    }
+    return FromIndieGame(std::move(*game));
+  }
   const auto extension =
       xe::utf8::lower_ascii(xe::path_to_utf8(path.extension()));
   if (extension == ".xbe") {
@@ -125,7 +180,16 @@ std::optional<GameFileInfo> ReadGameFileInfo(
       return GameFileInfo{m->media_id, m->version.value(), m->disc_number,
                           m->disc_count};
     }
-  } else if (auto m = vfs::ExtractStfsMetadata(path)) {
+  } else if (auto m = vfs::ExtractStfsMetadata(path, language)) {
+    // An indie game installed as the package file itself.
+    if (m->content_type == uint32_t(XContentType::kMarketplaceContent) &&
+        m->title_id == kernel::kXN_2002) {
+      auto game = kernel::xam::ReadIndieGame(path);
+      if (!game) {
+        return std::nullopt;
+      }
+      return FromIndieGame(std::move(*game));
+    }
     // An Xbox Original package is listed as the game its executable names.
     if (m->content_type == uint32_t(XContentType::kXboxTitle)) {
       if (auto xbe = vfs::ExtractXbeMetadata(path)) {
@@ -141,7 +205,8 @@ std::optional<GameFileInfo> ReadGameFileInfo(
                         m->disc_count,
                         std::move(m->icon_data),
                         std::move(m->title_name),
-                        std::move(m->display_name)};
+                        std::move(m->display_name),
+                        XContentType(m->content_type)};
   }
   return std::nullopt;
 }
@@ -170,6 +235,10 @@ bool GameLibrary::HasReleaseFolder(uint32_t title_id) const {
 
 std::filesystem::path GameLibrary::IconPath(const LibraryKey& key) const {
   return EntryDir(key) / "icon.png";
+}
+
+std::filesystem::path GameLibrary::BoxArtPath(const LibraryKey& key) const {
+  return EntryDir(key) / "boxart.jpg";
 }
 
 LibraryEntry* GameLibrary::Find(const LibraryKey& key) {
@@ -219,15 +288,15 @@ bool GameLibrary::ReadEntry(const std::filesystem::path& game_toml,
   try {
     tbl = toml::parse_file(xe::path_to_utf8(game_toml));
   } catch (const toml::parse_error& e) {
-    XELOGE("GameLibrary: failed to parse {}: {}", xe::path_to_utf8(game_toml),
-           e.description());
+    XELOGE("GameLibrary: failed to parse {}: {}",
+           xe::strip_pii(xe::path_to_utf8(game_toml)), e.description());
     return false;
   }
 
   auto title_id_str = tbl["title_id"].value<std::string>();
   if (!title_id_str) {
     XELOGW("GameLibrary: missing title_id, skipping {}",
-           xe::path_to_utf8(game_toml));
+           xe::strip_pii(xe::path_to_utf8(game_toml)));
     return false;
   }
   entry.title_id = xe::string_util::from_string<uint32_t>(*title_id_str, true);
@@ -240,6 +309,12 @@ bool GameLibrary::ReadEntry(const std::filesystem::path& game_toml,
   }
   entry.last_played =
       static_cast<time_t>(tbl["last_played"].value_or(int64_t(0)));
+  entry.peak_players = static_cast<uint32_t>(std::clamp<int64_t>(
+      tbl["peak_players"].value_or(int64_t(0)), 0, UINT32_MAX));
+  if (auto content_type_str = tbl["content_type"].value<std::string>()) {
+    entry.content_type = XContentType(
+        xe::string_util::from_string<uint32_t>(*content_type_str, true));
+  }
 
   if (auto* paths = tbl["paths"].as_array()) {
     for (auto&& node : *paths) {
@@ -279,7 +354,7 @@ std::vector<GameLibrary::Release> GameLibrary::SplitIntoReleases(
   std::vector<std::optional<GameFileInfo>> infos;
   infos.reserve(entry.paths.size());
   for (const auto& path : entry.paths) {
-    infos.push_back(ReadGameFileInfo(path.path));
+    infos.push_back(ReadGameFileInfo(path.path, language_));
   }
 
   // A file that can't be read right now (moved, unplugged) must not look like
@@ -314,6 +389,7 @@ std::vector<GameLibrary::Release> GameLibrary::SplitIntoReleases(
       part.entry.title_id = entry.title_id;
       part.entry.version = info.version;
       part.entry.name = entry.name;
+      part.entry.content_type = info.content_type;
       result.push_back(std::move(part));
       best_disc.push_back(0);
       it = std::prev(result.end());
@@ -446,6 +522,9 @@ void GameLibrary::Load() {
       MigrateTitle(dir);
     }
   }
+  if (changed_callback_) {
+    changed_callback_();
+  }
 }
 
 void GameLibrary::MigrateTitle(const std::filesystem::path& title_dir) {
@@ -522,13 +601,68 @@ void GameLibrary::MigrateTitle(const std::filesystem::path& title_dir) {
   }
 }
 
+std::vector<GameLibrary::MissingFields> GameLibrary::FindMissingFields() const {
+  std::vector<MissingFields> missing;
+  std::error_code ec;
+  for (const auto& entry : entries_) {
+    // A title still in an older layout gets its fields when it is migrated.
+    if ((entry.content_type != XContentType::kInvalid && !entry.name.empty()) ||
+        !std::filesystem::exists(EntryDir(entry.key()) / "game.toml", ec)) {
+      continue;
+    }
+    MissingFields release{entry.key()};
+    release.language = language_;
+    for (const auto& path : entry.paths) {
+      release.paths.push_back(path.path);
+    }
+    missing.push_back(std::move(release));
+  }
+  return missing;
+}
+
+std::optional<GameFileInfo> GameLibrary::ReadMissingFields(
+    const MissingFields& missing) {
+  for (const auto& path : missing.paths) {
+    // A path that was unreadable when the title was split can belong to
+    // another release.
+    auto info = ReadGameFileInfo(path, missing.language);
+    if (info && info->version == missing.key.version) {
+      return info;
+    }
+  }
+  return std::nullopt;
+}
+
+bool GameLibrary::FillMissingFields(const LibraryKey& key,
+                                    const GameFileInfo& info) {
+  const auto* existing = Find(key);
+  if (!existing) {
+    return false;
+  }
+  LibraryEntry entry = *existing;
+  if (entry.content_type == XContentType::kInvalid) {
+    entry.content_type = info.content_type;
+  }
+  // Added before its name could be read, like an executable that keeps it only
+  // in its $$XTINFO section.
+  if (entry.name.empty() && !entry.paths.empty()) {
+    entry.name =
+        NameNewRelease(key.title_id, &info, {}, {}, entry.default_path().path);
+  }
+  if (entry.content_type == existing->content_type &&
+      entry.name == existing->name) {
+    return false;
+  }
+  return Upsert(std::move(entry));
+}
+
 bool GameLibrary::WriteEntryAtomic(const LibraryEntry& entry,
                                    const std::filesystem::path& dir) {
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   if (ec) {
-    XELOGE("GameLibrary: cannot create {}: {}", xe::path_to_utf8(dir),
-           ec.message());
+    XELOGE("GameLibrary: cannot create {}: {}",
+           xe::strip_pii(xe::path_to_utf8(dir)), ec.message());
     return false;
   }
 
@@ -548,6 +682,11 @@ bool GameLibrary::WriteEntryAtomic(const LibraryEntry& entry,
   }
 
   toml::table tbl;
+  // Omitted while unknown, which is what makes Load() look for it.
+  if (entry.content_type != XContentType::kInvalid) {
+    tbl.insert("content_type",
+               fmt::format("{:08X}", uint32_t(entry.content_type)));
+  }
   // Seconds since the epoch. Omitted while unset so a release that has never
   // been launched doesn't carry a field claiming it was.
   if (entry.last_played) {
@@ -555,6 +694,10 @@ bool GameLibrary::WriteEntryAtomic(const LibraryEntry& entry,
   }
   tbl.insert("name", entry.name);
   tbl.insert("paths", std::move(paths));
+  // Omitted until players are seen.
+  if (entry.peak_players) {
+    tbl.insert("peak_players", static_cast<int64_t>(entry.peak_players));
+  }
   tbl.insert("title_id", fmt::format("{:08X}", entry.title_id));
   tbl.insert("version", VersionToString(entry.version));
 
@@ -563,20 +706,22 @@ bool GameLibrary::WriteEntryAtomic(const LibraryEntry& entry,
   {
     std::ofstream file(tmp_path, std::ios::binary | std::ios::trunc);
     if (!file) {
-      XELOGE("GameLibrary: cannot open {}", xe::path_to_utf8(tmp_path));
+      XELOGE("GameLibrary: cannot open {}",
+             xe::strip_pii(xe::path_to_utf8(tmp_path)));
       return false;
     }
     file << tbl << "\n";
     if (!file) {
-      XELOGE("GameLibrary: write failed for {}", xe::path_to_utf8(tmp_path));
+      XELOGE("GameLibrary: write failed for {}",
+             xe::strip_pii(xe::path_to_utf8(tmp_path)));
       return false;
     }
   }
 
   std::filesystem::rename(tmp_path, final_path, ec);
   if (ec) {
-    XELOGE("GameLibrary: cannot replace {}: {}", xe::path_to_utf8(final_path),
-           ec.message());
+    XELOGE("GameLibrary: cannot replace {}: {}",
+           xe::strip_pii(xe::path_to_utf8(final_path)), ec.message());
     std::filesystem::remove(tmp_path, ec);
     return false;
   }
@@ -584,7 +729,8 @@ bool GameLibrary::WriteEntryAtomic(const LibraryEntry& entry,
 }
 
 bool GameLibrary::Upsert(LibraryEntry entry) {
-  if (entry.title_id == kXeFuTitleId) {
+  // These are listed as the games they run.
+  if (entry.title_id == kXeFuTitleId || entry.title_id == kernel::kXN_2002) {
     return false;
   }
   NormalizeDefault(entry);
@@ -599,10 +745,13 @@ bool GameLibrary::Upsert(LibraryEntry entry) {
   } else {
     entries_.push_back(std::move(entry));
   }
+  if (changed_callback_) {
+    changed_callback_();
+  }
   return true;
 }
 
-bool GameLibrary::AddDisc(uint32_t title_id, const std::string& name,
+bool GameLibrary::AddDisc(uint32_t title_id, const std::string& hint,
                           const std::filesystem::path& path) {
   if (title_id == 0 || path.empty()) {
     return false;
@@ -611,7 +760,7 @@ bool GameLibrary::AddDisc(uint32_t title_id, const std::string& name,
   // Which release this belongs to is the file's own version. Discs of a set
   // share one, so a disc joins its siblings without anything having to work
   // out that they are siblings.
-  const auto info = ReadGameFileInfo(path);
+  const auto info = ReadGameFileInfo(path, language_);
   const LibraryKey key{title_id, info ? info->version : 0};
   LibraryEntry* existing = Find(key);
 
@@ -621,12 +770,12 @@ bool GameLibrary::AddDisc(uint32_t title_id, const std::string& name,
   } else {
     entry.title_id = title_id;
     entry.version = key.version;
-    entry.name = name;
-    if (entry.name.empty()) {
-      // A recorded disc swap supplies no name. Borrow the title's, or the
-      // release shows up in the list as a nameless entry.
-      if (const auto* sibling = FindByTitle(title_id)) {
-        entry.name = sibling->name;
+    const auto* sibling = FindByTitle(title_id);
+    entry.name = NameNewRelease(title_id, info ? &*info : nullptr, hint,
+                                sibling ? sibling->name : std::string(), path);
+    for (const auto& release : entries_) {
+      if (release.title_id == title_id) {
+        entry.peak_players = std::max(entry.peak_players, release.peak_players);
       }
     }
   }
@@ -643,6 +792,9 @@ bool GameLibrary::AddDisc(uint32_t title_id, const std::string& name,
   if (info) {
     added.media_id = info->media_id;
     added.disc_number = info->disc_number;
+    if (entry.content_type == XContentType::kInvalid) {
+      entry.content_type = info->content_type;
+    }
   }
   entry.paths.push_back(std::move(added));
   return Upsert(std::move(entry));
@@ -659,6 +811,20 @@ bool GameLibrary::MarkPlayed(const LibraryKey& key, time_t when) {
   LibraryEntry entry = *existing;
   entry.last_played = when;
   return Upsert(std::move(entry));
+}
+
+bool GameLibrary::RecordPeakPlayers(uint32_t title_id, uint32_t players) {
+  std::vector<LibraryEntry> raised;
+  for (const auto& entry : entries_) {
+    if (entry.title_id == title_id && entry.peak_players < players) {
+      raised.push_back(entry);
+      raised.back().peak_players = players;
+    }
+  }
+  for (auto& entry : raised) {
+    Upsert(std::move(entry));
+  }
+  return !raised.empty();
 }
 
 bool GameLibrary::SetDefaultPath(const LibraryKey& key,
@@ -727,8 +893,8 @@ bool GameLibrary::SetIcon(const LibraryKey& key, std::span<const uint8_t> png) {
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   if (ec) {
-    XELOGE("GameLibrary: cannot create {}: {}", xe::path_to_utf8(dir),
-           ec.message());
+    XELOGE("GameLibrary: cannot create {}: {}",
+           xe::strip_pii(xe::path_to_utf8(dir)), ec.message());
     return false;
   }
 
@@ -737,20 +903,22 @@ bool GameLibrary::SetIcon(const LibraryKey& key, std::span<const uint8_t> png) {
   {
     std::ofstream file(tmp_path, std::ios::binary | std::ios::trunc);
     if (!file) {
-      XELOGE("GameLibrary: cannot open {}", xe::path_to_utf8(tmp_path));
+      XELOGE("GameLibrary: cannot open {}",
+             xe::strip_pii(xe::path_to_utf8(tmp_path)));
       return false;
     }
     file.write(reinterpret_cast<const char*>(png.data()), png.size());
     if (!file) {
-      XELOGE("GameLibrary: write failed for {}", xe::path_to_utf8(tmp_path));
+      XELOGE("GameLibrary: write failed for {}",
+             xe::strip_pii(xe::path_to_utf8(tmp_path)));
       return false;
     }
   }
 
   std::filesystem::rename(tmp_path, final_path, ec);
   if (ec) {
-    XELOGE("GameLibrary: cannot replace {}: {}", xe::path_to_utf8(final_path),
-           ec.message());
+    XELOGE("GameLibrary: cannot replace {}: {}",
+           xe::strip_pii(xe::path_to_utf8(final_path)), ec.message());
     std::filesystem::remove(tmp_path, ec);
     return false;
   }
@@ -769,6 +937,9 @@ bool GameLibrary::Remove(const LibraryKey& key) {
       std::remove_if(entries_.begin(), entries_.end(),
                      [&](const LibraryEntry& e) { return e.key() == key; }),
       entries_.end());
+  if (changed_callback_) {
+    changed_callback_();
+  }
 
   // The last release takes the title folder with it, orphaned root file
   // included, or an older build would go on listing a title the user removed.

@@ -46,11 +46,13 @@
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/nui.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/headless_keyboard.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/xam_content_device.h"
 #include "xenia/kernel/xam/xam_private.h"
+#include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
@@ -311,6 +313,23 @@ dword_result_t XamShowMessageBoxUIEx_entry(
 }
 DECLARE_XAM_EXPORT1(XamShowMessageBoxUIEx, kUI, kImplemented);
 
+// XamShowMessageBoxUI with the tracking ID of a Kinect skeleton first.
+dword_result_t XamShowNuiMessageBoxUI_entry(
+    dword_t tracking_id, dword_t user_index, lpu16string_t title_ptr,
+    lpu16string_t text_ptr, dword_t button_count, lpdword_t button_ptrs,
+    dword_t active_button, dword_t flags,
+    pointer_t<MESSAGEBOX_RESULT> result_ptr,
+    pointer_t<XAM_OVERLAPPED> overlapped) {
+  auto result = kernel_state()->nui()->NuiHudCheck(tracking_id);
+  if (result) {
+    return result;
+  }
+  return ShowMessageBoxUi(user_index, title_ptr, text_ptr, button_count,
+                          button_ptrs, active_button, flags | 0x2000,
+                          result_ptr, overlapped);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiMessageBoxUI, kUI, kSketchy);
+
 dword_result_t XNotifyQueueUI_entry(dword_t exnq, dword_t dwUserIndex,
                                     qword_t qwAreas,
                                     lpu16string_t displayText_ptr,
@@ -376,8 +395,10 @@ static bool RunHostPrompt(
   }
 
   auto* ptr = kernel_state()->memory()->TranslateVirtual(overlapped);
+  // The completion routine is queued to this thread; the host answers on
+  // another one.
+  const X_HANDLE thread_handle = XThread::GetCurrentThreadHandle();
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
-  XOverlappedSetContext(ptr, XThread::GetCurrentThreadHandle());
   if (X_HANDLE event_handle = XOverlappedGetEvent(ptr)) {
     auto ev =
         kernel_state()->object_table()->LookupObject<XObject>(event_handle);
@@ -385,12 +406,13 @@ static bool RunHostPrompt(
       ev.get<XEvent>()->Reset();
     }
   }
-  if (!start([overlapped](HostFinish finish) {
+  if (!start([overlapped, thread_handle](HostFinish finish) {
         if (!kernel_state()) {
           return;
         }
         X_RESULT result = finish();
-        kernel_state()->CompleteOverlappedEx(overlapped, result, result, 0);
+        kernel_state()->CompleteOverlappedEx(overlapped, result, result, 0,
+                                             thread_handle);
         NotifyUiShownBriefly();
       })) {
     XOverlappedSetResult(ptr, X_ERROR_SUCCESS);
@@ -516,6 +538,21 @@ dword_result_t XamShowDeviceSelectorUI_entry(
 }
 DECLARE_XAM_EXPORT1(XamShowDeviceSelectorUI, kUI, kImplemented);
 
+// XamShowDeviceSelectorUI with the tracking ID of a Kinect skeleton first.
+dword_result_t XamShowNuiDeviceSelectorUI_entry(
+    dword_t tracking_id, dword_t user_index, dword_t content_type,
+    dword_t content_flags, qword_t total_requested, lpdword_t device_id_ptr,
+    pointer_t<XAM_OVERLAPPED> overlapped) {
+  auto result = kernel_state()->nui()->NuiHudCheck(tracking_id);
+  if (result) {
+    return result;
+  }
+  return XamShowDeviceSelectorUI_entry(user_index, content_type, content_flags,
+                                       total_requested, device_id_ptr,
+                                       overlapped);
+}
+DECLARE_XAM_EXPORT1(XamShowNuiDeviceSelectorUI, kUI, kSketchy);
+
 void XamShowDirtyDiscErrorUI_entry(dword_t user_index) {
   // Upstream headless calls exit(1) here; for a libretro core we must never
   // tear down the host process. Log and let the title continue/handle it.
@@ -566,6 +603,67 @@ dword_result_t XamShowMarketplaceDownloadItemsUI_entry(
   return X_ERROR_FUNCTION_FAILED;
 }
 DECLARE_XAM_EXPORT1(XamShowMarketplaceDownloadItemsUI, kUI, kSketchy);
+
+// Largest order the purchase UI accepts and the receipt buffer size it asks
+// for when queried.
+constexpr uint32_t kMarketplaceOrderMaxSize = 0x13880;
+
+// Without a receipt buffer it only reports the size it needs. A purchase needs
+// a signed in user and no other system UI, then goes to the marketplace guide,
+// the Kinect one for a nonzero tracking_id. There is no marketplace here, so
+// the order is taken as cancelled. What the guide reports without LIVE isn't
+// known. Returns an HRESULT.
+dword_result_t XamShowMarketplacePurchaseOrderUIEx_entry(
+    dword_t user_index, dword_t tracking_id, dword_t order_size, lpvoid_t order,
+    lpdword_t receipt_size_ptr, lpvoid_t receipt, dword_t unknown,
+    pointer_t<XAM_OVERLAPPED> overlapped) {
+  if (!receipt && receipt_size_ptr) {
+    *receipt_size_ptr = kMarketplaceOrderMaxSize;
+    return X_E_SUCCESS;
+  }
+  if (user_index >= XUserMaxUserCount || !order || !receipt ||
+      !receipt_size_ptr || order_size > kMarketplaceOrderMaxSize ||
+      receipt_size_ptr.value() < kMarketplaceOrderMaxSize) {
+    return X_E_INVALIDARG;
+  }
+  if (!kernel_state()->xam_state()->GetUserProfile(user_index)) {
+    return X_E_NO_SUCH_USER;
+  }
+  if (kernel_state()->xam_state()->IsUIActive()) {
+    return X_E_ACCESS_DENIED;
+  }
+  XELOGI(
+      "XamShowMarketplacePurchaseOrderUIEx: no Xbox LIVE Marketplace, "
+      "cancelling the order");
+  const X_RESULT result = DispatchHeadless([]() { return X_ERROR_CANCELLED; },
+                                           overlapped.guest_address());
+  return X_HRESULT_FROM_WIN32(result);
+}
+DECLARE_XAM_EXPORT1(XamShowMarketplacePurchaseOrderUIEx, kUI, kSketchy);
+
+// Tells the user an optional media update is needed, with a message box that
+// offers the marketplace to a LIVE profile. user_index may be XUserIndexAny. A
+// bad one fails the request rather than the call. With no message box here
+// the request succeeds as if it were dismissed. The call returns 0, queued or
+// not.
+dword_result_t XamShowOptionalMediaUpdateRequiredUI_entry(
+    dword_t user_index, pointer_t<XAM_OVERLAPPED> overlapped) {
+  if (user_index >= XUserMaxUserCount && user_index != XUserIndexAny) {
+    if (overlapped) {
+      kernel_state()->CompleteOverlappedImmediateEx(overlapped.guest_address(),
+                                                    X_ERROR_FUNCTION_FAILED,
+                                                    X_E_INVALIDARG, 0);
+    } else {
+      XThread::SetLastError(X_E_INVALIDARG);
+    }
+    return X_ERROR_SUCCESS;
+  }
+  XELOGI("XamShowOptionalMediaUpdateRequiredUI: no message box to show");
+  DispatchHeadless([]() { return X_ERROR_SUCCESS; },
+                   overlapped.guest_address());
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamShowOptionalMediaUpdateRequiredUI, kUI, kSketchy);
 
 dword_result_t XamShowForcedNameChangeUI_entry(dword_t user_index) {
   return X_ERROR_FUNCTION_FAILED;
@@ -637,6 +735,24 @@ dword_result_t XamShowEditProfileUI_entry(dword_t user_index) {
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamShowEditProfileUI, kUserProfiles, kImplemented);
+
+// Guide pages of Live. Nothing can be shown headless, so they answer as they
+// do upstream for a user the page is not available to.
+dword_result_t XamShowFriendsUI_entry(dword_t user_index) {
+  return X_ERROR_ACCESS_DENIED;
+}
+DECLARE_XAM_EXPORT1(XamShowFriendsUI, kUserProfiles, kStub);
+
+dword_result_t XamShowGameInviteUI_entry(dword_t user_index,
+                                         lpqword_t recipients_ptr,
+                                         dword_t recipient_count,
+                                         lpu16string_t text_ptr) {
+  if (recipient_count && !recipients_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  return X_ERROR_ACCESS_DENIED;
+}
+DECLARE_XAM_EXPORT1(XamShowGameInviteUI, kUserProfiles, kStub);
 
 // The XNA launcher asks for an indie game to run. Upstream picks one through
 // a dialog and returns false without a window, which is what headless does.

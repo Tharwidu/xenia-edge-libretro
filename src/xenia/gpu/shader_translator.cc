@@ -9,6 +9,7 @@
 
 #include "xenia/gpu/shader_translator.h"
 
+#include <algorithm>
 #include <cstdarg>
 
 #include "xenia/base/logging.h"
@@ -94,12 +95,18 @@ void Shader::AnalyzeUcode(StringBuffer& ucode_disasm_buffer) {
     }
   }
 
+  // In straight-line control flow, an instruction executes after only the ones
+  // preceding it.
+  r0_x_may_be_written_ = !backward_jumps.empty() || uses_subroutine_calls_;
+
   // Disassemble and gather information.
   ucode_disasm_buffer.Reset();
   VertexFetchInstruction previous_vfetch_full;
   std::memset(&previous_vfetch_full, 0, sizeof(previous_vfetch_full));
   uint32_t unique_texture_bindings = 0;
   cf_register_components_written_.assign(cf_pair_index_bound_ * 2, 0);
+  // Execs before any jump, call, loop, return or end run on every path.
+  bool cf_on_every_path = true;
   for (uint32_t i = 0; i < cf_pair_index_bound_; ++i) {
     ControlFlowInstruction cf_ab[2];
     UnpackControlFlowInstructions(ucode_data_.data() + i * 3, cf_ab);
@@ -121,7 +128,7 @@ void Shader::AnalyzeUcode(StringBuffer& ucode_disasm_buffer) {
         case ControlFlowOpcode::kExecEnd: {
           ParsedExecInstruction instr;
           ParseControlFlowExec(cf.exec, cf_index, instr);
-          GatherExecInformation(instr, previous_vfetch_full,
+          GatherExecInformation(instr, cf_on_every_path, previous_vfetch_full,
                                 unique_texture_bindings, ucode_disasm_buffer);
         } break;
         case ControlFlowOpcode::kCondExec:
@@ -131,14 +138,14 @@ void Shader::AnalyzeUcode(StringBuffer& ucode_disasm_buffer) {
           bool_constant_index = cf.cond_exec.bool_address();
           ParsedExecInstruction instr;
           ParseControlFlowCondExec(cf.cond_exec, cf_index, instr);
-          GatherExecInformation(instr, previous_vfetch_full,
+          GatherExecInformation(instr, false, previous_vfetch_full,
                                 unique_texture_bindings, ucode_disasm_buffer);
         } break;
         case ControlFlowOpcode::kCondExecPred:
         case ControlFlowOpcode::kCondExecPredEnd: {
           ParsedExecInstruction instr;
           ParseControlFlowCondExecPred(cf.cond_exec_pred, cf_index, instr);
-          GatherExecInformation(instr, previous_vfetch_full,
+          GatherExecInformation(instr, false, previous_vfetch_full,
                                 unique_texture_bindings, ucode_disasm_buffer);
         } break;
         case ControlFlowOpcode::kLoopStart: {
@@ -191,6 +198,20 @@ void Shader::AnalyzeUcode(StringBuffer& ucode_disasm_buffer) {
       if (bool_constant_index != UINT32_MAX) {
         constant_register_map_.bool_bitmap[bool_constant_index / 32] |=
             uint32_t(1) << (bool_constant_index % 32);
+      }
+      switch (cf.opcode()) {
+        case ControlFlowOpcode::kLoopStart:
+        case ControlFlowOpcode::kLoopEnd:
+        case ControlFlowOpcode::kCondCall:
+        case ControlFlowOpcode::kReturn:
+        case ControlFlowOpcode::kCondJmp:
+          cf_on_every_path = false;
+          break;
+        default:
+          if (DoesControlFlowOpcodeEndShader(cf.opcode())) {
+            cf_on_every_path = false;
+          }
+          break;
       }
     }
   }
@@ -378,6 +399,12 @@ void Shader::AnalyzeUcode(StringBuffer& ucode_disasm_buffer) {
     }
   }
 
+  GatherAluRoundingSensitivity();
+  if (type() == xenos::ShaderType::kPixel) {
+    GatherTextureFetchCoordinateSources();
+  }
+  GatherMemExportAddressSteps();
+
   is_ucode_analyzed_ = true;
 
   // An empty shader can be created internally by shader translators as a dummy,
@@ -408,7 +435,7 @@ uint32_t Shader::GetInterpolatorInputMask(reg::SQ_PROGRAM_CNTL sq_program_cntl,
 }
 
 void Shader::GatherExecInformation(
-    const ParsedExecInstruction& instr,
+    const ParsedExecInstruction& instr, bool exec_on_every_path,
     ucode::VertexFetchInstruction& previous_vfetch_full,
     uint32_t& unique_texture_bindings, StringBuffer& ucode_disasm_buffer) {
   instr.Disassemble(&ucode_disasm_buffer);
@@ -424,8 +451,10 @@ void Shader::GatherExecInformation(
     if (sequence & 0b01) {
       auto& op = *reinterpret_cast<const FetchInstruction*>(op_ptr);
       if (op.opcode() == FetchOpcode::kVertexFetch) {
-        GatherVertexFetchInformation(op.vertex_fetch(), instr.dword_index,
-                                     previous_vfetch_full, ucode_disasm_buffer);
+        GatherVertexFetchInformation(
+            op.vertex_fetch(), instr.dword_index,
+            instr.type == ParsedExecInstruction::Type::kUnconditional,
+            previous_vfetch_full, ucode_disasm_buffer);
       } else {
         GatherTextureFetchInformation(op.texture_fetch(), instr.dword_index,
                                       unique_texture_bindings,
@@ -433,7 +462,7 @@ void Shader::GatherExecInformation(
       }
     } else {
       auto& op = *reinterpret_cast<const AluInstruction*>(op_ptr);
-      GatherAluInstructionInformation(op, instr.dword_index,
+      GatherAluInstructionInformation(op, instr.dword_index, exec_on_every_path,
                                       ucode_disasm_buffer);
     }
   }
@@ -441,13 +470,47 @@ void Shader::GatherExecInformation(
 
 void Shader::GatherVertexFetchInformation(
     const VertexFetchInstruction& op, uint32_t exec_cf_index,
-    VertexFetchInstruction& previous_vfetch_full,
+    bool exec_is_unconditional, VertexFetchInstruction& previous_vfetch_full,
     StringBuffer& ucode_disasm_buffer) {
   ParsedVertexFetchInstruction fetch_instr;
   if (ParseVertexFetchInstruction(op, previous_vfetch_full, fetch_instr)) {
     previous_vfetch_full = op;
   }
   fetch_instr.Disassemble(&ucode_disasm_buffer);
+
+  // Before the result of this fetch, which may be r0.x itself, is written.
+  bool fetched_with_initial_r0_x;
+  if (fetch_instr.is_mini_fetch) {
+    // The address is from the last vfetch_full that ran. It's the one before
+    // this in the ucode if it runs whenever this does: in the same exec, or in
+    // an unconditional one with nothing jumping or returning in between.
+    fetched_with_initial_r0_x = false;
+    if (vfetch_full_fetched_with_initial_r0_x_) {
+      if (exec_cf_index == vfetch_full_exec_cf_index_) {
+        fetched_with_initial_r0_x = true;
+      } else if (vfetch_full_exec_is_unconditional_) {
+        auto label_after_full =
+            label_addresses_.upper_bound(vfetch_full_exec_cf_index_);
+        fetched_with_initial_r0_x =
+            label_after_full == label_addresses_.end() ||
+            *label_after_full > exec_cf_index;
+      }
+    }
+  } else {
+    const InstructionOperand& index_operand = fetch_instr.operands[0];
+    fetched_with_initial_r0_x =
+        !r0_x_may_be_written_ &&
+        index_operand.storage_source == InstructionStorageSource::kRegister &&
+        index_operand.storage_addressing_mode ==
+            InstructionStorageAddressingMode::kAbsolute &&
+        !index_operand.storage_index &&
+        index_operand.GetComponent(0) == SwizzleSource::kX &&
+        !index_operand.is_negated && !index_operand.is_absolute_value;
+    vfetch_full_fetched_with_initial_r0_x_ =
+        fetched_with_initial_r0_x && !fetch_instr.is_predicated;
+    vfetch_full_exec_cf_index_ = exec_cf_index;
+    vfetch_full_exec_is_unconditional_ = exec_is_unconditional;
+  }
 
   GatherFetchResultInformation(fetch_instr.result, exec_cf_index);
 
@@ -467,11 +530,13 @@ void Shader::GatherVertexFetchInformation(
   }
 
   // Try to allocate an attribute on an existing binding.
-  // If no binding for this fetch slot is found create it.
+  // If no binding for this fetch slot is found create it. A vfetch_mini's own
+  // fetch constant bits are unused, it fetches from the vfetch_full's.
+  uint32_t fetch_constant_index = fetch_instr.operands[1].storage_index;
   using VertexBinding = Shader::VertexBinding;
   VertexBinding::Attribute* attrib = nullptr;
   for (auto& vertex_binding : vertex_bindings_) {
-    if (vertex_binding.fetch_constant == op.fetch_constant_index()) {
+    if (vertex_binding.fetch_constant == fetch_constant_index) {
       // It may not hold that all strides are equal, but I hope it does.
 
       vertex_binding.attributes.push_back({});
@@ -483,7 +548,7 @@ void Shader::GatherVertexFetchInformation(
     assert_not_zero(fetch_instr.attributes.stride);
     VertexBinding vertex_binding;
     vertex_binding.binding_index = int(vertex_bindings_.size());
-    vertex_binding.fetch_constant = op.fetch_constant_index();
+    vertex_binding.fetch_constant = fetch_constant_index;
     vertex_binding.stride_words = fetch_instr.attributes.stride;
     vertex_binding.attributes.push_back({});
     vertex_bindings_.emplace_back(std::move(vertex_binding));
@@ -492,6 +557,7 @@ void Shader::GatherVertexFetchInformation(
 
   // Populate attribute.
   attrib->fetch_instr = fetch_instr;
+  attrib->fetched_with_initial_r0_x = fetched_with_initial_r0_x;
 }
 
 void Shader::GatherTextureFetchInformation(const TextureFetchInstruction& op,
@@ -552,7 +618,7 @@ void Shader::GatherTextureFetchInformation(const TextureFetchInstruction& op,
 }
 
 void Shader::GatherAluInstructionInformation(
-    const AluInstruction& op, uint32_t exec_cf_index,
+    const AluInstruction& op, uint32_t exec_cf_index, bool exec_on_every_path,
     StringBuffer& ucode_disasm_buffer) {
   ParsedAluInstruction instr;
   ParseAluInstruction(op, type(), instr);
@@ -565,8 +631,10 @@ void Shader::GatherAluInstructionInformation(
       (ucode::GetAluScalarOpcodeInfo(op.scalar_opcode()).changed_state &
        ucode::kAluOpChangedStatePixelKill);
 
-  GatherAluResultInformation(instr.vector_and_constant_result, exec_cf_index);
-  GatherAluResultInformation(instr.scalar_result, exec_cf_index);
+  bool on_every_path = exec_on_every_path && !instr.is_predicated;
+  GatherAluResultInformation(instr.vector_and_constant_result, exec_cf_index,
+                             on_every_path);
+  GatherAluResultInformation(instr.scalar_result, exec_cf_index, on_every_path);
   for (size_t i = 0; i < instr.vector_operand_count; ++i) {
     GatherOperandInformation(instr.vector_operands[i]);
   }
@@ -651,6 +719,11 @@ void Shader::GatherRegisterWriteInformation(const InstructionResult& result,
   uint64_t& cf_components_written =
       cf_register_components_written_[exec_cf_index];
   if (result.storage_addressing_mode !=
+          InstructionStorageAddressingMode::kAbsolute ||
+      (!result.storage_index && (result.GetUsedWriteMask() & 0b0001))) {
+    r0_x_may_be_written_ = true;
+  }
+  if (result.storage_addressing_mode !=
       InstructionStorageAddressingMode::kAbsolute) {
     cf_components_written = ~UINT64_C(0);
   } else if (result.storage_index < 16) {
@@ -660,7 +733,8 @@ void Shader::GatherRegisterWriteInformation(const InstructionResult& result,
 }
 
 void Shader::GatherAluResultInformation(const InstructionResult& result,
-                                        uint32_t exec_cf_index) {
+                                        uint32_t exec_cf_index,
+                                        bool on_every_path) {
   uint32_t used_write_mask = result.GetUsedWriteMask();
   if (!used_write_mask) {
     return;
@@ -692,6 +766,10 @@ void Shader::GatherAluResultInformation(const InstructionResult& result,
       break;
     case InstructionStorageTarget::kColor:
       writes_color_targets_ |= uint32_t(1) << result.storage_index;
+      if (on_every_path) {
+        writes_color_targets_on_every_path_ |= uint32_t(1)
+                                               << result.storage_index;
+      }
       break;
     case InstructionStorageTarget::kDepth:
       writes_depth_ = true;
@@ -699,6 +777,961 @@ void Shader::GatherAluResultInformation(const InstructionResult& result,
     default:
       break;
   }
+}
+
+namespace {
+
+// The uses that the values gathered backward may reach.
+enum class ReachedUse {
+  kRoundingSensitive,
+  // Only vertex fetch addresses.
+  kVertexFetchAddress,
+  // Only the X and Y coordinates of 2D texture fetches.
+  kTextureFetchCoordinates,
+};
+
+// Temporary register components, 4 bits per register, and the previous scalar
+// result whose values may reach a rounding-sensitive use.
+struct RoundingSensitiveValues {
+  uint64_t registers[xenos::kMaxShaderTempRegisters / 16] = {};
+  bool previous_scalar = false;
+
+  bool operator==(const RoundingSensitiveValues& other) const {
+    return !std::memcmp(registers, other.registers, sizeof(registers)) &&
+           previous_scalar == other.previous_scalar;
+  }
+  void Merge(const RoundingSensitiveValues& other) {
+    for (size_t i = 0; i < xe::countof(registers); ++i) {
+      registers[i] |= other.registers[i];
+    }
+    previous_scalar = previous_scalar || other.previous_scalar;
+  }
+
+  // aL-relative addressing may access any register.
+  uint32_t GetComponents(uint32_t reg, bool is_relative,
+                         uint32_t components) const {
+    if (!is_relative) {
+      return uint32_t(registers[reg >> 4] >> ((reg & 15) * 4)) & components;
+    }
+    uint64_t any_register = 0;
+    for (uint64_t registers_16 : registers) {
+      any_register |= registers_16;
+    }
+    any_register |= any_register >> 32;
+    any_register |= any_register >> 16;
+    any_register |= any_register >> 8;
+    any_register |= any_register >> 4;
+    return uint32_t(any_register) & components;
+  }
+  void Add(uint32_t reg, bool is_relative, uint32_t components) {
+    if (!is_relative) {
+      registers[reg >> 4] |= uint64_t(components) << ((reg & 15) * 4);
+      return;
+    }
+    for (uint64_t& registers_16 : registers) {
+      registers_16 |= uint64_t(components) * UINT64_C(0x1111111111111111);
+    }
+  }
+
+  // Components of a result that may reach the use.
+  uint32_t GetResultComponents(const InstructionResult& result,
+                               ReachedUse use) const {
+    uint32_t components = result.GetUsedResultComponents();
+    switch (result.storage_target) {
+      case InstructionStorageTarget::kRegister:
+        return GetComponents(
+            result.storage_index,
+            result.storage_addressing_mode ==
+                InstructionStorageAddressingMode::kLoopRelative,
+            components);
+      case InstructionStorageTarget::kExportAddress:
+      case InstructionStorageTarget::kExportData:
+        return use == ReachedUse::kRoundingSensitive ? components : 0;
+      case InstructionStorageTarget::kPosition:
+        // Z and W are clipped exactly at the near and far planes. Geometry on
+        // a plane must not round past it.
+        return use == ReachedUse::kRoundingSensitive ? components & 0b1100 : 0;
+      default:
+        return 0;
+    }
+  }
+  void RemoveResult(const InstructionResult& result) {
+    if (result.storage_target == InstructionStorageTarget::kRegister &&
+        result.storage_addressing_mode ==
+            InstructionStorageAddressingMode::kAbsolute) {
+      registers[result.storage_index >> 4] &=
+          ~(uint64_t(result.GetUsedWriteMask())
+            << ((result.storage_index & 15) * 4));
+    }
+  }
+  void AddOperand(const InstructionOperand& operand,
+                  uint32_t operand_components) {
+    if (operand.storage_source != InstructionStorageSource::kRegister) {
+      return;
+    }
+    uint32_t components = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+      SwizzleSource component = operand.GetComponent(i);
+      if ((operand_components & (1 << i)) && component <= SwizzleSource::kW) {
+        components |= 1 << uint32_t(component);
+      }
+    }
+    Add(operand.storage_index,
+        operand.storage_addressing_mode ==
+            InstructionStorageAddressingMode::kLoopRelative,
+        components);
+  }
+};
+
+// Goes back over an instruction from the values that may reach the use after
+// it, and marks its ALU operations, or its 2D texture fetch for texture fetch
+// coordinates, whose results may reach one.
+void GatherInstructionRoundingSensitivity(const uint32_t* op_ptr, bool is_fetch,
+                                          xenos::ShaderType shader_type,
+                                          ReachedUse use,
+                                          RoundingSensitiveValues& values,
+                                          uint8_t& results) {
+  if (is_fetch) {
+    auto& op = *reinterpret_cast<const FetchInstruction*>(op_ptr);
+    if (op.opcode() == FetchOpcode::kVertexFetch) {
+      ParsedVertexFetchInstruction instr;
+      ParseVertexFetchInstruction(op.vertex_fetch(), op.vertex_fetch(), instr);
+      if (!instr.is_predicated) {
+        values.RemoveResult(instr.result);
+      }
+      // vfetch_mini reuses the address calculated by vfetch_full.
+      if (use != ReachedUse::kTextureFetchCoordinates && !instr.is_mini_fetch) {
+        values.AddOperand(instr.operands[0], 0b0001);
+      }
+    } else {
+      ParsedTextureFetchInstruction instr;
+      ParseTextureFetchInstruction(op.texture_fetch(), instr);
+      bool reaches_coordinates =
+          use == ReachedUse::kTextureFetchCoordinates &&
+          instr.opcode == FetchOpcode::kTextureFetch &&
+          instr.dimension == xenos::FetchOpDimension::k2D;
+      if (reaches_coordinates &&
+          values.GetResultComponents(instr.result, use)) {
+        results |= 0b01;
+      }
+      if (!instr.is_predicated) {
+        values.RemoveResult(instr.result);
+      }
+      if (reaches_coordinates) {
+        values.AddOperand(instr.operands[0], 0b0011);
+      }
+    }
+    return;
+  }
+
+  ParsedAluInstruction instr;
+  ParseAluInstruction(*reinterpret_cast<const AluInstruction*>(op_ptr),
+                      shader_type, instr);
+
+  uint32_t vector_sensitive =
+      values.GetResultComponents(instr.vector_and_constant_result, use);
+  // Result components whose operands are needed, also for the operation's own
+  // rounding-sensitive use of them.
+  uint32_t vector_operands_used_for = vector_sensitive;
+  bool vector_operands_used = vector_sensitive != 0;
+  if (use == ReachedUse::kRoundingSensitive) {
+    switch (instr.vector_opcode) {
+      case AluVectorOpcode::kFrc:
+      case AluVectorOpcode::kTrunc:
+      case AluVectorOpcode::kFloor:
+        vector_operands_used_for |=
+            instr.vector_and_constant_result.GetUsedResultComponents();
+        vector_operands_used = vector_operands_used_for != 0;
+        break;
+      case AluVectorOpcode::kMaxA:
+        // a0 is set from W of the first operand.
+        vector_operands_used = true;
+        break;
+      default:
+        break;
+    }
+  }
+
+  // Retaining also passes the previous scalar result on.
+  bool scalar_sensitive =
+      values.GetResultComponents(instr.scalar_result, use) != 0 ||
+      values.previous_scalar;
+  bool scalar_operands_used = scalar_sensitive;
+  if (use == ReachedUse::kRoundingSensitive) {
+    switch (instr.scalar_opcode) {
+      case AluScalarOpcode::kMaxAs:
+      case AluScalarOpcode::kMaxAsf:
+      case AluScalarOpcode::kFrcs:
+      case AluScalarOpcode::kTruncs:
+      case AluScalarOpcode::kFloors:
+        scalar_operands_used = true;
+        break;
+      default:
+        break;
+    }
+  }
+
+  // Both operations read their operands before either writes its result.
+  if (!instr.is_predicated) {
+    values.RemoveResult(instr.vector_and_constant_result);
+    values.RemoveResult(instr.scalar_result);
+    if (instr.scalar_opcode != AluScalarOpcode::kRetainPrev) {
+      values.previous_scalar = false;
+    }
+  }
+  if (vector_operands_used) {
+    for (uint32_t i = 0; i < instr.vector_operand_count; ++i) {
+      values.AddOperand(
+          instr.vector_operands[i],
+          GetAluVectorOpNeededSourceComponents(instr.vector_opcode, i + 1,
+                                               vector_operands_used_for));
+    }
+  }
+  if (scalar_operands_used) {
+    for (uint32_t i = 0; i < instr.scalar_operand_count; ++i) {
+      const InstructionOperand& operand = instr.scalar_operands[i];
+      values.AddOperand(operand, (UINT32_C(1) << operand.component_count) - 1);
+    }
+    switch (instr.scalar_opcode) {
+      case AluScalarOpcode::kAddsPrev:
+      case AluScalarOpcode::kMulsPrev:
+      case AluScalarOpcode::kMulsPrev2:
+      case AluScalarOpcode::kSubsPrev:
+      case AluScalarOpcode::kRetainPrev:
+        values.previous_scalar = true;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (vector_sensitive) {
+    results |= 0b01;
+  }
+  if (scalar_sensitive) {
+    results |= 0b10;
+  }
+}
+
+// The exec of each control flow instruction, if it's one, and where control may
+// go after each, with subroutines returning to after any call.
+void GatherControlFlowGraph(const uint32_t* ucode_dwords,
+                            uint32_t cf_pair_index_bound,
+                            std::vector<ParsedExecInstruction>& execs,
+                            std::vector<std::vector<uint32_t>>& successors) {
+  uint32_t cf_index_count = cf_pair_index_bound * 2;
+  execs.assign(cf_index_count, ParsedExecInstruction());
+  successors.assign(cf_index_count, std::vector<uint32_t>());
+  std::vector<uint32_t> returns;
+  std::vector<uint32_t> return_targets;
+  for (uint32_t i = 0; i < cf_pair_index_bound; ++i) {
+    ControlFlowInstruction cf_ab[2];
+    UnpackControlFlowInstructions(ucode_dwords + i * 3, cf_ab);
+    for (uint32_t j = 0; j < 2; ++j) {
+      uint32_t cf_index = i * 2 + j;
+      const ControlFlowInstruction& cf = cf_ab[j];
+      std::vector<uint32_t>& cf_successors = successors[cf_index];
+      auto add_successor = [&](uint32_t successor) {
+        if (successor < cf_index_count) {
+          cf_successors.push_back(successor);
+        }
+      };
+      bool next_is_successor = true;
+      switch (cf.opcode()) {
+        case ControlFlowOpcode::kExec:
+        case ControlFlowOpcode::kExecEnd:
+          ParseControlFlowExec(cf.exec, cf_index, execs[cf_index]);
+          next_is_successor = cf.opcode() != ControlFlowOpcode::kExecEnd;
+          break;
+        case ControlFlowOpcode::kCondExec:
+        case ControlFlowOpcode::kCondExecEnd:
+        case ControlFlowOpcode::kCondExecPredClean:
+        case ControlFlowOpcode::kCondExecPredCleanEnd:
+          ParseControlFlowCondExec(cf.cond_exec, cf_index, execs[cf_index]);
+          break;
+        case ControlFlowOpcode::kCondExecPred:
+        case ControlFlowOpcode::kCondExecPredEnd:
+          ParseControlFlowCondExecPred(cf.cond_exec_pred, cf_index,
+                                       execs[cf_index]);
+          break;
+        case ControlFlowOpcode::kLoopStart:
+          add_successor(cf.loop_start.address());
+          break;
+        case ControlFlowOpcode::kLoopEnd:
+          add_successor(cf.loop_end.address());
+          break;
+        case ControlFlowOpcode::kCondCall:
+          add_successor(cf.cond_call.address());
+          return_targets.push_back(cf_index + 1);
+          break;
+        case ControlFlowOpcode::kReturn:
+          // A return outside a call is skipped.
+          returns.push_back(cf_index);
+          break;
+        case ControlFlowOpcode::kCondJmp:
+          add_successor(cf.cond_jmp.address());
+          next_is_successor = !cf.cond_jmp.is_unconditional();
+          break;
+        default:
+          break;
+      }
+      if (next_is_successor) {
+        add_successor(cf_index + 1);
+      }
+    }
+  }
+  for (uint32_t cf_index : returns) {
+    for (uint32_t return_target : return_targets) {
+      if (return_target < cf_index_count) {
+        successors[cf_index].push_back(return_target);
+      }
+    }
+  }
+}
+
+// Fetch results may vary between pixels like any interpolant.
+constexpr uint32_t kFetchResultCoordinateSources = UINT32_C(0xFFFF0000);
+
+// Values on entry that may reach each temporary register component and the
+// previous scalar result (see Shader::texture_fetch_coordinate_sources_).
+struct CoordinateSourceValues {
+  uint32_t registers[xenos::kMaxShaderTempRegisters][4] = {};
+  uint32_t previous_scalar = 0;
+
+  bool operator==(const CoordinateSourceValues& other) const {
+    return !std::memcmp(registers, other.registers, sizeof(registers)) &&
+           previous_scalar == other.previous_scalar;
+  }
+  void Merge(const CoordinateSourceValues& other) {
+    for (uint32_t i = 0; i < xenos::kMaxShaderTempRegisters; ++i) {
+      for (uint32_t j = 0; j < 4; ++j) {
+        registers[i][j] |= other.registers[i][j];
+      }
+    }
+    previous_scalar |= other.previous_scalar;
+  }
+
+  // aL-relative addressing may access any register.
+  uint32_t GetOperandComponent(const InstructionOperand& operand,
+                               uint32_t component_index) const {
+    if (operand.storage_source != InstructionStorageSource::kRegister) {
+      return 0;
+    }
+    SwizzleSource component = operand.GetComponent(component_index);
+    if (component > SwizzleSource::kW) {
+      return 0;
+    }
+    if (operand.storage_addressing_mode !=
+        InstructionStorageAddressingMode::kLoopRelative) {
+      return registers[operand.storage_index][uint32_t(component)];
+    }
+    uint32_t any_register = 0;
+    for (const uint32_t (&register_components)[4] : registers) {
+      any_register |= register_components[uint32_t(component)];
+    }
+    return any_register;
+  }
+  // Takes the sources of the result components before swizzling.
+  void SetResult(const InstructionResult& result,
+                 const uint32_t (&result_sources)[4], bool is_predicated) {
+    if (result.storage_target != InstructionStorageTarget::kRegister) {
+      return;
+    }
+    uint32_t used_write_mask = result.GetUsedWriteMask();
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (!(used_write_mask & (1 << i))) {
+        continue;
+      }
+      SwizzleSource component = result.components[i];
+      uint32_t sources = component <= SwizzleSource::kW
+                             ? result_sources[uint32_t(component)]
+                             : 0;
+      if (result.storage_addressing_mode ==
+          InstructionStorageAddressingMode::kLoopRelative) {
+        // Not knowing the register written, treat all as varying.
+        for (uint32_t (&register_components)[4] : registers) {
+          register_components[i] |= sources | kFetchResultCoordinateSources;
+        }
+        continue;
+      }
+      uint32_t& register_component = registers[result.storage_index][i];
+      register_component =
+          is_predicated ? register_component | sources : sources;
+    }
+  }
+};
+
+// Goes forward over an instruction from the values on entry that may reach the
+// registers before it, and gathers those reaching the coordinates if it's a 2D
+// texture fetch.
+void GatherInstructionCoordinateSources(const uint32_t* op_ptr, bool is_fetch,
+                                        xenos::ShaderType shader_type,
+                                        CoordinateSourceValues& values,
+                                        uint64_t& coordinate_sources) {
+  static const uint32_t kFetchResultSources[4] = {
+      kFetchResultCoordinateSources, kFetchResultCoordinateSources,
+      kFetchResultCoordinateSources, kFetchResultCoordinateSources};
+  if (is_fetch) {
+    auto& op = *reinterpret_cast<const FetchInstruction*>(op_ptr);
+    if (op.opcode() == FetchOpcode::kVertexFetch) {
+      ParsedVertexFetchInstruction instr;
+      ParseVertexFetchInstruction(op.vertex_fetch(), op.vertex_fetch(), instr);
+      values.SetResult(instr.result, kFetchResultSources, instr.is_predicated);
+    } else {
+      ParsedTextureFetchInstruction instr;
+      ParseTextureFetchInstruction(op.texture_fetch(), instr);
+      if (instr.opcode == FetchOpcode::kTextureFetch &&
+          instr.dimension == xenos::FetchOpDimension::k2D) {
+        coordinate_sources |=
+            values.GetOperandComponent(instr.operands[0], 0) |
+            (uint64_t(values.GetOperandComponent(instr.operands[0], 1)) << 32);
+      }
+      values.SetResult(instr.result, kFetchResultSources, instr.is_predicated);
+    }
+    return;
+  }
+
+  ParsedAluInstruction instr;
+  ParseAluInstruction(*reinterpret_cast<const AluInstruction*>(op_ptr),
+                      shader_type, instr);
+
+  uint32_t vector_sources[4] = {};
+  uint32_t vector_result_components =
+      instr.vector_and_constant_result.GetUsedResultComponents();
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (!(vector_result_components & (1 << i))) {
+      continue;
+    }
+    for (uint32_t j = 0; j < instr.vector_operand_count; ++j) {
+      uint32_t operand_components = GetAluVectorOpNeededSourceComponents(
+          instr.vector_opcode, j + 1, UINT32_C(1) << i);
+      for (uint32_t k = 0; k < 4; ++k) {
+        if (operand_components & (1 << k)) {
+          vector_sources[i] |=
+              values.GetOperandComponent(instr.vector_operands[j], k);
+        }
+      }
+    }
+  }
+
+  uint32_t scalar_sources = 0;
+  for (uint32_t i = 0; i < instr.scalar_operand_count; ++i) {
+    const InstructionOperand& operand = instr.scalar_operands[i];
+    for (uint32_t j = 0; j < operand.component_count; ++j) {
+      scalar_sources |= values.GetOperandComponent(operand, j);
+    }
+  }
+  switch (instr.scalar_opcode) {
+    case AluScalarOpcode::kAddsPrev:
+    case AluScalarOpcode::kMulsPrev:
+    case AluScalarOpcode::kMulsPrev2:
+    case AluScalarOpcode::kSubsPrev:
+    case AluScalarOpcode::kRetainPrev:
+      scalar_sources |= values.previous_scalar;
+      break;
+    default:
+      break;
+  }
+
+  // Both operations read their operands before either writes its result.
+  values.SetResult(instr.vector_and_constant_result, vector_sources,
+                   instr.is_predicated);
+  const uint32_t scalar_result_sources[4] = {scalar_sources, scalar_sources,
+                                             scalar_sources, scalar_sources};
+  values.SetResult(instr.scalar_result, scalar_result_sources,
+                   instr.is_predicated);
+  values.previous_scalar = instr.is_predicated
+                               ? values.previous_scalar | scalar_sources
+                               : scalar_sources;
+}
+
+// Backward data flow over the control flow graph to the values on entry that
+// may reach the use.
+void GatherEntryRoundingSensitivity(
+    const uint32_t* ucode_dwords, xenos::ShaderType shader_type,
+    const std::vector<ParsedExecInstruction>& execs,
+    const std::vector<std::vector<uint32_t>>& successors, ReachedUse use,
+    uint64_t (&entry_registers)[xenos::kMaxShaderTempRegisters / 16],
+    std::vector<uint8_t>& results) {
+  uint32_t cf_index_count = uint32_t(execs.size());
+
+  // Consecutive execs conditional on the same bool constant, with only
+  // instructionless control flow between them, either all run or all are
+  // skipped. Whether control flow goes on within such a run after each, and
+  // where the run ends.
+  auto goes_only_to_next = [&](uint32_t cf_index) {
+    return successors[cf_index].size() == 1 &&
+           successors[cf_index][0] == cf_index + 1;
+  };
+  std::vector<uint8_t> runs_into_next(cf_index_count, 0);
+  for (uint32_t cf_index = 0; cf_index < cf_index_count; ++cf_index) {
+    const ParsedExecInstruction& exec = execs[cf_index];
+    if (exec.type != ParsedExecInstruction::Type::kConditional ||
+        !goes_only_to_next(cf_index)) {
+      continue;
+    }
+    uint32_t next = cf_index + 1;
+    while (next < cf_index_count &&
+           execs[next].type == ParsedExecInstruction::Type::kUnconditional &&
+           !execs[next].instruction_count && goes_only_to_next(next)) {
+      ++next;
+    }
+    if (next < cf_index_count &&
+        execs[next].type == ParsedExecInstruction::Type::kConditional &&
+        execs[next].bool_constant_index == exec.bool_constant_index &&
+        execs[next].condition == exec.condition) {
+      std::fill(runs_into_next.begin() + cf_index,
+                runs_into_next.begin() + next, uint8_t(1));
+    }
+  }
+  std::vector<uint32_t> run_ends(cf_index_count);
+  for (uint32_t cf_index = cf_index_count; cf_index-- > 0;) {
+    run_ends[cf_index] =
+        runs_into_next[cf_index] ? run_ends[cf_index + 1] : cf_index;
+  }
+
+  std::vector<RoundingSensitiveValues> values_before(cf_index_count);
+  // If the exec runs, for the one before it in its run.
+  std::vector<RoundingSensitiveValues> values_before_if_run(cf_index_count);
+  bool values_changed;
+  do {
+    values_changed = false;
+    for (uint32_t cf_index = cf_index_count; cf_index-- > 0;) {
+      RoundingSensitiveValues values;
+      if (runs_into_next[cf_index]) {
+        values = values_before_if_run[cf_index + 1];
+      } else {
+        for (uint32_t successor : successors[cf_index]) {
+          values.Merge(values_before[successor]);
+        }
+      }
+      const ParsedExecInstruction& exec = execs[cf_index];
+      bool may_skip =
+          exec.type != ParsedExecInstruction::Type::kUnconditional ||
+          runs_into_next[cf_index];
+      // Skipping also skips the rest of the run.
+      RoundingSensitiveValues values_if_skipped;
+      if (may_skip) {
+        for (uint32_t successor : successors[run_ends[cf_index]]) {
+          values_if_skipped.Merge(values_before[successor]);
+        }
+      }
+      for (uint32_t i = exec.instruction_count; i-- > 0;) {
+        uint32_t address = exec.instruction_address + i;
+        if (address >= results.size()) {
+          continue;
+        }
+        GatherInstructionRoundingSensitivity(
+            ucode_dwords + address * 3,
+            ((exec.sequence >> (i * 2)) & 0b01) != 0, shader_type, use, values,
+            results[address]);
+      }
+      if (!(values == values_before_if_run[cf_index])) {
+        values_before_if_run[cf_index] = values;
+        values_changed = true;
+      }
+      if (may_skip) {
+        values.Merge(values_if_skipped);
+      }
+      if (!(values == values_before[cf_index])) {
+        values_before[cf_index] = values;
+        values_changed = true;
+      }
+    }
+  } while (values_changed);
+
+  if (cf_index_count) {
+    std::memcpy(entry_registers, values_before[0].registers,
+                sizeof(entry_registers));
+  }
+}
+
+}  // namespace
+
+void Shader::GatherAluRoundingSensitivity() {
+  std::vector<ParsedExecInstruction> execs;
+  std::vector<std::vector<uint32_t>> successors;
+  GatherControlFlowGraph(ucode_data_.data(), cf_pair_index_bound_, execs,
+                         successors);
+  std::vector<uint8_t> alu_results(ucode_data_.size() / 3, 0);
+  GatherEntryRoundingSensitivity(ucode_data_.data(), type(), execs, successors,
+                                 ReachedUse::kRoundingSensitive,
+                                 entry_rounding_sensitive_registers_,
+                                 alu_results);
+  // Only vertex shaders translate the operations themselves differently.
+  if (type() == xenos::ShaderType::kVertex) {
+    alu_rounding_sensitive_results_ = std::move(alu_results);
+  } else if (type() == xenos::ShaderType::kPixel) {
+    GatherEntryRoundingSensitivity(ucode_data_.data(), type(), execs,
+                                   successors, ReachedUse::kVertexFetchAddress,
+                                   entry_vertex_fetch_address_registers_,
+                                   alu_results);
+  }
+}
+
+void Shader::GatherMemExportAddressSteps() {
+  if (type() != xenos::ShaderType::kVertex || !memexport_eM_written_) {
+    return;
+  }
+
+  // Only unconditional execs and loops of them are followed so every
+  // instruction outside the loops runs once in the stored order.
+  struct Instruction {
+    bool is_alu = false;
+    bool is_in_loop = false;
+    // The loop constant aL comes from, UINT32_MAX if not in exactly one loop
+    // starting with its own aL.
+    uint32_t loop_constant = UINT32_MAX;
+    // How many export allocations are before the instruction.
+    uint32_t memexport_alloc_count = 0;
+    ParsedAluInstruction alu;
+    InstructionResult fetch_result;
+  };
+  std::vector<Instruction> instructions;
+  struct Loop {
+    uint32_t start_index;
+    uint32_t skip_address;
+    uint32_t loop_constant;
+    bool is_repeat;
+  };
+  std::vector<Loop> loops;
+  uint32_t memexport_alloc_count = 0;
+  VertexFetchInstruction previous_vfetch_full;
+  std::memset(&previous_vfetch_full, 0, sizeof(previous_vfetch_full));
+  bool is_ended = false;
+  for (uint32_t i = 0; i < cf_pair_index_bound_ * 2 && !is_ended; ++i) {
+    ControlFlowInstruction cf_ab[2];
+    UnpackControlFlowInstructions(ucode_data_.data() + (i >> 1) * 3, cf_ab);
+    const ControlFlowInstruction& cf = cf_ab[i & 1];
+    switch (cf.opcode()) {
+      case ControlFlowOpcode::kNop:
+        continue;
+      case ControlFlowOpcode::kAlloc:
+        memexport_alloc_count += cf.alloc.alloc_type() == AllocType::kMemory;
+        continue;
+      case ControlFlowOpcode::kExec:
+      case ControlFlowOpcode::kExecEnd:
+        break;
+      case ControlFlowOpcode::kLoopStart:
+        loops.push_back({i, cf.loop_start.address(), cf.loop_start.loop_id(),
+                         cf.loop_start.is_repeat()});
+        continue;
+      case ControlFlowOpcode::kLoopEnd:
+        // Entered and left only through its own start and end, which use the
+        // same loop constant.
+        if (loops.empty() ||
+            cf.loop_end.address() != loops.back().start_index + 1 ||
+            loops.back().skip_address != i + 1 ||
+            cf.loop_end.loop_id() != loops.back().loop_constant) {
+          return;
+        }
+        loops.pop_back();
+        continue;
+      default:
+        return;
+    }
+    ParsedExecInstruction exec;
+    ParseControlFlowExec(cf.exec, i, exec);
+    is_ended = exec.is_end;
+    uint32_t sequence = exec.sequence;
+    for (uint32_t instr_offset = exec.instruction_address;
+         instr_offset < exec.instruction_address + exec.instruction_count;
+         ++instr_offset, sequence >>= 2) {
+      const uint32_t* op_ptr = ucode_data_.data() + instr_offset * 3;
+      Instruction& instruction = instructions.emplace_back();
+      instruction.is_in_loop = !loops.empty();
+      if (loops.size() == 1 && !loops.back().is_repeat) {
+        instruction.loop_constant = loops.back().loop_constant;
+      }
+      instruction.memexport_alloc_count = memexport_alloc_count;
+      if (sequence & 0b01) {
+        auto& op = *reinterpret_cast<const FetchInstruction*>(op_ptr);
+        if (op.opcode() == FetchOpcode::kVertexFetch) {
+          ParsedVertexFetchInstruction fetch_instr;
+          if (ParseVertexFetchInstruction(op.vertex_fetch(),
+                                          previous_vfetch_full, fetch_instr)) {
+            previous_vfetch_full = op.vertex_fetch();
+          }
+          instruction.fetch_result = fetch_instr.result;
+        } else {
+          ParsedTextureFetchInstruction fetch_instr;
+          ParseTextureFetchInstruction(op.texture_fetch(), fetch_instr);
+          instruction.fetch_result = fetch_instr.result;
+        }
+      } else {
+        instruction.is_alu = true;
+        ParseAluInstruction(*reinterpret_cast<const AluInstruction*>(op_ptr),
+                            type(), instruction.alu);
+      }
+    }
+  }
+  if (!loops.empty()) {
+    return;
+  }
+
+  // Backward from the eA writes, through the instructions writing what's needed
+  // by the ones gathered already. False if the eA components can't be followed.
+  auto gather_steps = [&instructions](
+                          uint32_t eA_components,
+                          std::vector<MemExportAddressStep>& steps) {
+    uint8_t needed[xenos::kMaxShaderTempRegisters] = {};
+    bool ps_needed = false;
+    auto need_operand = [&needed](const InstructionOperand& operand,
+                                  uint32_t component_index) {
+      if (operand.storage_source != InstructionStorageSource::kRegister ||
+          operand.storage_addressing_mode !=
+              InstructionStorageAddressingMode::kAbsolute) {
+        return;
+      }
+      SwizzleSource component = operand.GetComponent(component_index);
+      if (component >= SwizzleSource::kX && component <= SwizzleSource::kW) {
+        needed[operand.storage_index] |=
+            1 << (uint32_t(component) - uint32_t(SwizzleSource::kX));
+      }
+    };
+    auto is_written_register_absolute = [](const InstructionResult& result) {
+      return result.storage_target != InstructionStorageTarget::kRegister ||
+             !result.GetUsedWriteMask() ||
+             result.storage_addressing_mode ==
+                 InstructionStorageAddressingMode::kAbsolute;
+    };
+    // What a write to a register relative to aL reaches depends on the loop
+    // constant so what it writes before is still followed.
+    auto add_relative_write = [&steps](const InstructionResult& result,
+                                       const Instruction& instruction) {
+      if (result.storage_addressing_mode !=
+              InstructionStorageAddressingMode::kLoopRelative ||
+          instruction.loop_constant == UINT32_MAX) {
+        return false;
+      }
+      MemExportAddressStep& step = steps.emplace_back();
+      step.unknown_register = result.storage_index;
+      step.unknown_components = result.GetUsedWriteMask();
+      step.unknown_loop_constant = instruction.loop_constant;
+      return true;
+    };
+    for (size_t i = instructions.size(); i-- > 0;) {
+      const Instruction& instruction = instructions[i];
+      if (!instruction.is_alu) {
+        const InstructionResult& result = instruction.fetch_result;
+        if (!is_written_register_absolute(result)) {
+          if (!add_relative_write(result, instruction)) {
+            return false;
+          }
+          continue;
+        }
+        if (result.storage_target != InstructionStorageTarget::kRegister) {
+          continue;
+        }
+        uint32_t unknown_components =
+            needed[result.storage_index] & result.GetUsedWriteMask();
+        if (unknown_components) {
+          needed[result.storage_index] &= ~unknown_components;
+          MemExportAddressStep& step = steps.emplace_back();
+          step.unknown_register = result.storage_index;
+          step.unknown_components = unknown_components;
+        }
+        continue;
+      }
+      const ParsedAluInstruction& alu = instruction.alu;
+      if (alu.IsNop()) {
+        continue;
+      }
+      const InstructionResult& vector_result = alu.vector_and_constant_result;
+      const InstructionResult& scalar_result = alu.scalar_result;
+      bool is_vector_relative = !is_written_register_absolute(vector_result);
+      bool is_scalar_relative = !is_written_register_absolute(scalar_result);
+      if ((is_scalar_relative &&
+           !add_relative_write(scalar_result, instruction)) ||
+          (is_vector_relative &&
+           !add_relative_write(vector_result, instruction))) {
+        return false;
+      }
+      uint32_t stream_constant = UINT32_MAX;
+      uint32_t vector_needed = 0b0000;
+      uint32_t scalar_needed = 0b0000;
+      if (vector_result.storage_target ==
+          InstructionStorageTarget::kExportAddress) {
+        if (!vector_result.GetUsedWriteMask() &&
+            !scalar_result.GetUsedWriteMask()) {
+          continue;
+        }
+        stream_constant = alu.GetMemExportStreamConstant();
+        if (stream_constant == UINT32_MAX || scalar_result.GetUsedWriteMask() ||
+            (vector_result.GetUsedWriteMask() & eA_components) !=
+                eA_components) {
+          return false;
+        }
+        vector_needed = eA_components;
+      } else {
+        // The scalar result is written after the vector one.
+        if (!is_scalar_relative && scalar_result.storage_target ==
+                                       InstructionStorageTarget::kRegister) {
+          scalar_needed = needed[scalar_result.storage_index] &
+                          scalar_result.GetUsedWriteMask();
+          needed[scalar_result.storage_index] &= ~scalar_needed;
+        }
+        if (!is_vector_relative && vector_result.storage_target ==
+                                       InstructionStorageTarget::kRegister) {
+          vector_needed = needed[vector_result.storage_index] &
+                          vector_result.GetUsedWriteMask();
+          needed[vector_result.storage_index] &= ~vector_needed;
+        }
+      }
+      bool is_ps_written = alu.scalar_opcode != AluScalarOpcode::kRetainPrev;
+      bool is_scalar_needed = scalar_needed || (ps_needed && is_ps_written);
+      if (!vector_needed && !is_scalar_needed) {
+        continue;
+      }
+      // Has to run once.
+      if (alu.is_predicated || instruction.is_in_loop) {
+        return false;
+      }
+      for (uint32_t j = 0; j < 4; ++j) {
+        if (!(vector_needed & (1 << j)) ||
+            vector_result.components[j] > SwizzleSource::kW) {
+          continue;
+        }
+        for (uint32_t k = 0; k < alu.vector_operand_count; ++k) {
+          need_operand(alu.vector_operands[k], j);
+        }
+      }
+      if (is_scalar_needed) {
+        if (is_ps_written) {
+          ps_needed = false;
+          for (uint32_t j = 0; j < alu.scalar_operand_count; ++j) {
+            const InstructionOperand& operand = alu.scalar_operands[j];
+            for (uint32_t k = 0; k < operand.component_count; ++k) {
+              need_operand(operand, k);
+            }
+          }
+        } else {
+          ps_needed = true;
+        }
+      }
+      MemExportAddressStep& step = steps.emplace_back();
+      step.is_alu = true;
+      step.alu = alu;
+      step.alu_vector_components = vector_needed;
+      step.alu_scalar = is_scalar_needed;
+      step.stream_constant = stream_constant;
+    }
+    std::reverse(steps.begin(), steps.end());
+    return true;
+  };
+  // The index is in Y. X, Z and W have to be the stream's for the export to
+  // be done.
+  std::vector<MemExportAddressStep> steps;
+  bool is_eA_followed = gather_steps(0b1111, steps);
+  if (!is_eA_followed) {
+    steps.clear();
+    if (!gather_steps(0b0010, steps)) {
+      return;
+    }
+  }
+  memexport_address_steps_ = std::move(steps);
+  if (!is_eA_followed) {
+    return;
+  }
+
+  // The eA writes run once each as they have steps. An export allocation
+  // resets the address.
+  uint32_t eA_write_count = 0;
+  uint32_t eA_memexport_alloc_count = 0;
+  uint8_t eM_written_after_eA = 0;
+  for (const Instruction& instruction : instructions) {
+    if (!instruction.is_alu) {
+      continue;
+    }
+    const ParsedAluInstruction& alu = instruction.alu;
+    for (const InstructionResult* result :
+         {&alu.vector_and_constant_result, &alu.scalar_result}) {
+      if (!result->GetUsedWriteMask()) {
+        continue;
+      }
+      if (result->storage_target == InstructionStorageTarget::kExportAddress) {
+        ++eA_write_count;
+        eA_memexport_alloc_count = instruction.memexport_alloc_count;
+      } else if (result->storage_target ==
+                 InstructionStorageTarget::kExportData) {
+        if (!eA_write_count || alu.is_predicated || instruction.is_in_loop ||
+            instruction.memexport_alloc_count != eA_memexport_alloc_count) {
+          return;
+        }
+        eM_written_after_eA |= uint8_t(1) << result->storage_index;
+      }
+    }
+  }
+  is_memexport_unconditional_ =
+      eA_write_count == 1 && eM_written_after_eA == memexport_eM_written_;
+}
+
+void Shader::GatherTextureFetchCoordinateSources() {
+  // Forward data flow over the control flow graph.
+  std::vector<ParsedExecInstruction> execs;
+  std::vector<std::vector<uint32_t>> successors;
+  GatherControlFlowGraph(ucode_data_.data(), cf_pair_index_bound_, execs,
+                         successors);
+  uint32_t cf_index_count = uint32_t(execs.size());
+  std::vector<std::vector<uint32_t>> predecessors(cf_index_count);
+  for (uint32_t cf_index = 0; cf_index < cf_index_count; ++cf_index) {
+    for (uint32_t successor : successors[cf_index]) {
+      predecessors[successor].push_back(cf_index);
+    }
+  }
+
+  CoordinateSourceValues values_on_entry;
+  for (uint32_t i = 0; i < 16; ++i) {
+    values_on_entry.registers[i][0] = UINT32_C(1) << i;
+    values_on_entry.registers[i][1] = UINT32_C(1) << i;
+    values_on_entry.registers[i][2] = UINT32_C(1) << (16 + i);
+    values_on_entry.registers[i][3] = UINT32_C(1) << (16 + i);
+  }
+
+  std::vector<uint64_t> coordinate_sources(ucode_data_.size() / 3, 0);
+  std::vector<CoordinateSourceValues> values_after(cf_index_count);
+  bool values_changed;
+  do {
+    values_changed = false;
+    for (uint32_t cf_index = 0; cf_index < cf_index_count; ++cf_index) {
+      CoordinateSourceValues values;
+      if (!cf_index) {
+        values = values_on_entry;
+      }
+      for (uint32_t predecessor : predecessors[cf_index]) {
+        values.Merge(values_after[predecessor]);
+      }
+      const ParsedExecInstruction& exec = execs[cf_index];
+      CoordinateSourceValues values_if_skipped = values;
+      for (uint32_t i = 0; i < exec.instruction_count; ++i) {
+        uint32_t address = exec.instruction_address + i;
+        if (address >= coordinate_sources.size()) {
+          continue;
+        }
+        GatherInstructionCoordinateSources(
+            ucode_data_.data() + address * 3,
+            ((exec.sequence >> (i * 2)) & 0b01) != 0, type(), values,
+            coordinate_sources[address]);
+      }
+      if (exec.type != ParsedExecInstruction::Type::kUnconditional) {
+        values.Merge(values_if_skipped);
+      }
+      if (!(values == values_after[cf_index])) {
+        values_after[cf_index] = values;
+        values_changed = true;
+      }
+    }
+  } while (values_changed);
+
+  texture_fetch_coordinate_sources_ = std::move(coordinate_sources);
+
+  // Backward, the texture fetch results reaching the coordinates.
+  std::vector<uint8_t> results(ucode_data_.size() / 3, 0);
+  uint64_t entry_registers[xenos::kMaxShaderTempRegisters / 16] = {};
+  GatherEntryRoundingSensitivity(ucode_data_.data(), type(), execs, successors,
+                                 ReachedUse::kTextureFetchCoordinates,
+                                 entry_registers, results);
+  texture_fetch_coordinate_results_ = std::move(results);
 }
 
 ShaderTranslator::ShaderTranslator() = default;
@@ -1017,6 +2050,7 @@ void ShaderTranslator::TranslateExecInstructions(
   for (uint32_t instr_offset = instr.instruction_address;
        instr_offset < instr.instruction_address + instr.instruction_count;
        ++instr_offset, sequence >>= 2) {
+    instruction_address_ = instr_offset;
     const uint32_t* op_ptr = ucode_dwords + instr_offset * 3;
     if (sequence & 0b01) {
       auto& op = *reinterpret_cast<const FetchInstruction*>(op_ptr);
@@ -1141,7 +2175,6 @@ bool ParseVertexFetchInstruction(const VertexFetchInstruction& op,
   instr.attributes.is_index_rounded = full_op.is_index_rounded();
   instr.attributes.is_signed = op.is_signed();
   instr.attributes.is_integer = !op.is_normalized();
-  instr.attributes.signed_rf_mode = op.signed_rf_mode();
 
   return !op.is_mini_fetch();
 }
@@ -1236,8 +2269,10 @@ void ParseTextureFetchInstruction(const TextureFetchInstruction& op,
       src_op.component_count = 2;
     }
   }
+  // All three, also past the dimension's, which a 2D fetch from a 3D texture
+  // uses as Z.
   uint32_t swizzle = op.src_swizzle();
-  for (uint32_t j = 0; j < src_op.component_count; ++j, swizzle >>= 2) {
+  for (uint32_t j = 0; j < 3; ++j, swizzle >>= 2) {
     src_op.components[j] = GetSwizzleFromComponentIndex(swizzle & 0x3);
   }
 
@@ -1271,10 +2306,8 @@ uint32_t ParsedTextureFetchInstruction::GetNonZeroResultComponents() const {
   switch (opcode) {
     case FetchOpcode::kTextureFetch:
     case FetchOpcode::kGetTextureGradients:
-      components = 0b1111;
-      break;
     case FetchOpcode::kGetTextureBorderColorFrac:
-      components = 0b0001;
+      components = 0b1111;
       break;
     case FetchOpcode::kGetTextureComputedLod:
       // Not checking if the MipFilter is basemap because XNA doesn't accept
