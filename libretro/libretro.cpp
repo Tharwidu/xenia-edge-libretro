@@ -328,7 +328,7 @@ static bool vulkan_hw_render_active = false;
 
 // Reported as library_version and logged at load, so a log says which build
 // produced it.
-static const char kCoreVersion[] = "0.5.0";
+static const char kCoreVersion[] = "0.5.1";
 
 /* ================================================================== */
 /*  Logging                                                            */
@@ -961,8 +961,12 @@ static void update_audio(void) {
         own_seconds > 0.0 && own_seconds < 1.0
             ? static_cast<size_t>(own_seconds * 48000.0) * 2
             : 0;
-    const size_t quota =
-        std::clamp(elapsed_samples, frame_samples, frame_samples * 2);
+    // Calls are never spaced evenly to the sample. Asking for a little more
+    // after each late one, and never for less, empties the ring over time, and
+    // what is handed over then comes in uneven pieces, which crackled.
+    const size_t quota = elapsed_samples > frame_samples * 3 / 2
+                             ? std::min(elapsed_samples, frame_samples * 2)
+                             : frame_samples;
 
     constexpr size_t kChunkSamples = 1600;
     size_t total = 0;
