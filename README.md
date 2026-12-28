@@ -20,7 +20,7 @@ ships.
 
 [![CI](https://github.com/Tharwidu/xenia-edge-libretro/actions/workflows/CI.yml/badge.svg?branch=ra175-compat)](https://github.com/Tharwidu/xenia-edge-libretro/actions/workflows/CI.yml)
 
-**[Download the latest release](https://github.com/Tharwidu/xenia-edge-libretro/releases/latest)** — Windows x64 and Linux x64.
+**[Download the latest build](https://github.com/Tharwidu/xenia-edge-libretro/releases)** — Windows x64 and Linux x64.
 
 ## What this is, and is not
 
@@ -90,8 +90,8 @@ called "config":
 
 | | What it reaches | Where |
 |---|---|---|
-| Core options | the ~38 exposed settings | RetroArch's own config |
-| xenia config | all 251 xenia cvars | `system/xenia/` |
+| Core options | the exposed settings | RetroArch's own config |
+| xenia config | every xenia setting | `system/xenia/` |
 | Game patches | guest memory, not settings | `<save dir>/patches/` |
 
 Which one wins, how per-title overrides work, and the traps that waste the most
@@ -105,7 +105,7 @@ Two worth knowing before you start:
 
 ## Compatibility
 
-Verified on Windows: Zuma, Viva Piñata, Sonic Unleashed, Halo: Reach, Fable II
+Verified on Windows with earlier releases: Zuma, Viva Piñata, Sonic Unleashed, Halo: Reach, Fable II
 (including DLC) and Skate 2 — covering ISO, GOD/SVOD and XBLA/STFS containers,
 boot to gameplay.
 
