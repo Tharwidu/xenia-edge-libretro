@@ -146,6 +146,12 @@ bool AchievementManager::DoesAchievementExist(
       achievement_id);
 }
 
+static HeadlessAchievementHandler headless_achievement_handler;
+
+void SetHeadlessAchievementHandler(HeadlessAchievementHandler handler) {
+  headless_achievement_handler = std::move(handler);
+}
+
 void AchievementManager::ShowAchievementEarnedNotification(
     const Achievement* achievement) const {
   const std::string description =
@@ -154,10 +160,13 @@ void AchievementManager::ShowAchievementEarnedNotification(
 
   const Emulator* emulator = kernel_state()->emulator();
   // Headless (libretro) build: no display window / imgui drawer exists. The
-  // unlock itself is already persisted by the backend; skip only the toast
-  // instead of dereferencing null and killing the frontend.
+  // unlock itself is already persisted by the backend; the host shows it.
   if (!emulator->display_window() || !emulator->imgui_drawer()) {
     XELOGI("Achievement unlocked: {}", description);
+    if (headless_achievement_handler) {
+      headless_achievement_handler(achievement->gamerscore,
+                                   xe::to_utf8(achievement->achievement_name));
+    }
     return;
   }
   ui::WindowedAppContext& app_context =

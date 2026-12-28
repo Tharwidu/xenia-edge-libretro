@@ -10,6 +10,7 @@ add_library(xenia-libretro SHARED
   libretro_headless_stubs.cc
   libretro_hid.cc
   libretro_keyboard.cc
+  libretro_toast.cc
   libretro_vk_presenter.cc
 )
 set_target_properties(xenia-libretro PROPERTIES

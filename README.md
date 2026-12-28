@@ -100,6 +100,10 @@ The same set runs on Linux **except Fable II**, which never presents a frame
 there. That failure reproduces on the standalone emulator with this core removed
 entirely, so it is an upstream Linux issue rather than a packaging one.
 
+Achievement unlocks show a popup at the bottom of the picture (option
+*Achievement Popups*). Multiplayer stays on the local network unless *Online
+Play* is set to Internet.
+
 Save states are not supported — xenia has no save-state implementation to expose.
 
 ## Building

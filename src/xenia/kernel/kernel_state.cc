@@ -999,11 +999,15 @@ X_RESULT KernelState::ApplyTitleUpdate(
     if (GetExecutableModule()) {
       return X_STATUS_UNSUCCESSFUL;
     }
-    emulator_->display_window()->app_context().CallInUIThread([&]() {
-      new xe::ui::HostNotificationWindow(
-          emulator_->imgui_drawer(), "Warning!",
-          "Title Update signature doesn't match. Skipping its application!", 0);
-    });
+    // No window when hosted headless (libretro); the line above is logged.
+    if (emulator_->display_window()) {
+      emulator_->display_window()->app_context().CallInUIThread([&]() {
+        new xe::ui::HostNotificationWindow(
+            emulator_->imgui_drawer(), "Warning!",
+            "Title Update signature doesn't match. Skipping its application!",
+            0);
+      });
+    }
     return X_STATUS_SUCCESS;
   }
   if (!patch_module) {

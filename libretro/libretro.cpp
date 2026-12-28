@@ -98,6 +98,7 @@ DECLARE_bool(tiled_shared_memory);
 DECLARE_int32(user_country);
 DECLARE_bool(protect_zero);
 DECLARE_string(network_transport);
+DECLARE_bool(show_achievement_notification);
 DECLARE_bool(network_live_local_only);
 DECLARE_bool(clear_memory_page_state);
 // Declared for the effective-settings report only - these are not exposed as
@@ -114,6 +115,7 @@ DECLARE_bool(disable_context_promotion);
 #include "libretro_vk_presenter.h"
 #include "xenia/vfs/virtual_file_system.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/xam_state.h"
 
@@ -125,6 +127,7 @@ DECLARE_bool(disable_context_promotion);
 #include "libretro_disc_install.h"
 #include "libretro_hid.h"
 #include "libretro_keyboard.h"
+#include "libretro_toast.h"
 
 // CVars from xenia_main.cc - libretro core replaces main entry point.
 // apu/gpu and the mount switches moved into emulator.cc upstream, so defining
@@ -241,12 +244,17 @@ static int16_t RETRO_CALLCONV idle_input_state(unsigned, unsigned, unsigned,
 static std::vector<uint8_t> keyboard_frame_buf;
 static const void* keyboard_frame(const void* frame, uint32_t w, uint32_t h,
                                   bool bgra) {
-    if (!xe::libretro_keyboard::SuppressGuestInput()) return frame;
+    const bool toast = xe::libretro_toast::Visible();
+    if (!toast && !xe::libretro_keyboard::SuppressGuestInput()) return frame;
     const size_t size = size_t(w) * h * 4;
     keyboard_frame_buf.resize(size);
     memcpy(keyboard_frame_buf.data(), frame, size);
     xe::libretro_keyboard::DrawOverlay(keyboard_frame_buf.data(), w, h,
                                        size_t(w) * 4, bgra);
+    if (toast) {
+        xe::libretro_toast::DrawOverlay(keyboard_frame_buf.data(), w, h,
+                                        size_t(w) * 4, bgra);
+    }
     return keyboard_frame_buf.data();
 }
 
@@ -809,6 +817,10 @@ static void apply_core_options(void) {
         const bool whole_file = (strcmp(v, "whole_file") == 0);
         cvars::apply_patches = whole_file || (strcmp(v, "enabled") == 0);
         cvars::patch_all_in_file = whole_file;
+    }
+
+    if ((v = opt_get(XENIA_OPT_ACHIEVEMENT_POPUPS))) {
+        cvars::show_achievement_notification = strcmp(v, "disabled") != 0;
     }
 
     // Online play. Upstream's default puts Live sessions on the internet: they
@@ -1391,10 +1403,12 @@ static void update_video(void) {
 
     if (got && blit_data && w > 0 && h > 0) {
         report_geometry(w, h);
-        // The on-screen keyboard draws over the frame, which needs a copy:
-        // the BGRA readback below is the presenter's own mapped buffer.
-        const bool keyboard = xe::libretro_keyboard::SuppressGuestInput();
-        if (is_bgra && !keyboard) {
+        // The on-screen keyboard and the achievement popups draw over the
+        // frame, which needs a copy: the BGRA readback below is the
+        // presenter's own mapped buffer.
+        const bool overlay = xe::libretro_keyboard::SuppressGuestInput() ||
+                             xe::libretro_toast::Visible();
+        if (is_bgra && !overlay) {
             // The capture already produced XRGB8888, so hand the mapped
             // readback straight to the frontend. This is the normal path: it
             // skips a whole-frame scalar channel swap - 921,600 iterations at
@@ -1425,6 +1439,8 @@ static void update_video(void) {
         // dst is XRGB8888 either way: B,G,R,X in memory.
         xe::libretro_keyboard::DrawOverlay(reinterpret_cast<uint8_t*>(dst), w,
                                            h, size_t(w) * 4, true);
+        xe::libretro_toast::DrawOverlay(reinterpret_cast<uint8_t*>(dst), w, h,
+                                        size_t(w) * 4, true);
         last_frame_w = w;
         last_frame_h = h;
         maybe_dump_frame(dst, w, h);
@@ -1646,6 +1662,11 @@ static bool xenia_setup_and_launch(const char *path) {
         xenia_emulator = std::make_unique<xe::Emulator>(
             cmdline, storage, content, cache);
 
+        // The app's first-run message box, as a line in the log.
+        xenia_log(RETRO_LOG_INFO,
+                  "Xenia is not for enabling illegal activity, and support is "
+                  "unavailable for illegally obtained software.\n");
+
         xe::X_STATUS status = xenia_emulator->Setup(
             /*display_window=*/nullptr,
             /*imgui_drawer=*/nullptr,
@@ -1707,6 +1728,13 @@ static bool xenia_setup_and_launch(const char *path) {
         xenia_emulator->on_launch.AddListener(
             [](uint32_t, const std::string_view) {
                 lr_relaunching.store(false, std::memory_order_release);
+            });
+
+        xe::kernel::xam::SetHeadlessAchievementHandler(
+            [](uint32_t gamerscore, const std::string& name) {
+                xe::libretro_toast::Show(
+                    "Achievement unlocked",
+                    std::to_string(gamerscore) + "G - " + name);
             });
 
         // No window means no disc dialog: the core answers disc requests.
@@ -1772,6 +1800,7 @@ static void xenia_shutdown(void) {
     // teardown waits on it.
     xe::libretro_disc::Shutdown();
     xe::libretro_keyboard::Cancel();
+    xe::libretro_toast::Clear();
     if (xenia_emulator) {
         xenia_emulator->TerminateTitle();
         xenia_emulator->Shutdown();
@@ -2392,6 +2421,33 @@ static void report_frame_pacing(void) {
     }
 }
 
+// Test hook, inert unless XENIA_LIBRETRO_TEST_ACHIEVEMENT is set to a number of
+// seconds: that long into a title, its first two locked achievements are
+// unlocked through the emulator's own path. For throwaway profiles.
+static void maybe_test_achievement(void) {
+    static const char* delay = std::getenv("XENIA_LIBRETRO_TEST_ACHIEVEMENT");
+    static int frames = 0;
+    if (!delay || !xenia_emulator || !xenia_emulator->is_title_open() ||
+        ++frames != std::max(1, atoi(delay)) * 60) {
+        return;
+    }
+    auto* kernel = xenia_emulator->kernel_state();
+    auto* user = kernel->xam_state()->GetUserProfile(uint32_t(0));
+    if (!user) return;
+    const uint32_t title = xenia_emulator->title_id();
+    const auto list = kernel->achievement_manager()->GetTitleAchievements(
+        user->xuid(), title);
+    xenia_log(RETRO_LOG_INFO, "Achievement test: %zu in this title\n",
+              list.size());
+    int earned = 0;
+    for (const auto& a : list) {
+        if (a.IsUnlocked()) continue;
+        kernel->achievement_manager()->EarnAchievement(
+            uint32_t(0), title, a.achievement_id);
+        if (++earned == 2) break;
+    }
+}
+
 RETRO_API void retro_run(void) {
     report_frame_pacing();
 
@@ -2414,6 +2470,8 @@ RETRO_API void retro_run(void) {
         emit_dupe_frame();
         return;
     }
+
+    maybe_test_achievement();
 
     // Capture the latest frame via the appropriate video path.
 

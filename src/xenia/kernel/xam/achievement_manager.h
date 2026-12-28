@@ -10,6 +10,7 @@
 #ifndef XENIA_KERNEL_XAM_ACHIEVEMENT_MANAGER_H_
 #define XENIA_KERNEL_XAM_ACHIEVEMENT_MANAGER_H_
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -191,6 +192,12 @@ class AchievementBackendInterface {
   virtual bool SaveAchievementData(const uint64_t xuid, const uint32_t title_id,
                                    const Achievement* achievement) = 0;
 };
+
+// Shows an unlock where there is no window for it (the libretro core).
+// Called on the title's thread.
+using HeadlessAchievementHandler =
+    std::function<void(uint32_t gamerscore, const std::string& name)>;
+void SetHeadlessAchievementHandler(HeadlessAchievementHandler handler);
 
 class AchievementManager {
  public:

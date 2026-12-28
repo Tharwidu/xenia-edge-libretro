@@ -229,7 +229,10 @@ Emulator::Emulator(const std::filesystem::path& command_line,
     }
   }
 
-#if XE_PLATFORM_WIN32 == 1
+  // The libretro core has no window: a message box blocks the frontend, behind
+  // a headset or a fullscreen game, until someone finds it. The core logs the
+  // notice instead.
+#if XE_PLATFORM_WIN32 == 1 && !defined(XENIA_LIBRETRO)
   // Show a disclaimer that links to the quickstart
   // guide the first time they ever open the emulator
   uint64_t persistent_flags = GetPersistentEmulatorFlags();
